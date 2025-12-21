@@ -13,7 +13,7 @@
 
 # lavaan-specific methods:
 #
-# - parameterEstimates()
+# - lavParameterEstimates()
 # - standardizedSolution()
 # - parameterTable()
 # - varTable()
@@ -128,6 +128,9 @@ setMethod(
         )
       }
     }
+    # check object
+    object <- lav_object_check_version(object)
+
     lav_object_inspect_coef(
       object = object, type = type,
       add.labels = labels, add.class = TRUE
@@ -151,6 +154,11 @@ standardizedSolution <- # nolint
                                    GLIST = NULL, # nolint
                                    est = NULL,
                                    output = "data.frame") {
+
+    # check object
+    object <- lav_object_check_version(object)
+
+    # check type
     stopifnot(type %in% c("std.all", "std.lv", "std.nox"))
 
     # check output= argument
@@ -181,7 +189,7 @@ standardizedSolution <- # nolint
     }
 
     if (is.null(partable)) {
-      tmp.partable <- inspect(object, "list")
+      tmp.partable <- lavInspect(object, "list")
     } else {
       tmp.partable <- partable
     }
@@ -323,8 +331,7 @@ standardizedSolution <- # nolint
     tmp.list
   }
 
-parameterEstimates <- # nolint
-  parameterestimates <- function(object,
+lavParameterEstimates <- function(object,                 # nolint
                                  # select columns
                                  se = TRUE,
                                  zstat = TRUE,
@@ -352,9 +359,14 @@ parameterEstimates <- # nolint
                                  add.attributes = FALSE,
                                  output = "data.frame",
                                  header = FALSE) {
+
+    # lavaan.fsr?
     if (inherits(object, "lavaan.fsr")) {
       return(object$PE)
     }
+
+    # check object
+    object <- lav_object_check_version(object)
 
     # deprecated add.attributes (for psycho/blavaan)
     if (add.attributes) {
@@ -574,7 +586,7 @@ parameterEstimates <- # nolint
           boot.x <- colMeans(tmp.boot, na.rm = TRUE)
           boot.est <-
             lav_model_get_parameters(object@Model,
-              GLIST = lav_model_x2GLIST(object@Model, boot.x),
+              GLIST = lav_model_x2glist(object@Model, boot.x),
               type = "user", extra = TRUE
             )
           bias.est <- (boot.est - tmp.list$est)
@@ -708,7 +720,7 @@ parameterEstimates <- # nolint
 
           # compute 'X' matrix with frequency indices (to compute
           # the empirical influence values using regression)
-          tmp.freq <- lav_utils_bootstrap_indices(
+          tmp.freq <- lav_bootstrap_indices(
             R = lavoptions$bootstrap,
             nobs = nobs, parallel = lavoptions$parallel[1],
             ncpus = lavoptions$ncpus, cl = lavoptions[["cl"]],
@@ -808,7 +820,7 @@ parameterEstimates <- # nolint
     if (is.logical(standardized)) {
       if (standardized) {
         standardized <- c("std.lv", "std.all")
-        if (length(lavNames(object, "ov.x")) && object@Options$fixed.x) {
+        if (length(lav_object_vnames(object, "ov.x")) && object@Options$fixed.x) {
           standardized <- c(standardized, "std.nox")
         }
       } else {
@@ -819,7 +831,7 @@ parameterEstimates <- # nolint
       standardized <- tolower(as.character(standardized))
       if ("std.nox" %in% standardized) {
         # sanity checks
-        if (length(lavNames(object, "ov.x")) == 0) {
+        if (length(lav_object_vnames(object, "ov.x")) == 0) {
           lav_msg_note(gettext(
             "`std.nox' unavailable without fixed exogenous predictors"))
           standardized <- setdiff(standardized, "std.nox")
@@ -943,7 +955,7 @@ parameterEstimates <- # nolint
         slotOptions = this.options
       )
 
-      se.comp <- parameterEstimates(fit.complete,
+      se.comp <- lavParameterEstimates(fit.complete,
         ci = FALSE, fmi = FALSE,
         zstat = FALSE, pvalue = FALSE, remove.system.eq = FALSE,
         remove.eq = FALSE, remove.ineq = FALSE,
@@ -1101,9 +1113,13 @@ parameterEstimates <- # nolint
 
     tmp.list
   }
+parameterEstimates <- lavParameterEstimates     # synonym   # nolint
 
 parameterTable <- parametertable <- parTable <- partable <- # nolint
   function(object) {
+    # check object
+    object <- lav_object_check_version(object)
+
     # convert to data.frame
     out <- as.data.frame(object@ParTable, stringsAsFactors = FALSE)
 
@@ -1117,6 +1133,8 @@ varTable <- vartable <- function(object, ov.names = names(object), # nolint
                                  as.data.frame. = TRUE) { # nolint
 
   if (inherits(object, "lavaan")) {
+    # check object
+    object <- lav_object_check_version(object)
     tmp.var <- object@Data@ov
   } else if (inherits(object, "lavData")) {
     tmp.var <- object@ov
@@ -1157,6 +1175,9 @@ setMethod(
     }
     # lowercase type
     type <- tolower(type)
+
+    # check object
+    object <- lav_object_check_version(object)
 
     # catch type="casewise"
     if (type %in% c("casewise", "case", "obs", "observations", "ov")) {
@@ -1200,6 +1221,9 @@ setMethod(
         )
       }
     }
+    # check object
+    object <- lav_object_check_version(object)
+
     # check for convergence first!
     if (object@optim$npar > 0L && !object@optim$converged) {
       lav_msg_stop(gettext("model did not converge"))
@@ -1265,6 +1289,9 @@ setMethod(
         )
       }
     }
+    # check object
+    object <- lav_object_check_version(object)
+
     if (object@Options$estimator != "ML") {
       lav_msg_warn(gettext("logLik only available if estimator is ML"))
     }
@@ -1273,18 +1300,7 @@ setMethod(
     }
 
     # new in 0.6-1: we use the @loglik slot (instead of fitMeasures)
-    if (.hasSlot(object, "loglik")) {
-      tmp.logl <- object@loglik
-    } else {
-      tmp.logl <- lav_model_loglik(
-        lavdata = object@Data,
-        lavsamplestats = object@SampleStats,
-        lavimplied = object@implied,
-        lavmodel = object@Model,
-        lavoptions = object@Options
-      )
-    }
-
+    tmp.logl <- object@loglik
     logl <- tmp.logl$loglik
     attr(logl, "df") <- tmp.logl$npar ### note: must be npar, not df!!
     attr(logl, "nobs") <- tmp.logl$ntotal
@@ -1317,6 +1333,9 @@ setMethod(
 setMethod(
   "update", signature(object = "lavaan"),
   function(object, model, add, ..., evaluate = TRUE) {
+    # check object
+    object <- lav_object_check_version(object)
+
     call <- object@call
     if (is.null(call)) {
       lav_msg_stop(gettext("need an object with call slot"))
@@ -1384,7 +1403,7 @@ setMethod(
     if (!(mode(add) %in% c("list", "character"))) {
       lav_msg_stop(
         gettext("'add' argument must be model syntax or parameter table.
-                See ?lavaanify help page.")
+                See ?lav_model_partable help page.")
       )
     }
     tmp.pt <- lav_object_extended(newfit, add = add)@ParTable
@@ -1416,19 +1435,6 @@ setMethod(
     mcall <- match.call(expand.dots = TRUE)
     dots <- list(...)
 
-    # catch SB.classic and SB.H0
-    # SB.classic <- TRUE; SB.H0 <- FALSE
-
-    # arg.names <- names(dots)
-    # arg.idx <- which(nchar(arg.names) > 0L)
-    # if(length(arg.idx) > 0L) {
-    #    if(!is.null(dots$SB.classic))
-    #        SB.classic <- dots$SB.classic
-    #    if(!is.null(dots$SB.H0))
-    #        SB.H0 <- dots$SB.H0
-    #    dots <- dots[-arg.idx]
-    # }
-
     modp <- if (length(dots)) {
       sapply(dots, inherits, "lavaan")
     } else {
@@ -1436,12 +1442,6 @@ setMethod(
     }
     tmp.names <- sapply(as.list(mcall)[c(FALSE, TRUE, modp)], deparse)
 
-    # use do.call to handle changed dots
-    # ans <- do.call("lavTestLRT", c(list(object = object,
-    #               SB.classic = SB.classic, SB.H0 = SB.H0,
-    #               model.names = tmp.names), dots))
-
-    # ans
     lavTestLRT(object = object, ..., model.names = tmp.names)
   }
 )

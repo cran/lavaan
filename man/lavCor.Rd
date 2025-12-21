@@ -72,7 +72,7 @@ lavCor(object, ordered = NULL, group = NULL, missing = "listwise",
    the output equals the result of \code{lavInspect(fit, "sampstat")} where
    fit is the unrestricted model. If \code{"est"} or \code{"pe"} or 
    \code{"parameterEstimates"}, the output equals the result of
-   \code{parameterEstimates(fit)}. Finally, if output is \code{"fit"} or
+   \code{lavParameterEstimates(fit)}. Finally, if output is \code{"fit"} or
    \code{"lavaan"}, the function returns an object of class 
    \code{\linkS4class{lavaan}}.}
 }

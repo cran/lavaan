@@ -4,8 +4,7 @@
 \description{
 Export a fitted lavaan object to an external program.}
 \usage{
-
-lavExport(object, target = "lavaan", prefix = "sem", dir.name = "lavExport", 
+lavExport(object, target = "lavaan", prefix = "sem", dir.name = "lav_export", 
           export = TRUE)
 }
 \arguments{
@@ -22,7 +21,7 @@ input files will be written.}
 character string.}
 }
 \value{
-If \code{export = TRUE}, a directory (called \code{lavExport} by default) will
+If \code{export = TRUE}, a directory (called \code{lav_export} by default) will
 be created, typically containing a data file, and an input file so that the
 same analysis can be run using an external program. If \code{export = FALSE}, a
 character string containing the model syntax only for the target program.
@@ -34,7 +33,7 @@ be useful to create a full model syntax as needed for the \code{lavaan()}
 function. More targets (perhaps for \code{LISREL} or \code{EQS}) will be added
 in future releases.
 }
-\seealso{\code{\link{lavaanify}}, \code{\link{mplus2lavaan}}}
+\seealso{\code{\link{lavParTable}}, \code{\link{lav_mplus_lavaan}}}
 \examples{
 HS.model <- ' visual  =~ x1 + x2 + x3
               textual =~ x4 + x5 + x6

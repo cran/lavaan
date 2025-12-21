@@ -2,7 +2,7 @@
 # YR - 29 Jun 2016
 # YR - 27 Jan 2017: change lavoptions; add dotdotdot to each call
 # TDJ - 23 Aug 2018: change wrappers to preserve arguments from match.call()
-# YR - 15 Oct 2024: add iseed (as in bootstrapLavaan)
+# YR - 15 Oct 2024: add iseed (as in lavBootstrap)
 
 lavaanList <- function(model = NULL, # model
                        dataList = NULL, # list of datasets
@@ -198,7 +198,7 @@ lavaanList <- function(model = NULL, # model
     # - starting values will be different
     # - ov.x variances/covariances
     # FIXME: can we not make the changes internally?
-    # if(lavmodel@fixed.x && length(vnames(lavpartable, "ov.x")) > 0L) {
+    # if(lavmodel@fixed.x && length(lav_partable_vnames(lavpartable, "ov.x")) > 0L) {
     # for(g in 1:FIT@Data@ngroups) {
     #
     # }

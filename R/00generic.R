@@ -70,16 +70,16 @@ setGeneric(
 
 
 # S3 generics
-inspect <- function(object, what = "free", ...) {
-  UseMethod("inspect", object)
-}
-
 lavInspect <- function(object, what = "free",
                        add.labels = TRUE,
                        add.class = TRUE,
                        list.by.group = TRUE,
                        drop.list.single.group = TRUE) {
   UseMethod("lavInspect", object)
+}
+
+inspect <- function(object, what = "free", ...) {
+    UseMethod("inspect", object)
 }
 
 lavTech <- function(object, what = "free",

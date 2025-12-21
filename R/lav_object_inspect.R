@@ -1,7 +1,7 @@
 # inspect a fitted lavaan object
 
 # backward compatibility -- wrapper around lavInspect
-inspect.lavaan <- function(object, what = "free", ...) {
+lav_lavaan_inspect <- function(object, what = "free", ...) {
   dotdotdot <- list(...)
   if (length(dotdotdot) > 0L) {
     for (j in seq_along(dotdotdot)) {
@@ -11,7 +11,7 @@ inspect.lavaan <- function(object, what = "free", ...) {
       )
     }
   }
-  lavInspect.lavaan(object              = object,
+  lav_lavaan_lavinspect(object              = object,
     what                   = what,
     add.labels             = TRUE,
     add.class              = TRUE,
@@ -19,21 +19,21 @@ inspect.lavaan <- function(object, what = "free", ...) {
 }
 
 # the `tech' version: no labels, full matrices, ... for further processing
-lavTech.lavaan <- function(object,
+lav_lavaan_lavtech <- function(object,
                            what                   = "free",
                            add.labels             = FALSE,
                            add.class              = FALSE,
                            list.by.group          = FALSE,
                            drop.list.single.group = FALSE) {
 
-  lavInspect.lavaan(object, what = what,
+  lav_lavaan_lavinspect(object, what = what,
     add.labels = add.labels, add.class = add.class,
     list.by.group = list.by.group,
     drop.list.single.group =  drop.list.single.group)
 }
 
 # the `user' version: with defaults for display only
-lavInspect.lavaan <- function(object,                                # nolint
+lav_lavaan_lavinspect <- function(object,                                # nolint
                               what                   = "free",
                               add.labels             = TRUE,
                               add.class              = TRUE,
@@ -42,13 +42,11 @@ lavInspect.lavaan <- function(object,                                # nolint
   # object must inherit from class lavaan
   stopifnot(inherits(object, "lavaan"))
 
+  # check object
+  object <- lav_object_check_version(object)
+
   # store partable with pta in object to use cache in called functions
   object@ParTable <- lav_partable_set_cache(object@ParTable, object@pta)
-
-  # old (<0.6) object?
-  if (!.hasSlot(object@Data, "block.label")) {
-    object@Data@block.label <- object@Data@group.label
-  }
 
   # only a single argument
   if (length(what) > 1) {
@@ -426,7 +424,7 @@ lavInspect.lavaan <- function(object,                                # nolint
   } else if (what == "parameterization") {
     object@Model@parameterization
   } else if (what == "npar") {
-    lav_object_inspect_npar(object, type = "free")
+    lav_object_inspect_npar(object, ceq = FALSE) # ignore equality constraints
   } else if (what == "coef") {
     # this breaks simsem and semTools -- 0.6-1
     # lav_object_inspect_coef(object, type = "free",
@@ -685,9 +683,6 @@ lav_object_inspect_est <- function(object, unrotated = FALSE) {
       } else {
         return.value <- object@ParTable$est # if this changes, tag @TDJorgensen in commit message
       }
-    } else if (.hasSlot(object, "Fit")) {
-      # in < 0.5-19, we should look in @Fit@est
-      return.value <- object@Fit@est
     } else {
       partable <- parTable(object)
       return.value <- rep(as.numeric(NA), length(partable$lhs))
@@ -708,9 +703,6 @@ lav_object_inspect_se <- function(object) {
   # from 0.5-19, they are in the partable
   if (!is.null(object@ParTable$se)) {
     return.value <- object@ParTable$se
-  } else if (.hasSlot(object, "Fit")) {
-    # in < 0.5-19, we should look in @Fit@se
-    return.value <- object@Fit@se
   } else {
     partable <- parTable(object)
     return.value <- rep(as.numeric(NA), length(partable$lhs))
@@ -997,10 +989,6 @@ lav_object_inspect_modelmatrices <- function(object, what = "free", # nolint
 lav_object_inspect_sampstat <- function(object, h1 = TRUE,        # nolint
     std = FALSE,
     add.labels = FALSE, add.class = FALSE, drop.list.single.group = FALSE) {
-  # old (<0.6) object?
-  if (!.hasSlot(object@Data, "block.label")) {
-    object@Data@block.label <- object@Data@group.label
-  }
 
   nblocks <- object@Model@nblocks
   ov.names <- object@pta$vnames$ov
@@ -1020,9 +1008,7 @@ lav_object_inspect_sampstat <- function(object, h1 = TRUE,        # nolint
   }
 
   # check if we have a non-empty @h1 slot
-  if (!.hasSlot(object, "h1")) {
-    h1 <- FALSE
-  } else if (length(object@h1) == 0L) {
+  if (length(object@h1) == 0L) {
     h1 <- FALSE
   } else {
     h1.implied <- object@h1$implied
@@ -1470,11 +1456,6 @@ lav_object_inspect_rsquare <- function(object, est.std.all = NULL,
 # model implied sample stats
 lav_object_inspect_implied <- function(object,                    # nolint
     add.labels = FALSE, add.class = FALSE, drop.list.single.group = FALSE) {
-  # old (<0.6) object?
-  if (!.hasSlot(object@Data, "block.label")) {
-    object@Data@block.label <- object@Data@group.label
-  }
-
 
   nblocks <- object@Model@nblocks
   ov.names <- object@pta$vnames$ov
@@ -1647,7 +1628,7 @@ lav_object_inspect_residuals <- function(object, h1 = TRUE,
 lav_object_inspect_cov_lv <- function(object, correlation.metric = FALSE,
     add.labels = FALSE, add.class = FALSE, drop.list.single.group = FALSE) {
   # compute lv covar
-  return.value <- computeVETA(lavmodel = object@Model, remove.dummy.lv = TRUE)
+  return.value <- lav_model_veta(lavmodel = object@Model, remove.dummy.lv = TRUE)
 
   # nblocks
   nblocks <- length(return.value)
@@ -1682,7 +1663,7 @@ lav_object_inspect_cov_lv <- function(object, correlation.metric = FALSE,
 lav_object_inspect_mean_lv <- function(object,
     add.labels = FALSE, add.class = FALSE, drop.list.single.group = FALSE) {
   # compute lv means
-  return.value <- computeEETA(lavmodel       = object@Model,
+  return.value <- lav_model_eeta(lavmodel       = object@Model,
     lavsamplestats = object@SampleStats,
     remove.dummy.lv = TRUE)
 
@@ -1714,7 +1695,7 @@ lav_object_inspect_mean_lv <- function(object,
 lav_object_inspect_cov_all <- function(object, correlation.metric = FALSE,
     add.labels = FALSE, add.class = FALSE, drop.list.single.group = FALSE) {
   # compute extended model implied covariance matrix (both ov and lv)
-  return.value <- computeCOV(lavmodel = object@Model,
+  return.value <- lav_model_cov_both(lavmodel = object@Model,
     remove.dummy.lv = TRUE)
 
   # nblocks
@@ -1892,7 +1873,7 @@ lav_object_inspect_vy <- function(object,
   #  - 1.0 (or delta^2) if categorical
   #  - if also Gamma, cov.x is used (only if categorical)
 
-  return.value <- computeVY(lavmodel = object@Model, GLIST = NULL,
+  return.value <- lav_model_vy(lavmodel = object@Model, GLIST = NULL,
     diagonal.only = TRUE)
 
   # nblocks
@@ -1962,7 +1943,7 @@ lav_object_inspect_fs_determinacy <- function(object,
 lav_object_inspect_theta <- function(object, correlation.metric = FALSE,
     add.labels = FALSE, add.class = FALSE, drop.list.single.group = FALSE) {
   # get residual covariances
-  return.value <- computeTHETA(lavmodel = object@Model)
+  return.value <- lav_model_theta(lavmodel = object@Model)
 
   # nblocks
   nblocks <- length(return.value)
@@ -2098,11 +2079,6 @@ lav_object_inspect_empty_idx <- function(object,
 
 lav_object_inspect_wls_est <- function(object,
     add.labels = FALSE, add.class = FALSE, drop.list.single.group = FALSE) {
-  # old (<0.6) object?
-  if (!.hasSlot(object@Data, "block.label")) {
-    object@Data@block.label <- object@Data@group.label
-  }
-
 
   return.value <- lav_model_wls_est(object@Model)
 
@@ -2136,11 +2112,6 @@ lav_object_inspect_wls_est <- function(object,
 
 lav_object_inspect_wls_obs <- function(object,
     add.labels = FALSE, add.class = FALSE, drop.list.single.group = FALSE) {
-  # old (<0.6) object?
-  if (!.hasSlot(object@Data, "block.label")) {
-    object@Data@block.label <- object@Data@group.label
-  }
-
 
   return.value <- object@SampleStats@WLS.obs ### FIXME: should be in @h1??
 
@@ -2174,11 +2145,6 @@ lav_object_inspect_wls_obs <- function(object,
 
 lav_object_inspect_wls_v <- function(object,
     add.labels = FALSE, add.class = FALSE, drop.list.single.group = FALSE) {
-  # old (<0.6) object?
-  if (!.hasSlot(object@Data, "block.label")) {
-    object@Data@block.label <- object@Data@group.label
-  }
-
 
   # return.value <- lav_model_wls_v(lavmodel       = object@Model,
   #                       lavsamplestats = object@SampleStats,
@@ -2425,21 +2391,12 @@ lav_object_inspect_information <- function(object,
     object@Options$information <- information
   }
 
-  # backward compatibility
-  if (.hasSlot(object, "h1")) {
-    lavh1 <- object@h1
-  } else {
-    lavh1 <- lav_h1_implied_logl(lavdata = object@Data,
-      lavsamplestats = object@SampleStats,
-      lavoptions = object@Options)
-  }
-
   return.value <- lav_model_information(lavmodel =  object@Model,
     lavsamplestats = object@SampleStats,
     lavdata        = object@Data,
     lavcache       = object@Cache,
     lavimplied     = object@implied,
-    lavh1          = lavh1,
+    lavh1          = object@h1,
     lavoptions     = object@Options,
     extra          = FALSE,
     augmented      = augmented,
@@ -2566,14 +2523,6 @@ lav_object_inspect_vcov <- function(object, standardized = FALSE,
   if (is.null(attr(object, "vnames"))) {
     object@ParTable <- lav_partable_set_cache(object@ParTable, object@pta)
   }
-  # rotation?
-  # if( .hasSlot(lavmodel, "nefa") && (lavmodel@nefa > 0L) &&
-  #    lavoptions$rotation != "none" #&& lavoptions$rotation.se == "delta"
-  #  ) {
-  #    rotation <- TRUE
-  # } else {
-  #    rotation <- FALSE
-  # }
 
   if (object@optim$npar == 0) {
     return.value <- matrix(0, 0, 0)
@@ -2582,7 +2531,7 @@ lav_object_inspect_vcov <- function(object, standardized = FALSE,
     # tmp <- try(slot(object, "vcov"), silent = TRUE)
     # if( !inherits(tmp, "try-error") && !is.null(object@vcov$vcov)
     #   && !(rotation && standardized)) {
-    if (.hasSlot(object, "vcov") && !is.null(object@vcov$vcov)) {
+    if (!is.null(object@vcov$vcov)) {
       return.value <- object@vcov$vcov # if this changes, tag @TDJorgensen in commit message
     } else {
       # compute it again
@@ -2630,27 +2579,7 @@ lav_object_inspect_vcov <- function(object, standardized = FALSE,
       tmp.fun <- lav_standardize_all_nox_x
     }
 
-
-
-    # if(rotation) {
-    #    if(.hasSlot(object@Model, "ceq.simple.only") &&
-    #       object@Model@ceq.simple.only) {
-    #        x.vec <- drop(object@optim$x %*% t(object@Model@ceq.simple.K))
-    #    } else {
-    #        x.vec <- object@optim$x
-    #    }
-    #    tmp.jac <- numDeriv::jacobian(func = tmp.fun, x = x.vec,
-    #               method = "simple",
-    #               method.args = list(eps = 1e-03), # default is 1e-04
-    #               lavobject = object, rotation = rotation)
-    # } else {
-    # if(.hasSlot(object@Model, "ceq.simple.only") &&
-    #   object@Model@ceq.simple.only) {
-    #    x <- lav_model_get_parameters(lavmodel)
-    #    x.vec <- drop(x %*% t(object@Model@ceq.simple.K))
-    # } else {
     x.vec <- lav_model_get_parameters(lavmodel)
-    # }
     tmp.jac <- try(lav_func_jacobian_complex(func = tmp.fun, x = x.vec,
       lavobject = object),
     silent = TRUE)
@@ -2662,8 +2591,7 @@ lav_object_inspect_vcov <- function(object, standardized = FALSE,
 
     # tmp.jac contains *all* parameters in the parameter table
     if (free.only) {
-      if (.hasSlot(object@Model, "ceq.simple.only") &&
-        object@Model@ceq.simple.only) {
+      if (object@Model@ceq.simple.only) {
         free.idx <- which(object@ParTable$free > 0L &
           !duplicated(object@ParTable$free))
       } else {
@@ -2879,10 +2807,7 @@ lav_object_inspect_delta_rownames <- function(                # nolint
   }
 
   categorical    <- lavmodel@categorical
-  correlation    <- FALSE
-  if (.hasSlot(lavmodel, "correlation")) {
-    correlation    <- lavmodel@correlation
-  }
+  correlation    <- lavmodel@correlation
   conditional.x  <- lavmodel@conditional.x
   group.w.free   <- lavmodel@group.w.free
   nvar           <- lavmodel@nvar
@@ -2975,7 +2900,7 @@ lav_object_inspect_delta_rownames <- function(                # nolint
   } # blocks
 
   # multilevel?
-  if (.hasSlot(lavmodel, "multilevel") && lavmodel@multilevel) {
+  if (lavmodel@multilevel) {
     for (g in 1:lavmodel@ngroups) {
       return.value[[g]] <- c(tmp.names[[(g - 1) * 2 + 1]],
         tmp.names[[(g - 1) * 2 + 2]])
@@ -3001,7 +2926,7 @@ lav_object_inspect_delta_internal <- function(                   # nolint
     lavpartable = NULL,
     add.labels = FALSE, add.class = FALSE, drop.list.single.group = FALSE) {
 
-  return.value <- computeDelta(lavmodel)
+  return.value <- lav_model_delta(lavmodel)
 
   if (add.labels) {
     tmp.pnames <- lav_partable_labels(lavpartable, type = "free")
@@ -3101,13 +3026,18 @@ lav_object_inspect_coef <- function(object, type = "free",
   cof
 }
 
-lav_object_inspect_npar <- function(object, type = "free") {
+lav_object_inspect_npar <- function(object, ceq = FALSE) {
 
-  if (type == "free") {
-    npar <- sum(object@ParTable$free > 0L &
-      !duplicated(object@ParTable$free))
-  } else {
-    npar <- length(object@ParTable$lhs)
+  # free parameters (going to the optimizer)
+  npar <- object@Model@nx.free
+
+  # account for equality constraints?
+  if (ceq && nrow(object@Model@con.jac) > 0L) {
+    ceq.idx <- attr(object@Model@con.jac, "ceq.idx")
+    if (length(ceq.idx) > 0L) {
+      neq <- qr(object@Model@con.jac[ceq.idx, , drop = FALSE])$rank
+      npar <- npar - neq
+    }
   }
 
   npar
@@ -3379,3 +3309,17 @@ lav_object_inspect_mdist2 <- function(object, type = "resid", squared = TRUE,
 
   return.value
 }
+
+# N versus N-1 (or N versus N-G in the multiple group setting)
+# Changed 0.5-15: suggestion by Mark Seeto
+lav_object_inspect_ntotal <- function(object) {
+  if (object@Options$estimator %in% c("ML", "PML", "FML", "catML") &&
+    object@Options$likelihood %in% c("default", "normal")) {
+    N <- object@SampleStats@ntotal
+  } else {
+    N <- object@SampleStats@ntotal - object@SampleStats@ngroups
+  }
+
+  N
+}
+

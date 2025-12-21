@@ -173,6 +173,9 @@ lav_residuals <- function(object, type = "raw", h1 = TRUE, custom.rmr = NULL,
                           rename.cov.cor = FALSE,
                           add.labels = FALSE, add.class = FALSE,
                           drop.list.single.group = FALSE) {
+  # check object
+  object <- lav_object_check_version(object)
+
   # type
   type <- tolower(type)[1]
 
@@ -1529,7 +1532,7 @@ lav_residuals_summary_old <- function(resList = NULL,
 }
 
 
-# x is a list with sample statistics (eg output of inspect(fit, "sampstat")
+# x is a list with sample statistics (eg output of lavInspect(fit, "sampstat")
 # y is another (possibly the same) list with sample statistics
 #
 # to avoid many 'NAs', we set the scale-factor to 1

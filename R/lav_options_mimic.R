@@ -2,6 +2,18 @@
 #
 lav_options_mimic <- function(opt) {
   mlr.test <- "yuan.bentler.mplus" # for now
+  if (opt$gls.v11.mplus == "default") {
+    opt$gls.v11.mplus <- (opt$mimic == "Mplus")
+  }
+  if (opt$gamma.vcov.mplus == "default") {
+    opt$gamma.vcov.mplus <- (opt$mimic == "Mplus")
+  }
+  if (opt$gamma.wls.mplus == "default") {
+    opt$gamma.wls.mplus <- (opt$mimic == "Mplus")
+  }
+  if (opt$information.expected.mplus == "default") {
+    opt$information.expected.mplus <- (opt$mimic == "Mplus")
+  }
   if (opt$mimic == "lavaan") {
     if (is.character(opt$conditional.x)) { # = "default"
       if (lav_options_estimatorgroup(opt$estimator) == "ML") {
@@ -60,12 +72,14 @@ lav_options_mimic <- function(opt) {
     }
     opt$baseline.conditional.x.free.slopes <- FALSE
   } else if (opt$mimic == "EQS") {
+    opt$baseline.fixed.x.free.cov <- FALSE
     if (opt$estimator == "mlr") mlr.test <- "yuan.bentler"
     if (any(lav_options_estimatorgroup(opt$estimator) ==
             c("ML", "REML", "NTRLS", "catML"))) {
       if (opt$likelihood == "default") opt$likelihood <- "wishart"
     }
   } else if (opt$mimic == "LISREL") {
+    opt$baseline.fixed.x.free.cov <- FALSE
     if (any(lav_options_estimatorgroup(opt$estimator) ==
             c("ML", "REML", "NTRLS", "catML"))) {
       if (opt$likelihood == "default") opt$likelihood <- "wishart"

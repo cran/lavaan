@@ -6,8 +6,10 @@
 #    returning them all as a list (or just a vector if only 1 type is needed)
 
 # public version
-lavNames <- function(object, type = "ov", ...) { # nolint
+lav_object_vnames <- function(object, type = "ov", ...) { # nolint
   if (inherits(object, "lavaan") || inherits(object, "lavaanList")) {
+    # check object
+    object <- lav_object_check_version(object)
     partable <- object@ParTable
   } else if (inherits(object, "list") ||
     inherits(object, "data.frame")) {
@@ -18,9 +20,7 @@ lavNames <- function(object, type = "ov", ...) { # nolint
   }
   lav_partable_vnames(partable, type = type, ...)
 }
-
-# alias for backwards compatibility
-lavaanNames <- lavNames # nolint
+lavNames <- lav_object_vnames    # synonym #nolint
 
 # return variable names in a partable
 # - the 'type' argument determines the status of the variable: observed,
@@ -117,7 +117,7 @@ lav_partable_vnames <- function(partable, type = NULL, ..., # nolint
   if (type[1L] != "*" && !is.null(attr(partable, "vnames"))) {
     # ----- lav_partable_vnames ---- cached data --------------------------
     # uncomment/comment following line to enable/disable trace
-    # ldw_trace(paste("cached:", paste(type, collapse = ",")))
+    # lav_trace(paste("cached:", paste(type, collapse = ",")))
 
     if (type[1L] == "all") {
       return.value <- attr(partable, "vnames")
@@ -180,7 +180,7 @@ lav_partable_vnames <- function(partable, type = NULL, ..., # nolint
     # ----- lav_partable_vnames ---- no cache ------------------------
 
     # uncomment/comment following line to enable/disable trace
-    # ldw_trace(paste("computed:", paste(type, collapse = ",")))
+    # lav_trace(paste("computed:", paste(type, collapse = ",")))
 
     # random slope names, if any (new in 0.6-7)
     if (!is.null(partable$rv) && any(nchar(partable$rv) > 0L)) {
@@ -513,7 +513,7 @@ lav_partable_vnames <- function(partable, type = NULL, ..., # nolint
         ))) {
           # correction: is any of these ov.names.x mentioned as a variance,
           #             covariance, or intercept?
-          # this should trigger a warning in lavaanify()
+          # this should trigger a warning in lav_model_partable()
           if (is.null(partable$user)) { # FLAT!
             partable$user <- rep(1L, length(partable$lhs))
           }
@@ -1061,7 +1061,7 @@ lav_partable_vnames <- function(partable, type = NULL, ..., # nolint
         ))) {
           # correction: is any of these ov.names.x mentioned as a variance,
           #             covariance, or intercept?
-          # this should trigger a warning in lavaanify()
+          # this should trigger a warning in lav_model_partable()
           if (is.null(partable$user)) { # FLAT!
             partable$user <- rep(1L, length(partable$lhs))
           }
@@ -1380,6 +1380,3 @@ lav_partable_vnames <- function(partable, type = NULL, ..., # nolint
   # ----- lav_partable_vnames ---- common ------------------------
   return.value
 }
-
-# alias for backward compatibility
-vnames <- lav_partable_vnames

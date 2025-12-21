@@ -1,4 +1,4 @@
-ctr_pml_plrt <- function(lavobject = NULL, lavmodel = NULL, lavdata = NULL,
+lav_pml_plrt <- function(lavobject = NULL, lavmodel = NULL, lavdata = NULL,
                          lavsamplestats = NULL, lavpartable = NULL,
                          lavoptions = NULL, x = NULL, VCOV = NULL,
                          lavcache = NULL) {
@@ -70,9 +70,9 @@ ctr_pml_plrt <- function(lavobject = NULL, lavmodel = NULL, lavdata = NULL,
       lavdata = lavdata,
       lavoptions = lavoptions,
       lavsamplestats = NULL,
-      sample.cov = computeSigmaHat(lavmodel),
-      sample.mean = computeMuHat(lavmodel),
-      sample.th = computeTH(lavmodel),
+      sample.cov = lav_model_sigma(lavmodel),
+      sample.mean = lav_model_mu(lavmodel),
+      sample.th = lav_model_th(lavmodel),
       sample.th.idx = lavsamplestats@th.idx
     )
 
@@ -241,7 +241,7 @@ ctr_pml_plrt <- function(lavobject = NULL, lavmodel = NULL, lavdata = NULL,
   drhodpsi_MAT <- vector("list", length = lavsamplestats@ngroups)
   group.values <- lav_partable_group_values(fittedSat2@ParTable)
   for (g in 1:lavsamplestats@ngroups) {
-    # delta.g <- computeDelta(lavmodel)[[g]] # [[1]] to be substituted by g?
+    # delta.g <- lav_model_delta(lavmodel)[[g]] # [[1]] to be substituted by g?
     # The above gives the derivatives of thresholds and polychoric correlations
     # with respect to SEM param (including thresholds) evaluated under H0.
     # From deltamat we need to exclude the rows and columns referring
@@ -257,21 +257,21 @@ ctr_pml_plrt <- function(lavobject = NULL, lavmodel = NULL, lavdata = NULL,
     free.idx <- which(PT$free > 0 & PT$op != "|" & PT$group == group.values[g])
     PARLABEL <- PT$label[free.idx]
 
-    # for now, we can assume that computeDelta will always return
+    # for now, we can assume that lav_model_delta will always return
     # the thresholds first, then the correlations
     #
     # later, we should add a (working) add.labels = TRUE option to
-    # computeDelta
+    # lav_model_delta
     # th.names <- lavobject@pta$vnames$th[[g]]
     # ov.names <- lavobject@pta$vnames$ov[[g]]
-    # th.names <- lavNames(lavpartable, "th")
-    # ov.names <- lavNames(lavpartable, "ov.nox")
-    # ov.names.x <- lavNames(lavpartable, "ov.x")
+    # th.names <- lav_object_vnames(lavpartable, "th")
+    # ov.names <- lav_object_vnames(lavpartable, "ov.nox")
+    # ov.names.x <- lav_object_vnames(lavpartable, "ov.x")
     # tmp <- utils::combn(ov.names, 2)
     # cor.names <- paste(tmp[1,], "~~", tmp[2,], sep = "")
 
     # added by YR - 22 Okt 2017 #####################################
-    # ov.names.x <- lavNames(lavpartable, "ov.x")
+    # ov.names.x <- lav_object_vnames(lavpartable, "ov.x")
     # if(length(ov.names.x)) {
     #    slope.names <- apply(expand.grid(ov.names, ov.names.x), 1L,
     #                             paste, collapse = "~")
@@ -355,7 +355,7 @@ ctr_pml_plrt <- function(lavobject = NULL, lavmodel = NULL, lavdata = NULL,
 ############################################################################
 
 
-ctr_pml_aic_bic <- function(lavobject) {
+lav_pml_object_aic_bic <- function(lavobject) {
   ########################## The code for PL version fo AIC and BIC
   # The following should be done because it is not the pl log-likelihood
   # that is maximized but a fit function that should be minimized. So, we

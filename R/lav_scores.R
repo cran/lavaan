@@ -19,11 +19,14 @@
 #                 move ML-specific code to lav_scores_ml() function
 # YR 26 Apr 2025: add lav_scores_gls()
 
-estfun.lavaan <- lavScores <- function(object, scaling = FALSE, # nolint
+lav_scores <- function(object, scaling = FALSE, # nolint
                                        ignore.constraints = FALSE,
                                        remove.duplicated = TRUE,
                                        remove.empty.cases = TRUE) {
   stopifnot(inherits(object, "lavaan"))
+
+  # check object
+  object <- lav_object_check_version(object)
 
   # what if estimator is not ML or WLS?
   # avoid hard error (using stop); throw a warning, and return an empty matrix
@@ -51,7 +54,7 @@ estfun.lavaan <- lavScores <- function(object, scaling = FALSE, # nolint
   # ntot <- max( object@Data@case.idx[[ object@Data@ngroups ]] )
   ntab <- unlist(lavdata@norig)
   ntot <- sum(ntab)
-  npar <- lav_object_inspect_npar(object)
+  npar <- lav_object_inspect_npar(object, ceq = FALSE)
 
   if (object@Options$estimator == "ML") {
     moments <- fitted(object)
@@ -131,6 +134,8 @@ estfun.lavaan <- lavScores <- function(object, scaling = FALSE, # nolint
 
   score_matrix
 }
+lavScores <- lav_scores       # synonym #nolint
+estfun.lavaan <- lav_scores   # synonym
 
 lav_scores_ml <- function(ntab = 0L,
                           ntot = 0L,
@@ -144,7 +149,7 @@ lav_scores_ml <- function(ntab = 0L,
   score_matrix <- matrix(NA, ntot, npar)
 
   # Delta matrix
-  Delta <- computeDelta(lavmodel = lavmodel)
+  Delta <- lav_model_delta(lavmodel = lavmodel)
 
   # rename moments
   moments.groups <- moments
@@ -166,7 +171,7 @@ lav_scores_ml <- function(ntab = 0L,
       nvar <- ncol(lavsamplestats@cov[[g]])
       mu_hat <- moments$mean
       X <- lavdata@X[[g]]
-      sigma_inv <- inv.chol(sigma_hat, logdet = FALSE)
+      sigma_inv <- chol2inv(chol(sigma_hat)) # FIXME: check for pd?
       group.w <- (unlist(lavsamplestats@nobs) / lavsamplestats@ntotal)
 
       J <- matrix(1, 1L, ntab[g]) ## FIXME: needed? better maybe rowSums/colSums?
@@ -235,9 +240,8 @@ lav_scores_ml <- function(ntab = 0L,
         J <- matrix(1, 1L, nobs) # [var.idx]
         J2 <- matrix(1, nvar, nvar)[var.idx, var.idx, drop = FALSE]
         diag(J2) <- 0.5
-        sigma_inv <- inv.chol(sigma_hat[var.idx, var.idx, drop = FALSE],
-          logdet = FALSE
-        )
+        # FIXME: check for pd?
+        sigma_inv <- chol2inv(chol(sigma_hat[var.idx, var.idx, drop = FALSE]))
         Mu <- mu_hat[var.idx]
         mean.diff <- t(t(X) - Mu %*% J)
 
@@ -303,7 +307,7 @@ lav_scores_wls <- function(ntab = 0L,
   score_matrix <- matrix(NA, ntot, npar)
 
   # Delta matrix
-  Delta <- computeDelta(lavmodel = lavmodel)
+  Delta <- lav_model_delta(lavmodel = lavmodel)
 
   # shortcuts
   lv <- lavdata@ov[["nlev"]]
@@ -366,7 +370,7 @@ lav_scores_ls <- function(ntab = 0L,
   estimator <- lavoptions$estimator
 
   # Delta matrix
-  Delta <- computeDelta(lavmodel = lavmodel)
+  Delta <- lav_model_delta(lavmodel = lavmodel)
 
   # implied stats
   implied <- lav_model_implied(lavmodel)

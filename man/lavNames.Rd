@@ -16,7 +16,7 @@ See details for a complete list.}
 in the model for the second group.}
 }
 \details{
-The order of the variable names, as returned by \code{lavNames} 
+The order of the variable names, as returned by \code{lav_object_vnames} 
 determines the order in which the variables are listed in the parameter
 table, and therefore also in the summary output.
 
@@ -71,7 +71,7 @@ The following variable types are available:
                         a regression formula
 }
 }
-\seealso{\code{\link{lavaanify}}, \code{\link{parTable}}}
+\seealso{\code{\link{lavParTable}}, \code{\link{parTable}}}
 \examples{
 HS.model <- ' visual  =~ x1 + x2 + x3
               textual =~ x4 + x5 + x6

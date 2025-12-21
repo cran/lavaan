@@ -193,6 +193,9 @@ lav_options_set <- function(opt = NULL) {                     # nolint
   # rename names of test statistics if needed, check for invalid values ####
   opt$test <- lav_test_rename(opt$test, check = TRUE)
 
+  # same for standard.test
+  opt$standard.test <- lav_test_rename(opt$standard.test, check = TRUE)
+
   # same for scaled.test
   opt$scaled.test <- lav_test_rename(opt$scaled.test, check = TRUE)
 
@@ -425,7 +428,8 @@ lav_options_set <- function(opt = NULL) {                     # nolint
   }
 
   # check missing ####
-  if (any(opt$missing == c("ml", "ml.x")) && opt$se == "robust.sem") {
+  if (any(opt$missing == c("ml", "ml.x")) &&
+      opt$se %in% c("robust.sem", "robust.sem.nt")) {
     lav_msg_warn(gettextf(
       "missing will be set to %1$s for se = %2$s.",
       dQuote("listwise"), dQuote(opt$se)))
@@ -640,7 +644,7 @@ lav_options_set <- function(opt = NULL) {                     # nolint
 
   # first.order information can not be used with robust
   if (opt$information[1] == "first.order" &&
-      any(opt$se == c("robust.huber.white", "robust.sem"))) {
+      any(opt$se == c("robust.huber.white", "robust.sem", "robust.sem.nt"))) {
     lav_msg_stop(gettextf(
       "information must be either %s if robust standard errors are requested.",
       lav_msg_view(c("expected", "observed"), log.sep = "or")))
@@ -857,6 +861,15 @@ lav_options_set <- function(opt = NULL) {                     # nolint
   #    opt$test <- unique(opt$test)
   # }
 
+  # add standard.test to test (if not already there)
+  if (opt$standard.test != "standard") {
+    if (length(opt$test) == 1L && opt$test[1] == "standard") {
+      opt$test <- unique(c(opt$test, opt$standard.test))
+    } else {
+      opt$test <- unique(c(opt$standard.test, opt$test))
+    }
+  }
+
   # add scaled.test to test (if not already there)
   if (opt$scaled.test != "standard") {
     if (length(opt$test) == 1L && opt$test[1] == "standard") {
@@ -864,8 +877,10 @@ lav_options_set <- function(opt = NULL) {                     # nolint
     } else {
       opt$test <- unique(c(opt$scaled.test, opt$test))
     }
+  }
 
-    # where does "standard" appear in the opt$test vector?
+  # where does "standard" appear in the opt$test vector?
+  if (opt$test[1] != "none") {
     standard.idx <- which(opt$test == "standard")[1]
     if (is.na(standard.idx)) {
       # "standard" is not in the opt$test vector at all,
@@ -876,7 +891,6 @@ lav_options_set <- function(opt = NULL) {                     # nolint
       opt$test <- c("standard", opt$test[-standard.idx])
     }
   }
-
 
   # final check
   wrong.idx <- which(!opt$test %in% c(

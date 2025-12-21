@@ -5,7 +5,7 @@
 #
 #
 #
-simulateData <- function( # user-specified model
+lav_data_simulate_old <- function( # user-specified model
                          model = NULL,
                          model.type = "sem",
                          # model modifiers
@@ -47,7 +47,7 @@ simulateData <- function( # user-specified model
   #    runif(1)               # initialize the RNG if necessary
   # RNGstate <- .Random.seed
 
-  # lavaanify
+  # lav_model_partable
   if (is.list(model)) {
     # two possibilities: either model is already lavaanified
     # or it is something else...
@@ -67,7 +67,7 @@ simulateData <- function( # user-specified model
       lav_msg_stop(gettext("model is a list, but not a parameterTable?"))
     }
   } else {
-    lav <- lavaanify(
+    lav <- lav_model_partable(
       model = model,
       meanstructure = meanstructure,
       int.ov.free = int.ov.free,
@@ -142,11 +142,11 @@ simulateData <- function( # user-specified model
     # so there is no need to make a distinction between numeric/ordered
     # here??
     ngroups <- lav_partable_ngroups(lav)
-    ov.names <- vnames(lav, "ov")
-    ov.nox <- vnames(lav, "ov.nox")
-    lv.names <- vnames(lav, "lv")
-    lv.y <- vnames(lav, "lv.y")
-    lv.nox <- vnames(lav, "lv.nox")
+    ov.names <- lav_partable_vnames(lav, "ov")
+    ov.nox <- lav_partable_vnames(lav, "ov.nox")
+    lv.names <- lav_partable_vnames(lav, "lv")
+    lv.y <- lav_partable_vnames(lav, "lv.y")
+    lv.nox <- lav_partable_vnames(lav, "lv.nox")
     ov.var.idx <- which(lav$op == "~~" & lav$lhs %in% ov.nox &
       lav$rhs == lav$lhs)
     lv.var.idx <- which(lav$op == "~~" & lav$lhs %in% lv.nox &
@@ -156,8 +156,8 @@ simulateData <- function( # user-specified model
         "if residual variances are specified, please use standardized=FALSE"))
     }
 
-    # new in 0.6-20: - use setResidualElements.LISREL
-    #                - use setVarianceComposites.LISREL
+    # new in 0.6-20: - use lav_lisrel_residual_variances
+    #                - use lav_lisrel_composites_variances
     dotdotdot <- list(...)
     dotdotdot$sample.nobs <- sample.nobs
     dotdotdot$fixed.x <- FALSE # for now
@@ -165,7 +165,7 @@ simulateData <- function( # user-specified model
     dotdotdot$composites <- composites
     dotdotdot$correlation <- TRUE # this is the trick
     tmp.fit <- do.call("lavaan", args = c(list(model = lav), dotdotdot))
-    # set/get parameters to invoke setResidualElements.LISREL
+    # set/get parameters to invoke lav_lisrel_residual_variances
     tmp.lav <- tmp.fit@ParTable
     tmp.x <- lav_model_get_parameters(tmp.fit@Model)
     tmp.model <- lav_model_set_parameters(tmp.fit@Model, x = tmp.x)
@@ -193,8 +193,8 @@ simulateData <- function( # user-specified model
 
     # this is what we did <0.6-20
     # fit <- lavaan(model = lav, sample.nobs = sample.nobs, ...)
-    # Sigma.hat <- computeSigmaHat(lavmodel = fit@Model)
-    # ETA <- computeVETA(lavmodel = fit@Model)
+    # Sigma.hat <- lav_model_sigma(lavmodel = fit@Model)
+    # ETA <- lav_model_veta(lavmodel = fit@Model)
 
     # if (lav_debug()) {
     #   cat("Sigma.hat:\n")
@@ -215,7 +215,7 @@ simulateData <- function( # user-specified model
     # }
     # # refit
     # fit <- lavaan(model = lav, sample.nobs = sample.nobs, ...)
-    # Sigma.hat <- computeSigmaHat(lavmodel = fit@Model)
+    # Sigma.hat <- lav_model_sigma(lavmodel = fit@Model)
 
     # if (lav_debug()) {
     #   cat("after stage 1:\n")
@@ -258,10 +258,10 @@ simulateData <- function( # user-specified model
   fit <- lavaan(model = lav, sample.nobs = sample.nobs, ...)
 
   # the model-implied moments for the population
-  Sigma.hat <- computeSigmaHat(lavmodel = fit@Model)
-  Mu.hat <- computeMuHat(lavmodel = fit@Model)
+  Sigma.hat <- lav_model_sigma(lavmodel = fit@Model)
+  Mu.hat <- lav_model_mu(lavmodel = fit@Model)
   if (fit@Model@categorical) {
-    TH <- computeTH(lavmodel = fit@Model)
+    TH <- lav_model_th(lavmodel = fit@Model)
   }
 
   if (lav_debug()) {
@@ -297,7 +297,7 @@ simulateData <- function( # user-specified model
       )
     } else {
       # first generate Z
-      Z <- ValeMaurelli1983(
+      Z <- lav_data_valemaurelli1983(
         n = sample.nobs[g],
         COR = cov2cor(COV),
         skewness = skewness, # FIXME: per group?
@@ -321,9 +321,9 @@ simulateData <- function( # user-specified model
     }
 
     # any categorical variables?
-    ov.ord <- vnames(lav, type = "ov.ord", group = group.values[g])
+    ov.ord <- lav_partable_vnames(lav, type = "ov.ord", group = group.values[g])
     if (length(ov.ord) > 0L) {
-      ov.names <- vnames(lav, type = "ov", group = group.values[g])
+      ov.names <- lav_partable_vnames(lav, type = "ov", group = group.values[g])
       # use thresholds to cut
       for (o in ov.ord) {
         o.idx <- which(o == ov.names)
@@ -353,7 +353,7 @@ simulateData <- function( # user-specified model
       }
       Data$group <- rep(1:ngroups, times = sample.nobs)
     }
-    var.names <- vnames(fit@ParTable, type = "ov", group = 1L)
+    var.names <- lav_partable_vnames(fit@ParTable, type = "ov", group = 1L)
     if (ngroups > 1L) var.names <- c(var.names, "group")
     names(Data) <- var.names
     if (return.fit) {
@@ -369,8 +369,9 @@ simulateData <- function( # user-specified model
     }
   }
 }
+lavSimulateData <- lav_data_simulate_old  # synonym #nolint
 
-Skewness <- function(x., N1 = TRUE) {
+lav_skewness <- function(x., N1 = TRUE) {
   x <- x.
   x <- x[!is.na(x)]
   N <- length(x)
@@ -384,7 +385,7 @@ Skewness <- function(x., N1 = TRUE) {
   skewness
 }
 
-Kurtosis <- function(x., N1 = TRUE) {
+lav_kurtosis <- function(x., N1 = TRUE) {
   x <- x.
   x <- x[!is.na(x)]
   N <- length(x)
@@ -397,50 +398,9 @@ Kurtosis <- function(x., N1 = TRUE) {
   kurtosis
 }
 
-# NOTE: as pointed out in Fleishman (1978), a real solution does not
-# always exist (for a/b/c/d) for all values of skew/kurtosis
-#
-# for example: skew = 3, only valid if kurtosis > 14 (approximately)
-#
-# fleishman eq 21 suggests: skew^2 < 0.0629576*kurtosis + 0.0717247
-# see figure 1 page 527
-#
-# note also that the a/b/c/d solution is not unique, although this seems
-# not to matter for generating the data
 
-# Fleishman (1978) cubic transformation method
-lav_fleishman1978 <- function(n = 100, skewness = 0, kurtosis = 0) {
-  system.function <- function(x, skewness, kurtosis) {
-    b <- x[1L]
-    c <- x[2L]
-    d <- x[3L]
-    eq1 <- b * b + 6 * b * d + 2 * c * c + 15 * d * d - 1
-    eq2 <- 2 * c * (b * b + 24 * b * d + 105 * d * d + 2) - skewness
-    eq3 <- 24 * (b * d + c * c * (1 + b * b + 28 * b * d) +
-      d * d * (12 + 48 * b * d + 141 * c * c + 225 * d * d)) - kurtosis
-    eq <- c(eq1, eq2, eq3)
-    sum(eq * eq) ## SS
-  }
 
-  out <- nlminb(
-    start = c(1, 0, 0), objective = system.function,
-    scale = 10,
-    control = list(trace = ifelse(lav_debug(), 1, 0), rel.tol = 1e-10),
-    skewness = skewness, kurtosis = kurtosis
-  )
-  if (out$convergence != 0 || out$objective > 1e-5)
-    lav_msg_warn(gettext("no convergence"))
-  b <- out$par[1L]
-  c <- out$par[2L]
-  d <- out$par[3L]
-  a <- -c
-
-  Z <- rnorm(n = n)
-  Y <- a + b * Z + c * Z * Z + d * Z * Z * Z
-  Y
-}
-
-ValeMaurelli1983 <- function(n = 100L, COR, skewness, kurtosis) {
+lav_data_valemaurelli1983 <- function(n = 100L, COR, skewness, kurtosis) {
   fleishman1978_abcd <- function(skewness, kurtosis) {
     system.function <- function(x, skewness, kurtosis) {
       b. <- x[1L]
@@ -461,7 +421,7 @@ ValeMaurelli1983 <- function(n = 100L, COR, skewness, kurtosis) {
       skewness = skewness, kurtosis = kurtosis
     )
     if (out$convergence != 0 || out$objective > 1e-5) {
-      lav_msg_warn(gettext("ValeMaurelli1983 method did not convergence,
+      lav_msg_warn(gettext("lav_data_valemaurelli1983 method did not convergence,
                    or it did not find the roots"))
     }
     b. <- out$par[1L]

@@ -9,12 +9,12 @@ lav_partable_check <- function(partable, categorical = FALSE) {
   }
 
   # get observed/latent variables
-  ov.names <- vnames(partable, "ov.nox") # no need to specify exo??
-  lv.names <- vnames(partable, "lv")
-  lv.names.c <- vnames(partable, "lv.composite")
+  ov.names <- lav_partable_vnames(partable, "ov.nox") # no need to specify exo??
+  lv.names <- lav_partable_vnames(partable, "lv")
+  lv.names.c <- lav_partable_vnames(partable, "lv.composite")
   lv.names.noc <- lv.names[!lv.names %in% lv.names.c]
   all.names <- c(ov.names, lv.names.noc)
-  ov.names.ord <- vnames(partable, "ov.ord")
+  ov.names.ord <- lav_partable_vnames(partable, "ov.ord")
 
   nlevels <- lav_partable_nlevels(partable)
 
@@ -25,7 +25,7 @@ lav_partable_check <- function(partable, categorical = FALSE) {
   }
 
   # we should have a (residual) variance for *each* ov/lv
-  # note: if lavaanify() has been used, this is always TRUE
+  # note: if lav_model_partable() has been used, this is always TRUE
   var.idx <- which(partable$op == "~~" &
     partable$lhs == partable$rhs & !partable$lhs %in% lv.names.c)
   missing.idx <- which(is.na(match(all.names, partable$lhs[var.idx])))
@@ -41,7 +41,7 @@ lav_partable_check <- function(partable, categorical = FALSE) {
   meanstructure <- any(partable$op == "~1")
 
   # if meanstructure, check for missing intercepts
-  # note if lavaanify() has been used, this is always TRUE
+  # note if lav_model_partable() has been used, this is always TRUE
   if (meanstructure) {
     # we should have a intercept for *each* ov/lv
     int.idx <- which(partable$op == "~1")

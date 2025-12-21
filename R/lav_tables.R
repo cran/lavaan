@@ -38,6 +38,9 @@ lavTables <- function(object,
                       # output format
                       output = "data.frame",
                       patternAsString = TRUE) {
+  # check object
+  object <- lav_object_check_version(object)
+
   # check input
   if (!(dimension == 0L || dimension == 1L || dimension == 2L)) {
     lav_msg_stop(gettext(
@@ -49,7 +52,7 @@ lavTables <- function(object,
   }
 
   # extract or create lavdata
-  lavdata <- lavData(object, ordered = categorical, group = group)
+  lavdata <- lav_lavdata(object, ordered = categorical, group = group)
 
   # is 'object' a lavaan object?
   lavobject <- NULL
@@ -187,7 +190,7 @@ lav_tables_pattern <- function(lavobject = NULL, lavdata = NULL,
   }
   # no support yet for mixture of endogenous ordered + numeric variables
   if (!is.null(lavobject) &&
-    length(lavNames(lavobject, "ov.nox")) > length(cat.idx)) {
+    length(lav_object_vnames(lavobject, "ov.nox")) > length(cat.idx)) {
     lav_msg_warn(gettext("some endogenous variables are not categorical"))
     return(data.frame(
       pattern = character(0L), nobs = integer(0L),
@@ -960,14 +963,14 @@ lav_tables_pairwise_model_pi <- function(lavobject = NULL) {
     # shortcut for all ordered - tablewise
     if (all(ov.types == "ordered") && !is.null(lavobject@Cache[[g]]$long)) {
       # FREQ.OBS <- c(FREQ.OBS, lavobject@Cache[[g]]$bifreq)
-      long2 <- LongVecTH.Rho(
+      long2 <- lav_pml_longvec_th_rho(
         no.x = nvar,
         all.thres = TH[[g]],
         index.var.of.thres = th.idx[[g]],
         rho.xixj = cors
       )
       # get expected probability per table, per pair
-      PI[[g]] <- pairwiseExpProbVec(
+      PI[[g]] <- lav_pml_expprob_vec(
         ind.vec = lavobject@Cache[[g]]$long,
         th.rho.vec = long2
       )
@@ -1014,7 +1017,7 @@ lav_tables_pairwise_sample_pi <- function(lavobject = NULL, lavdata = NULL) {
     }
     TH.IDX <- lavobject@SampleStats@th.idx
   } else if (!is.null(lavdata)) {
-    fit.un <- lavCor(object = lavdata, se = "none", output = "fit")
+    fit.un <- lav_object_cor(object = lavdata, se = "none", output = "fit")
     if (fit.un@Model@conditional.x) {
       COR <- fit.un@SampleStats@res.cov
       TH <- fit.un@SampleStats@res.th
@@ -1102,7 +1105,7 @@ lav_tables_resp_pi <- function(lavobject = NULL, lavdata = NULL,
     TH.IDX <- lavobject@SampleStats@th.idx
   } else {
     if (is.null(lavobject)) {
-      fit.un <- lavCor(object = lavdata, se = "none", output = "fit")
+      fit.un <- lav_object_cor(object = lavdata, se = "none", output = "fit")
       Sigma.hat <- if (fit.un@Model@conditional.x) fit.un@implied$res.cov else fit.un@implied$cov
       TH <- if (fit.un@Model@conditional.x) fit.un@implied$res.th else fit.un@implied$th
       TH.IDX <- fit.un@SampleStats@th.idx
@@ -1225,7 +1228,7 @@ lav_tables_table_format <- function(out, lavdata = lavdata,
       STAT <- out[[stat.idx]][out$group == g]
     }
     RN <- lavdata@ov.names[[g]]
-    OUT[[g]] <- getCov(STAT, diagonal = FALSE, lower = FALSE, names = RN)
+    OUT[[g]] <- lav_getcov(STAT, diagonal = FALSE, lower = FALSE, names = RN)
     # change diagonal elements: replace by univariate stat
     # if possible
     diag(OUT[[g]]) <- as.numeric(NA)
@@ -1318,4 +1321,103 @@ lav_tables_cells_format <- function(out, lavdata = lavdata,
   }
 
   OUT
+}
+
+
+
+# The function lav_tables_univariate_freq_cell computes the univariate (one-way) frequency tables.
+# The function closely folows the "logic" of the lavaan function
+# lav_tables_pairwise_freq_cell.
+# The output is either a list or a data.frame depending on the value the logical
+# input argument as.data.frame. Either way, the same information is contained which is:
+# a) the observed (univariate) frequencies f_ia, i=1,...,p (variables),
+#    a=1,...,ci (response categories), with a index running faster than i index.
+# b) an index vector with the name varb which indicates which variable each frequency refers to.
+# c) an index vector with the name group which indicates which group each frequency
+#    refers to when multi-group analysis.
+# d) an index vector with the name level which indicates which level within
+#    each ordinal variable each frequency refers to.
+# e) a vector nobs which gives how many cases where considered to compute the
+#    corresponding frequency. Since we use the available data for each variable
+#    when missing=="available_cases" we expect these numbers to differ when
+#    missing values are present.
+# f) an index vector with the name id indexing each univariate table,
+#    1 goes to first variable in the first group, 2 to 2nd variable in the second
+#    group and so on. The last table has the index equal to (no of groups)*(no of variables).
+
+lav_tables_univariate_freq_cell <- function(lavdata = NULL,
+                                            as.data.frame. = TRUE) {
+  # shortcuts
+  vartable <- as.data.frame(lavdata@ov, stringsAsFactors = FALSE)
+  X <- lavdata@X
+  ov.names <- lavdata@ov.names
+  ngroups <- lavdata@ngroups
+
+  # identify 'categorical' variables
+  cat.idx <- which(vartable$type %in% c("ordered", "factor"))
+
+  # do we have any categorical variables?
+  if (length(cat.idx) == 0L) {
+    lav_msg_stop(gettext("no categorical variables are found"))
+  }
+
+  # univariate tables
+  univariate.tables <- vartable$name[cat.idx]
+  univariate.tables <- rbind(univariate.tables,
+    seq_len(length(univariate.tables)),
+    deparse.level = 0
+  )
+  ntables <- ncol(univariate.tables)
+
+  # for each group, for each pairwise table, collect information
+  UNI_TABLES <- vector("list", length = ngroups)
+  for (g in 1:ngroups) {
+    UNI_TABLES[[g]] <- apply(univariate.tables,
+      MARGIN = 2,
+      FUN = function(x) {
+        idx1 <- which(vartable$name == x[1])
+        id <- (g - 1) * ntables + as.numeric(x[2])
+        ncell <- vartable$nlev[idx1]
+
+        # compute one-way observed frequencies
+        Y1 <- X[[g]][, idx1]
+        UNI_FREQ <- tabulate(Y1, nbins = max(Y1, na.rm = TRUE))
+
+        list(
+          id = rep.int(id, ncell),
+          varb = rep.int(x[1], ncell),
+          group = rep.int(g, ncell),
+          nobs = rep.int(sum(UNI_FREQ), ncell),
+          level = seq_len(ncell),
+          obs.freq = UNI_FREQ
+        )
+      }
+    )
+  }
+
+  if (as.data.frame.) {
+    for (g in 1:ngroups) {
+      UNI_TABLE <- UNI_TABLES[[g]]
+      UNI_TABLE <- lapply(UNI_TABLE, as.data.frame,
+        stringsAsFactors = FALSE
+      )
+      if (g == 1) {
+        out <- do.call(rbind, UNI_TABLE)
+      } else {
+        out <- rbind(out, do.call(rbind, UNI_TABLE))
+      }
+    }
+    if (g == 1) {
+      # remove group column
+      out$group <- NULL
+    }
+  } else {
+    if (ngroups == 1L) {
+      out <- UNI_TABLES[[1]]
+    } else {
+      out <- UNI_TABLES
+    }
+  }
+
+  out
 }

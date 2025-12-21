@@ -1,6 +1,6 @@
-\name{estfun}
-\alias{estfun.lavaan}
+\name{lavScores}
 \alias{lavScores}
+\alias{estfun.lavaan}
 \title{Extract Empirical Estimating Functions}
 \description{
 A function for extracting the empirical estimating functions of a fitted 

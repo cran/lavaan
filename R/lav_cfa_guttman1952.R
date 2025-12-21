@@ -26,6 +26,12 @@ lav_cfa_guttman1952 <- function(S,
   B[lambda.marker.idx] <- 1L
   B[lambda.nonzero.idx] <- 1L
 
+  # this method does not support crossloadings!
+  if (any(rowSums(B) > 1)) {
+    lav_msg_stop(gettext("the guttman1952 procedure does not support ",
+                       "crossloadings; consider fabin or bentler1982 instead"))
+  }
+
   # if we wish to keep SminTheta PD, we must keep theta within bounds
   if (force.pd) {
     theta.bounds <- TRUE
@@ -141,11 +147,10 @@ lav_cfa_guttman1952 <- function(S,
     }
   } else {
     # default, if no (in)equality constraints
-
-    YS.COR0 <- YS.COR
-    YS.COR0[t(B) != 1] <- 0
-
-    LAMBDA <- t(YS.COR0)
+    LAMBDA <- t(solve(PHI, YS.COR)) # = unconstrained EFA version
+    #YS.COR0 <- YS.COR
+    #YS.COR0[t(B) != 1] <- 0
+    #LAMBDA <- t(YS.COR0)
   }
 
   # rescale LAMBDA, so that 'marker' indicator == 1
@@ -200,6 +205,11 @@ lav_cfa_guttman1952_internal <- function(lavobject = NULL, # convenience
   if (is.null(lavpta)) {
     lavpta <- lav_partable_attributes(lavpartable)
     lavpartable <- lav_partable_set_cache(lavpartable, lavpta)
+  }
+
+  if (missing(zero.after.efa) &&
+    !is.null(lavoptions$estimator.args$zero.after.efa)) {
+    zero.after.efa <- lavoptions$estimator.args$zero.after.efa
   }
 
   if (missing(psi.mapping) &&

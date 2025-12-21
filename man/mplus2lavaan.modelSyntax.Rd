@@ -1,9 +1,11 @@
-\name{mplus2lavaan.modelSyntax}
+\name{lav_mplus_syntax_model}
+\alias{lav_mplus_syntax_model}
 \alias{mplus2lavaan.modelSyntax}
 \title{Convert Mplus model syntax to lavaan}
 \description{
 Converts Mplus model syntax into lavaan model syntax.}
 \usage{
+lav_mplus_syntax_model(syntax)
 mplus2lavaan.modelSyntax(syntax)
 }
 \arguments{
@@ -12,13 +14,13 @@ mplus2lavaan.modelSyntax(syntax)
   requires correct usage of newline characters. If \code{syntax} is a
   vector of multiple strings, these will be joined with newlines prior
   to conversion. Alternatively, \code{\\n} characters can be included
-  inline in \code{syntax}.}  
+  inline in \code{syntax}.} 
 }
 \value{
 A character string of converted \code{lavaan} model syntax.
 }
 \author{Michael Hallquist}
-\seealso{\code{\link{mplus2lavaan}}}
+\seealso{\code{\link{lav_mplus_lavaan}}}
 \examples{
 \dontrun{
 syntax <- '
@@ -27,7 +29,7 @@ syntax <- '
     x3 (1);
     x2 (1);
 '
-lavSyntax <- mplus2lavaan.modelSyntax(syntax)
+lavSyntax <- lav_mplus_syntax_model(syntax)
 cat(lavSyntax)
 }
 }

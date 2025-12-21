@@ -13,35 +13,35 @@ FLAT <- lavParseModelString(model)
 lavNames(FLAT)
 lavNames(FLAT, "lv")
 
-# lavaanify()
+# lavParTable()
 # - first creates FLAT
 # - needs information from the data (eg number of groups)
 # - builds the initial parameter table
 # - the parameter table is the core representation of the model in lavaan
-lavaanify(model)
+lavParTable(model)
 
 # if sem/cfa is used, more parameters are set free
-lavaanify(model, auto = TRUE)
+lavParTable(model, auto = TRUE)
 
 # example: equality constraints using labels
 model <- 'f =~ x1 + a*x2 + a*x3'
-lavaanify(model, auto = TRUE)
+lavParTable(model, auto = TRUE)
 
 # alternative for 'simple' equality constraints
 # (will become the default soon)
-lavaanify(model, auto = TRUE, ceq.simple = TRUE)
+lavParTable(model, auto = TRUE, ceq.simple = TRUE)
 
 # explicit equality constraints
 model <- 'f =~ x1 + a*x2 + b*x3; a == b'
-lavaanify(model, auto = TRUE, ceq.simple = TRUE)
+lavParTable(model, auto = TRUE, ceq.simple = TRUE)
 
 # multiple groups/blocks
 model <- 'f =~ x1 + c(a1,a2)*x2 + c(b1, b2)*x3'
-lavaanify(model, auto = TRUE, ngroups = 2)
+lavParTable(model, auto = TRUE, ngroups = 2)
 
 # matrix representation: LISREL-all-y
 model <- 'f =~ x1 + x2 + x3'
-PT <- lavaanify(model, auto = TRUE, as.data.frame. = TRUE)
+PT <- lavParTable(model, auto = TRUE, as.data.frame. = TRUE)
 PT
 # map every parameter to a matrix element
 MAT <- as.data.frame(lavaan:::lav_lisrel(PT))
@@ -70,7 +70,7 @@ MLIST <- Model@GLIST
 # MLIST is the matrix representation of a single block
 # MLIST is used to compute model-based statistics, e.g.,
 # the model-implied variance-covariance matrix
-lavaan:::computeSigmaHat.LISREL(MLIST)
+lavaan:::lav_lisrel_sigma(MLIST)
 
 
 
@@ -84,8 +84,8 @@ lavaan:::computeSigmaHat.LISREL(MLIST)
 #   lav_options_set() # lav_options.R
 
 # 3. check the (raw) data, or the sample statistics
-#   lavData()
-lavdata <- lavaan:::lavData(data = HolzingerSwineford1939,
+#   lav_lavdata()
+lavdata <- lavaan:::lav_lavdata(data = HolzingerSwineford1939,
                             ov.names = c("x1", "x2", "x3"))
 slotNames(lavdata)
 lavdata@ov.names
@@ -94,7 +94,7 @@ lavdata@X[[1]] # the raw data in group/block 1
 
 # 4. lavpartable: create the parameter table
 # needs to know: how many groups, how many categories, ...
-lavpartable <- lavaanify(model = FLAT, auto = TRUE)
+lavpartable <- lavParTable(model = FLAT, auto = TRUE)
 
 # 4b. compute and store partable attributes (ov.names, ov.names.x, ...)
 lavpta <- lav_partable_attributes(lavpartable)
@@ -282,10 +282,10 @@ fit.indep <- try(lavaan:::lav_object_independence(object = NULL,
 # PART 3: extractor functions
 fit <- sem(model = 'f =~ x1 + x2 + x3 + x4', data = HolzingerSwineford1939)
 
-parameterEstimates(fit)
+lavParameterEstimates(fit)
 # = subset of parTable(fit), but with additional columsn (z, pvalues, ...)
 
-parameterEstimates(fit, output = "text")
+lavParameterEstimates(fit, output = "text")
 # this is a big part of the summary() output
 
 # summary()
@@ -408,15 +408,9 @@ fit@baseline$test$standard
 # 4) xxx_sam.R
 # 5) xxx_fsr.R (only for repro reasons; access via lavaan:::fsr())
 
-# mixture of new, old, and very old code
-# very old code: functions do not start with lav_ prefix
-# for example:
-lavaan:::computeSigmaHat
-
 # files that start with ctr_  contain contributed code
-# written by others
-# for example: ctr_pml_plrt.R (written by Myrsini Katsikatsou)
-# (with only minor edits by YR)
+# written by others (although we are slowly converting them to lav_
+# files)
 
 # 00class.R contains S4 class definitions
 # 00generic.R defines 'generic' functions (that can be specialized)
@@ -477,7 +471,7 @@ lavaan:::computeSigmaHat
         x <- x / parscale
 
         # update GLIST (change `state') and make a COPY!
-        GLIST <- lav_model_x2GLIST(lavmodel, x = x)
+        GLIST <- lav_model_x2glist(lavmodel, x = x)
 
         fx <- lav_model_objective(lavmodel       = lavmodel,
                                   GLIST          = GLIST,
@@ -516,9 +510,9 @@ lavaan:::computeSigmaHat
 
 # lav_model_objective() can be found in lav_model_objective.R
 # 1) compute model implied summary statistics (for each group)
-#    using eg computeSigmaHat()
+#    using eg lav_model_sigma()
 # 2) compute value discrepancy function
-#    eg estimator.GLS() or estimator.ML() # see lav_objective.R
+#    eg lav_model_objective_gls() or lav_model_objective_ml() # see lav_objective.R
 # 3) if multiple groups, combine the values using group weights
 # 4) return value (fx)
 

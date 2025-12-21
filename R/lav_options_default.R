@@ -191,6 +191,10 @@ lav_options_default <- function() {
                                  regression = "lm", lisrel = "EQS",
                                  eqs = "EQS", lm = "lm", mplus = "Mplus"
   ))
+  elm("gls.v11.mplus", "default", chr = "default", bl = TRUE)
+  elm("gamma.vcov.mplus", "default", chr = "default", bl = TRUE)
+  elm("gamma.wls.mplus", "default", chr = "default", bl = TRUE)
+  elm("information.expected.mplus", "default", chr = "default", bl = TRUE)
 
   # model modifiers
   elm("meanstructure", "default", chr = "default", bl = TRUE)
@@ -340,8 +344,10 @@ lav_options_default <- function() {
     robust.cluster = "robust.cluster",
     robust.cluster.sem = "robust.cluster.sem",
     sandwich = "robust.huber.white", robust.sem = "robust.sem",
+    robust.sem.nt = "robust.sem.nt",
     two.stage = "two.stage", robust.two.stage = "robust.two.stage",
     bootstrap = "bootstrap", boot = "bootstrap", first.order = "first.order",
+    robust.mlm.nt = "robust.sem.nt",
     robust.mlm = "robust.sem", robust.mlr = "robust.huber.white",
     observed = "observed", expected = "expected"),
     oklen = c(1L, -1L)
@@ -351,7 +357,8 @@ lav_options_default <- function() {
 
   # information (se + test)
   elm("information", c("default", "default"), chr = c(
-    "default", "expected", "observed", "first.order"), oklen = c(1L, 2L))
+    "default", "expected", "observed", "first.order"),
+    oklen = c(1L, 2L))
   elm("h1.information", c("structured", "structured"), chr = c(
     "structured", "unstructured"), oklen =  c(1L, 2L))
   elm("observed.information", c("hessian", "default"), chr = c(
@@ -376,6 +383,9 @@ lav_options_default <- function() {
   elm("omega.h1.information.meat", "default", chr = c(
     "default", "structured", "unstructured"
   ))
+
+  # test statistic for fit measures
+  elm("standard.test", "standard", oklen = c(1L, 100L))
 
   # test statistic for scaling
   elm("scaled.test", "standard", oklen = c(1L, 100L))
@@ -449,6 +459,7 @@ lav_options_default <- function() {
 
   # sanity checks
   elm("check.start", TRUE, bl = TRUE)
+  elm("check.sigma.pd", "chol", chr = c("chol", "eigen")) # stored in env
   elm("check.post", TRUE, bl = TRUE)
   elm("check.gradient", TRUE, bl = TRUE)
   elm("check.vcov", TRUE, bl = TRUE)
@@ -460,6 +471,7 @@ lav_options_default <- function() {
   elm("h1", TRUE, bl = TRUE)
   elm("baseline", TRUE, bl = TRUE)
   elm("baseline.conditional.x.free.slopes", TRUE, bl = TRUE)
+  elm("baseline.fixed.x.free.cov", TRUE, bl = TRUE)
   elm("implied", TRUE, bl = TRUE)
   elm("loglik", TRUE, bl = TRUE)
 
@@ -473,9 +485,16 @@ lav_options_default <- function() {
   # categorical
   elm("categorical", "default", chr = "default", bl = TRUE)
 
+  # sort list and sublists
+  for (nm in names(opt.default)) {
+      if (is.list(opt.default[[nm]]))
+        opt.default[[nm]] <- opt.default[[nm]][sort(names(opt.default[[nm]]))]
+    }
+  opt.default <- opt.default[sort(names(opt.default))]
   # ------------- store info in lavaan environment ---------------
   assign("opt.default", opt.default, lavaan_cache_env)
   assign("opt.check", opt.check, lavaan_cache_env)
+  assign("opt.check.sigma.pd", "chol", lavaan_cache_env)
 
   # return defaults
   return(opt.default)

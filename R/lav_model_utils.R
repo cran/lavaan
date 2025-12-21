@@ -78,11 +78,7 @@ lav_model_set_parameters <- function(lavmodel = NULL, x = NULL) {
     tmp[[mm]][m.free.idx] <- x[x.free.idx]
   }
 
-  if (.hasSlot(lavmodel, "correlation")) {
-    correlation <- lavmodel@correlation
-  } else {
-    correlation <- FALSE
-  }
+  correlation <- lavmodel@correlation
 
   # categorical? set categorical theta elements (if any)
   if (lavmodel@categorical || correlation) {
@@ -98,7 +94,7 @@ lav_model_set_parameters <- function(lavmodel = NULL, x = NULL) {
         )) {
           if (lavmodel@parameterization == "delta") {
             tmp[mm.in.group] <-
-              setResidualElements.LISREL(
+              lav_lisrel_residual_variances(
                 MLIST = tmp[mm.in.group],
                 num.idx = lavmodel@num.idx[[g]],
                 ov.y.dummy.ov.idx = lavmodel@ov.y.dummy.ov.idx[[g]],
@@ -106,7 +102,7 @@ lav_model_set_parameters <- function(lavmodel = NULL, x = NULL) {
               )
           } else if (lavmodel@parameterization == "theta") {
             tmp[mm.in.group] <-
-              setDeltaElements.LISREL(
+              lav_lisrel_delta(
                 MLIST = tmp[mm.in.group],
                 num.idx = lavmodel@num.idx[[g]]
               )
@@ -125,6 +121,8 @@ lav_model_set_parameters <- function(lavmodel = NULL, x = NULL) {
     }
   }
 
+  #if (lavmodel@composites) {
+  # for package stdmod only! (vignette stdmod_lavaan uses old fit object)
   if (.hasSlot(lavmodel, "composites") && lavmodel@composites) {
     nmat <- lavmodel@nmat
     if (lavmodel@representation == "LISREL") {
@@ -133,7 +131,7 @@ lav_model_set_parameters <- function(lavmodel = NULL, x = NULL) {
         mm.in.group <- 1:nmat[g] + cumsum(c(0L, nmat))[g]
 
         tmp[mm.in.group] <-
-          setVarianceComposites.LISREL(MLIST = tmp[mm.in.group])
+          lav_lisrel_composites_variances(MLIST = tmp[mm.in.group])
       }
     } else {
       cat("FIXME: deal with Composites if representation = RAM")
@@ -147,15 +145,10 @@ lav_model_set_parameters <- function(lavmodel = NULL, x = NULL) {
 
 # create a standalone GLIST, filled with (new) x values
 # (avoiding a copy of lavmodel)
-lav_model_x2GLIST <- function(lavmodel = NULL, x = NULL,
+lav_model_x2glist <- function(lavmodel = NULL, x = NULL,
                               type = "free", setDelta = TRUE,
                               m.el.idx = NULL, x.el.idx = NULL) {
-  if (.hasSlot(lavmodel, "correlation")) {
-    correlation <- lavmodel@correlation
-  } else {
-    correlation <- FALSE
-  }
-
+  correlation <- lavmodel@correlation
 
   GLIST <- lavmodel@GLIST
   for (mm in 1:length(GLIST)) {
@@ -202,7 +195,7 @@ lav_model_x2GLIST <- function(lavmodel = NULL, x = NULL,
   #            # which mm belong to group g?
   #            mm.in.group <- 1:nmat[g] + cumsum(c(0L,nmat))[g]
   #            GLIST[mm.in.group] <-
-  #                setDeltaElements.LISREL(MLIST = GLIST[mm.in.group],
+  #                lav_lisrel_delta(MLIST = GLIST[mm.in.group],
   #                    num.idx = lavmodel@num.idx[[g]])
   #        }
   #    }
@@ -217,7 +210,7 @@ lav_model_x2GLIST <- function(lavmodel = NULL, x = NULL,
 
         if (lavmodel@parameterization == "delta") {
           GLIST[mm.in.group] <-
-            setResidualElements.LISREL(
+            lav_lisrel_residual_variances(
               MLIST = GLIST[mm.in.group],
               num.idx = lavmodel@num.idx[[g]],
               ov.y.dummy.ov.idx = lavmodel@ov.y.dummy.ov.idx[[g]],
@@ -225,7 +218,7 @@ lav_model_x2GLIST <- function(lavmodel = NULL, x = NULL,
             )
         } else if (lavmodel@parameterization == "theta") {
           GLIST[mm.in.group] <-
-            setDeltaElements.LISREL(
+            lav_lisrel_delta(
               MLIST = GLIST[mm.in.group],
               num.idx = lavmodel@num.idx[[g]]
             )
@@ -236,7 +229,7 @@ lav_model_x2GLIST <- function(lavmodel = NULL, x = NULL,
     }
   }
 
-  if (.hasSlot(lavmodel, "composites") && lavmodel@composites) {
+  if (lavmodel@composites) {
     nmat <- lavmodel@nmat
     if (lavmodel@representation == "LISREL") {
       for (g in 1:lavmodel@nblocks) {
@@ -244,7 +237,7 @@ lav_model_x2GLIST <- function(lavmodel = NULL, x = NULL,
         mm.in.group <- 1:nmat[g] + cumsum(c(0L, nmat))[g]
 
         GLIST[mm.in.group] <-
-          setVarianceComposites.LISREL(MLIST = GLIST[mm.in.group])
+          lav_lisrel_composites_variances(MLIST = GLIST[mm.in.group])
       }
     } else {
       cat("FIXME: deal with Composites when representation = RAM")
@@ -311,4 +304,4 @@ lav_model_dmmdpar <- function(lavmodel, target = "theta", group = 1L) {
 # backwards compatibility
 # getModelParameters <- lav_model_get_parameters
 # setModelParameters <- lav_model_set_parameters
-# x2GLIST            <- lav_model_x2GLIST
+# x2GLIST            <- lav_model_x2glist
