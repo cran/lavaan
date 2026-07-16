@@ -1,5 +1,5 @@
 # return 'attributes' of a lavaan partable -- generate a new set if necessary
-lav_partable_attributes <- function(partable, pta = NULL) {
+lav_pt_attributes <- function(partable, pta = NULL) {
   if (is.null(pta)) {
     # attached to partable?
     pta <- attributes(partable)
@@ -13,30 +13,30 @@ lav_partable_attributes <- function(partable, pta = NULL) {
   }
 
   # vnames
-  pta$vnames <- lav_partable_vnames(partable, type = "*")
+  pta$vnames <- lav_pt_vnames(partable, type = "*")
 
   # vidx
-  tmp.ov <- pta$vnames$ov
-  tmp.lv <- pta$vnames$lv
+  tmp_ov <- pta$vnames$ov
+  tmp_lv <- pta$vnames$lv
   nblocks <- length(pta$vnames$ov)
   pta$vidx <- lapply(names(pta$vnames), function(v) {
     lapply(seq_len(nblocks), function(b) {
       if (v == "lv.marker") {
-        match(pta$vnames[[v]][[b]], tmp.ov[[b]])
-      } else if (grepl("lv", v)) {
-        match(pta$vnames[[v]][[b]], tmp.lv[[b]])
-      } else if (grepl("th", v)) {
+        match(pta$vnames[[v]][[b]], tmp_ov[[b]])
+      } else if (grepl("lv", v, fixed = TRUE)) {
+        match(pta$vnames[[v]][[b]], tmp_lv[[b]])
+      } else if (grepl("th", v, fixed = TRUE)) {
         # thresholds have '|t' pattern
-        tmp.th <- sapply(strsplit(pta$vnames[[v]][[b]],
+        tmp_th <- sapply(strsplit(pta$vnames[[v]][[b]],
           "|t",
           fixed = TRUE
         ), "[[", 1L)
-        match(tmp.th, tmp.ov[[b]])
-      } else if (grepl("eqs", v)) {
+        match(tmp_th, tmp_ov[[b]])
+      } else if (grepl("eqs", v, fixed = TRUE)) {
         # mixture of tmp.ov/tmp.lv
         integer(0L)
       } else {
-        match(pta$vnames[[v]][[b]], tmp.ov[[b]])
+        match(pta$vnames[[v]][[b]], tmp_ov[[b]])
       }
     })
   })
@@ -49,10 +49,10 @@ lav_partable_attributes <- function(partable, pta = NULL) {
   pta$nblocks <- nblocks
 
   # ngroups
-  pta$ngroups <- lav_partable_ngroups(partable)
+  pta$ngroups <- lav_pt_ngroups(partable)
 
   # nlevels
-  pta$nlevels <- lav_partable_nlevels(partable)
+  pta$nlevels <- lav_pt_nlevels(partable)
 
   # nvar
   pta$nvar <- lapply(pta$vnames$ov, length)

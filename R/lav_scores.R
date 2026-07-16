@@ -16,13 +16,13 @@
 # YR 16 Feb 2016: adapt to changed @Mp slot elements; add remove.empty.cases=
 #                 argument
 # YR 12 Mar 2024: make lintr (more) happy; include WLS code from Franz Classe
-#                 move ML-specific code to lav_scores_ml() function
+#                 move ML-specific code to lav_sc_ml() function
 # YR 26 Apr 2025: add lav_scores_gls()
 
-lav_scores <- function(object, scaling = FALSE, # nolint
-                                       ignore.constraints = FALSE,
-                                       remove.duplicated = TRUE,
-                                       remove.empty.cases = TRUE) {
+lav_sc <- function(object, scaling = FALSE,
+                   ignore_constraints = FALSE,
+                   remove_duplicated = TRUE,
+                   remove_empty_cases = TRUE) {
   stopifnot(inherits(object, "lavaan"))
 
   # check object
@@ -30,13 +30,20 @@ lav_scores <- function(object, scaling = FALSE, # nolint
 
   # what if estimator is not ML or WLS?
   # avoid hard error (using stop); throw a warning, and return an empty matrix
-  if (!object@Options$estimator %in% c("ML", "WLS", "GLS", "ULS")) {
-    lav_msg_warn(gettext("scores only availalbe if estimator is ML"))
+  if (!object@Options$estimator %in% c("ML", "WLS", "GLS", "ULS", "PML")) {
+    lav_msg_warn(gettext("scores only available if estimator is ML"))
     return(matrix(0, 0, 0))
   }
 
   # check if conditional.x = TRUE
-  if (object@Model@conditional.x) {
+  # (exceptions: PML supports exogenous covariates through the pairwise
+  # likelihood machinery itself; for ML (single-level, continuous) the
+  # lav_mvreg_* score kernels are used)
+  if (object@Model@conditional.x &&
+      !(object@Options$estimator == "PML" ||
+        (object@Options$estimator == "ML" &&
+         !object@Model@categorical &&
+         object@Data@nlevels == 1L))) {
     lav_msg_stop(gettext("scores not available (yet) if conditional.x = TRUE"))
   }
 
@@ -54,26 +61,32 @@ lav_scores <- function(object, scaling = FALSE, # nolint
   # ntot <- max( object@Data@case.idx[[ object@Data@ngroups ]] )
   ntab <- unlist(lavdata@norig)
   ntot <- sum(ntab)
-  npar <- lav_object_inspect_npar(object, ceq = FALSE)
+  npar <- lav_inspect_npar(object, ceq = FALSE)
+  # with simple equality constraints (ceq.simple), the casewise scores are first
+  # computed in the larger 'unco' space (one column per non-collapsed parameter,
+  # matching Delta); they are collapsed to the free parameters further below
+  if (lavmodel@ceq.simple.only) {
+    npar <- lavmodel@nx.unco
+  }
 
   if (object@Options$estimator == "ML") {
     moments <- fitted(object)
-    score_matrix <- lav_scores_ml(
+    score_matrix <- lav_sc_ml(
       ntab = ntab, ntot = ntot, npar = npar,
       moments = moments, lavdata = lavdata, lavsamplestats = lavsamplestats,
       lavmodel = lavmodel, lavoptions = lavoptions, scaling = scaling
     )
   } else if (object@Options$estimator == "WLS" && lavmodel@categorical) {
     # check if ALL observed variables are ordered
-    ov.names <- unlist(lavdata@ov.names)
-    ov.idx <- which(lavdata@ov$name %in% ov.names)
-    if (!all(lavdata@ov$type[ov.idx] == "ordered")) {
+    ov_names <- unlist(lavdata@ov.names)
+    ov_idx <- which(lavdata@ov$name %in% ov_names)
+    if (!all(lavdata@ov$type[ov_idx] == "ordered")) {
       lav_msg_stop(gettext(
         "WLS scores only available if all observed variables are ordered."))
     }
 
     # compute WLS scores
-    score_matrix <- lav_scores_wls(
+    score_matrix <- lav_sc_wls(
       ntab = ntab, ntot = ntot, npar = npar,
       lavdata = lavdata, lavsamplestats = lavsamplestats,
       lavmodel = lavmodel, lavoptions = lavoptions
@@ -81,195 +94,253 @@ lav_scores <- function(object, scaling = FALSE, # nolint
   } else if (!lavmodel@categorical &&
              object@Options$estimator %in% c("GLS", "ULS", "WLS")) {
     # compute WLS/GLS/ULS `scores'
-    score_matrix <- lav_scores_ls(
+    score_matrix <- lav_sc_ls(
       ntab = ntab, ntot = ntot, npar = npar,
       lavdata = lavdata, lavsamplestats = lavsamplestats,
       lavmodel = lavmodel, lavoptions = lavoptions
+    )
+  } else if (object@Options$estimator == "PML") {
+    # casewise scores of the pairwise log-likelihood
+    score_matrix <- lav_sc_pml(
+      ntot = ntot, npar = npar,
+      lavdata = lavdata, lavsamplestats = lavsamplestats,
+      lavmodel = lavmodel, lavimplied = object@implied,
+      lavcache = object@Cache
     )
   } else {
     # should not happen
     lav_msg_fixme("this should not happen")
   }
 
+  # sampling weights? the casewise score contributions become wt_i * s_i,
+  # so that the column sums equal the (weighted) gradient (= 0 at the MLE),
+  # and crossprod() yields the design-based information that is also used
+  # for the (robust) standard errors. This is a no-op without weights.
+  if (length(lavdata@sampling.weights) > 0L) {
+    wt_full <- numeric(ntot)
+    for (g in seq_len(lavdata@ngroups)) {
+      wt_full[lavdata@case.idx[[g]]] <- lavdata@weights[[g]]
+    }
+    score_matrix <- score_matrix * wt_full
+  }
+
   # handle empty rows
-  if (remove.empty.cases) {
+  if (remove_empty_cases) {
     # empty.idx <- which( apply(score_matrix, 1L,
     #                        function(x) sum(is.na(x))) == ncol(score_matrix) )
-    empty.idx <- unlist(lapply(lavdata@Mp, "[[", "empty.idx"))
-    if (length(empty.idx) > 0L) {
-      score_matrix <- score_matrix[-empty.idx, , drop = FALSE]
+    empty_idx <- unlist(lapply(lavdata@Mp, "[[", "empty.idx"))
+    if (length(empty_idx) > 0L) {
+      score_matrix <- score_matrix[-empty_idx, , drop = FALSE]
     }
   }
 
   # provide column names
-  colnames(score_matrix) <- names(lav_object_inspect_coef(object,
-    type = "free", add.labels = TRUE
+  colnames(score_matrix) <- names(lav_inspect_coef(object,
+    type = "free", add_labels = TRUE
   ))
 
-  # handle general constraints, so that the sum of the columns equals zero
-  if (!ignore.constraints &&
-    sum(
-      lavmodel@ceq.linear.idx, lavmodel@ceq.nonlinear.idx,
-      lavmodel@cin.linear.idx, lavmodel@cin.nonlinear.idx
-    ) > 0) {
-    r_matrix <- object@Model@con.jac[, ]
-    pre <- lav_constraints_lambda_pre(object)
-    # LAMBDA <- -1 * t(pre %*% t(score_matrix))
-    # RLAMBDA <- t(t(r_matrix) %*% t(LAMBDA))
-    score_matrix <- score_matrix - t(t(r_matrix) %*% pre %*% t(score_matrix))
+  # handle general EQUALITY constraints, so that the sum of the columns
+  # equals zero
+  # note: for ceq.simple.only models there are no explicit ceq/cin indices, but
+  # the (synthesized) con.jac encodes the simple equalities in the 'unco' space;
+  # projecting here makes the full (remove.duplicated = FALSE) scores respect the
+  # constraints, exactly as for explicit equality constraints. This projection
+  # does NOT affect the collapsed scores below, since con.jac %*% ceq.simple.K = 0
+  #
+  # INEQUALITY constraints are excluded from the projection (fixed July
+  # 2026): at an interior solution their Lagrange multipliers are zero and
+  # the estimator's scores have genuine sampling variability in those
+  # directions; projecting on them (as the old code did, for ALL con.jac
+  # rows) forced those score components to sum to zero and corrupted the
+  # scores -- eg for any fit with bounds = "wide.zerovar", whose bounds are
+  # synthesized as linear cin rows.
+  if (!ignore_constraints && nrow(lavmodel@con.jac) > 0L) {
+    r_full <- lavmodel@con.jac[, , drop = FALSE]
+    # equality rows of con.jac (the "ceq.idx" attribute); for the
+    # synthesized ceq.simple con.jac (no explicit constraints) all rows are
+    # equalities. If the attribute is absent (very old objects), fall back
+    # to the historical all-rows behaviour.
+    ceq_rows <- attr(lavmodel@con.jac, "ceq.idx")
+    if (is.null(ceq_rows)) {
+      if (lavmodel@ceq.simple.only ||
+          sum(lavmodel@ceq.linear.idx, lavmodel@ceq.nonlinear.idx) > 0) {
+        ceq_rows <- seq_len(nrow(r_full))
+      } else {
+        ceq_rows <- integer(0L)
+      }
+    }
+    if (length(ceq_rows) > 0L) {
+      if (length(ceq_rows) < nrow(r_full)) {
+        # drop the INEQUALITY rows BEFORE computing the multipliers (the
+        # 'pre' factor is built from the full constraint jacobian and is
+        # not row-separable)
+        object@Model@con.jac <- r_full[ceq_rows, , drop = FALSE]
+      }
+      r_matrix <- object@Model@con.jac[, , drop = FALSE]
+      pre <- lav_con_lambda_pre(object)
+      # LAMBDA <- -1 * t(pre %*% t(score_matrix))
+      # RLAMBDA <- t(t(r_matrix) %*% t(LAMBDA))
+      score_matrix <- score_matrix -
+        t(t(r_matrix) %*% pre %*% t(score_matrix))
+    }
   }
 
   # handle simple equality constraints
-  if (remove.duplicated && lavmodel@eq.constraints) {
-    simple.flag <- lav_constraints_check_simple(lavmodel)
-    if (simple.flag) {
-      k_matrix <- lav_constraints_R2K(lavmodel)
+  if (remove_duplicated && lavmodel@eq.constraints) {
+    simple_flag <- lav_con_check_simple(lavmodel)
+    if (simple_flag) {
+      k_matrix <- lav_con_r2k(lavmodel)
       score_matrix <- score_matrix %*% k_matrix
     } else {
       lav_msg_warn(gettext(
         "remove.duplicated is TRUE, but equality constraints do not appear
         to be simple; returning full scores"))
     }
+  } else if (remove_duplicated && lavmodel@ceq.simple.only) {
+    # collapse the 'unco'-space scores to the free parameters: the score for a
+    # free parameter is the sum of the scores of the parameters that share it
+    # (ceq.simple.K is the nx.unco x nx.free duplication matrix)
+    score_matrix <- score_matrix %*% lavmodel@ceq.simple.K
   }
 
   score_matrix
 }
-lavScores <- lav_scores       # synonym #nolint
-estfun.lavaan <- lav_scores   # synonym
 
-lav_scores_ml <- function(ntab = 0L,
-                          ntot = 0L,
-                          npar = 0L,
-                          moments = NULL,
-                          lavdata = NULL,
-                          lavsamplestats = NULL,
-                          lavmodel = NULL,
-                          lavoptions = NULL,
-                          scaling = FALSE) {
+lavScores <- function(                                # nolint
+                      object,
+                      scaling = FALSE,
+                      ignore_constraints = FALSE,
+                      remove_duplicated = TRUE,
+                      remove_empty_cases = TRUE,
+                      ...) {
+  dotdotdot <- list(...)
+  lav_adapt_func(environment(), dotdotdot, NULL)
+  lav_sc(object, scaling = scaling,
+        ignore_constraints = ignore_constraints,
+        remove_duplicated = remove_duplicated,
+        remove_empty_cases = remove_empty_cases)
+}
+
+# YR 18 Jun 2026: the casewise H1 (saturated-model) scores are now computed by
+#                 the (better tested) lav_mvn_sc_mu_sigma() (complete data) and
+#                 lav_mvn_mi_sc_mu_sigma() (incomplete data) functions from the
+#                 lav_mvnorm*.R files; this function only assembles them into the
+#                 model-parameter scores via the Delta matrix. The mvn casewise
+#                 score has the opposite sign of the old 'scores_h1' (so the old
+#                 '-scores_h1 %*% Delta' becomes 'sc %*% Delta'), and produces
+#                 vech(Sigma) with the diagonal already halved -- matching Delta.
+lav_sc_ml <- function(ntab = 0L,
+                      ntot = 0L,
+                      npar = 0L,
+                      moments = NULL,
+                      lavdata = NULL,
+                      lavsamplestats = NULL,
+                      lavmodel = NULL,
+                      lavoptions = NULL,
+                      scaling = FALSE) {
   score_matrix <- matrix(NA, ntot, npar)
 
   # Delta matrix
-  Delta <- lav_model_delta(lavmodel = lavmodel)
+  delta <- lav_model_delta(lavmodel = lavmodel)
 
   # rename moments
-  moments.groups <- moments
+  moments_groups <- moments
+
+  # group weights (only used if scaling = TRUE)
+  group_w <- unlist(lavsamplestats@nobs) / lavsamplestats@ntotal
 
   for (g in 1:lavsamplestats@ngroups) {
     if (lavsamplestats@ngroups > 1) {
-      moments <- moments.groups[[g]]
+      moments <- moments_groups[[g]]
     }
-    sigma_hat <- moments$cov
 
-    if (lavoptions$likelihood == "wishart") {
-      nobs1 <- lavsamplestats@nobs[[g]] / (lavsamplestats@nobs[[g]] - 1)
+    # conditional.x: casewise scores of the conditional (mvreg) likelihood,
+    # with respect to (vec(Beta), vech(res.cov)) -- the same stat order as
+    # the conditional.x Delta rows (meanstructure is always TRUE here)
+    if (lavmodel@conditional.x) {
+      if (!lavsamplestats@missing.flag) { # complete data
+        sc <- lav_mvreg_sc_beta_sigma(
+          y = lavdata@X[[g]], exo = lavdata@eXo[[g]],
+          res_int = moments$res.int, res_slopes = moments$res.slopes,
+          res_cov = moments$res.cov
+        )
+      } else { # incomplete data
+        sc <- lav_mvreg_mi_sc_beta_sigma(
+          y = lavdata@X[[g]], exo = lavdata@eXo[[g]],
+          mp = lavdata@Mp[[g]],
+          res_int = moments$res.int, res_slopes = moments$res.slopes,
+          res_cov = moments$res.cov
+        )
+        # the (saturated) casewise score entries that refer to the
+        # unobserved cells of a case are zero (see lav_sc_ml below)
+        sc[is.na(sc)] <- 0
+      }
+
+      if (scaling && lavsamplestats@missing.flag) {
+        sc <- group_w[g] * sc
+      }
+
+      wi <- lavdata@case.idx[[g]]
+      score_matrix[wi, ] <- sc %*% delta[[g]]
+      if (scaling) {
+        score_matrix[wi, ] <- (-1 / ntot) * score_matrix[wi, ]
+      }
+      next
+    }
+
+    sigma_hat <- moments$cov
+    nvar <- ncol(lavsamplestats@cov[[g]])
+
+    # H1 (saturated) mean: model-implied if meanstructure, else sample mean
+    if (lavmodel@meanstructure) {
+      mu_hat <- moments$mean
     } else {
-      nobs1 <- 1
+      mu_hat <- lavsamplestats@mean[[g]]
     }
 
     if (!lavsamplestats@missing.flag) { # complete data
-      # if(lavmodel@meanstructure) { # mean structure
-      nvar <- ncol(lavsamplestats@cov[[g]])
-      mu_hat <- moments$mean
-      X <- lavdata@X[[g]]
-      sigma_inv <- chol2inv(chol(sigma_hat)) # FIXME: check for pd?
-      group.w <- (unlist(lavsamplestats@nobs) / lavsamplestats@ntotal)
+      sc <- lav_mvn_sc_mu_sigma(
+        y = lavdata@X[[g]], mu = mu_hat, sigma_1 = sigma_hat
+      )
 
-      J <- matrix(1, 1L, ntab[g]) ## FIXME: needed? better maybe rowSums/colSums?
-      J2 <- matrix(1, nvar, nvar)
-      diag(J2) <- 0.5
-
-      if (lavmodel@meanstructure) {
-        ## scores_h1 (H1 = saturated model)
-        mean.diff <- t(t(X) - mu_hat %*% J)
-        dx_mu <- -1 * mean.diff %*% sigma_inv
-        dx_sigma <- t(matrix(apply(
-          mean.diff, 1L,
-          function(x) {
-            lav_matrix_vech(-J2 *
-              (sigma_inv %*% (tcrossprod(x) * nobs1 - sigma_hat) %*% sigma_inv))
-          }
-        ), ncol = nrow(mean.diff)))
-
-        scores_h1 <- cbind(dx_mu, dx_sigma)
-      } else {
-        mean.diff <- t(t(X) - lavsamplestats@mean[[g]] %*% J)
-        dx_sigma <- t(matrix(apply(
-          mean.diff, 1L,
-          function(x) {
-            lav_matrix_vech(-J2 *
-              (sigma_inv %*% (tcrossprod(x) * nobs1 - sigma_hat) %*% sigma_inv))
-          }
-        ), ncol = nrow(mean.diff)))
-        scores_h1 <- dx_sigma
+      # wishart likelihood: the second-order (vech(Sigma)) block uses the
+      # unbiased cross-product, i.e. tcrossprod(y - mu) is scaled by n/(n-1).
+      # This rescales the vech(Sigma) columns of the casewise score, and adds a
+      # (constant) shift proportional to vech(Sigma.inv).
+      if (lavoptions$likelihood == "wishart") {
+        nobs1 <- lavsamplestats@nobs[[g]] / (lavsamplestats@nobs[[g]] - 1)
+        j2 <- matrix(1, nvar, nvar)
+        diag(j2) <- 0.5
+        d_row <- lav_mat_vech(-j2 * chol2inv(chol(sigma_hat)))
+        sig_idx <- seq.int(nvar + 1L, ncol(sc))
+        sc[, sig_idx] <- nobs1 * sc[, sig_idx, drop = FALSE] -
+          matrix((nobs1 - 1) * d_row, nrow(sc), length(d_row), byrow = TRUE)
       }
-      ## FIXME? Seems like we would need group.w even in the
-      ##        complete-data case:
-      ## if(scaling){
-      ##  scores_h1 <- group.w[g] * scores_h1
-      ## }
-
-      # } else {
-      #  ## no mean structure
-      #  stop("Score calculation with no mean structure is not implemented.")
-      # }
     } else { # incomplete data
-      nsub <- ntab[g]
-      M <- lavsamplestats@missing[[g]]
-      Mp <- lavdata@Mp[[g]]
-      # pat.idx <- match(MP1$id, MP1$order)
-      group.w <- (unlist(lavsamplestats@nobs) / lavsamplestats@ntotal)
-
-      mu_hat <- moments$mean
-      nvar <- ncol(lavsamplestats@cov[[g]])
-      score.sigma <- matrix(0, nsub, nvar * (nvar + 1) / 2)
-      score.mu <- matrix(0, nsub, nvar)
-
-      for (p in seq_len(length(M))) {
-        ## Data
-        # X <- M[[p]][["X"]]
-        case.idx <- Mp$case.idx[[p]]
-        var.idx <- M[[p]][["var.idx"]]
-        X <- lavdata@X[[g]][case.idx, var.idx, drop = FALSE]
-        nobs <- M[[p]][["freq"]]
-        ## Which unique entries of covariance matrix are estimated?
-        ## (Used to keep track of scores in score.sigma)
-        var.idx.mat <- tcrossprod(var.idx)
-        sigma.idx <-
-          which(var.idx.mat[lower.tri(var.idx.mat, diag = TRUE)] == 1)
-
-        J <- matrix(1, 1L, nobs) # [var.idx]
-        J2 <- matrix(1, nvar, nvar)[var.idx, var.idx, drop = FALSE]
-        diag(J2) <- 0.5
-        # FIXME: check for pd?
-        sigma_inv <- chol2inv(chol(sigma_hat[var.idx, var.idx, drop = FALSE]))
-        Mu <- mu_hat[var.idx]
-        mean.diff <- t(t(X) - Mu %*% J)
-
-        ## Scores for missing pattern p within group g
-        score.mu[case.idx, var.idx] <- -1 * mean.diff %*% sigma_inv
-        score.sigma[case.idx, sigma.idx] <- t(matrix(apply(
-          mean.diff, 1L,
-          function(x) {
-            lav_matrix_vech(-J2 *
-              (sigma_inv %*% (tcrossprod(x) -
-                sigma_hat[var.idx, var.idx, drop = FALSE]) %*% sigma_inv))
-          }
-        ), ncol = nrow(mean.diff)))
-      }
-
-      scores_h1 <- cbind(score.mu, score.sigma)
-      if (scaling) {
-        scores_h1 <- group.w[g] * scores_h1
-      }
+      sc <- lav_mvn_mi_sc_mu_sigma(
+        y = lavdata@X[[g]], mp = lavdata@Mp[[g]],
+        mu = mu_hat, sigma_1 = sigma_hat
+      )
+      # lav_mvn_mi_sc_mu_sigma() leaves NA in the score entries that refer to
+      # the *unobserved* cells of a case; the (saturated) casewise score for a
+      # missing variable is zero, so we zero them here before mapping through
+      # Delta (the old implementation initialised these entries to 0).
+      sc[is.na(sc)] <- 0
     } # missing
 
-    # if(lavmodel@eq.constraints) {
-    #    Delta <- Delta %*% lavmodel@eq.constraints.K
-    #    #x <- as.numeric(lavmodel@eq.constraints.K %*% x) +
-    #    #                lavmodel@eq.constraints.k0
-    # }
+    # no mean structure: drop the (leading) mu columns
+    if (!lavmodel@meanstructure) {
+      sc <- sc[, -seq_len(nvar), drop = FALSE]
+    }
+
+    # scaling? (matches the historical behaviour: group weights are applied to
+    # the incomplete-data scores only, then everything is scaled by -1/ntot)
+    if (scaling && lavsamplestats@missing.flag) {
+      sc <- group_w[g] * sc
+    }
+
     wi <- lavdata@case.idx[[g]]
-    score_matrix[wi, ] <- -scores_h1 %*% Delta[[g]]
+    score_matrix[wi, ] <- sc %*% delta[[g]]
     if (scaling) {
       score_matrix[wi, ] <- (-1 / ntot) * score_matrix[wi, ]
     }
@@ -278,63 +349,144 @@ lav_scores_ml <- function(ntab = 0L,
   score_matrix
 }
 
+# casewise scores of the PAIRWISE log-likelihood (estimator = "PML"),
+# YR July 2026. The chain is identical to the first-order information for
+# PML (see lav_model_h1_info_firstorder()): lav_pml_dploglik_dimplied()
+# provides the casewise derivatives with respect to the implied statistics
+# (thresholds/means, slopes, variances, correlations), and the Delta matrix
+# maps them to the model parameters:
+#   sc_i(theta) = dlogPL_i/dtheta' = dlogPL_i/dimplied' %*% Delta
+# The scores are in +logPL convention (they sum to ~zero at the PML
+# solution), one row per (original) case, placed at case.idx -- exactly as
+# lav_sc_ml(). Consequently crossprod(sc)/N reproduces the first-order
+# (unit) information, and the huber.white sandwich built from these scores
+# reproduces the default robust PML standard errors.
+# Supported: complete data ("listwise") and missing = "available.cases"
+# (the univariate part is included in the casewise scores); exogenous
+# covariates go through the pairwise machinery itself (conditional.x).
+# missing = "doubly.robust" is NOT covered (its correction terms are not
+# part of lav_pml_dploglik_dimplied()), matching the first-order
+# information code.
+lav_sc_pml <- function(ntot = 0L,
+                       npar = 0L,
+                       lavdata = NULL,
+                       lavsamplestats = NULL,
+                       lavmodel = NULL,
+                       lavimplied = NULL,
+                       lavcache = NULL) {
+  if (lavdata@missing == "doubly.robust") {
+    lav_msg_stop(gettext(
+      "casewise PML scores are not available (yet) for
+       missing = \"doubly.robust\""))
+  }
+  score_matrix <- matrix(NA, ntot, npar)
+
+  # Delta matrix
+  delta <- lav_model_delta(lavmodel = lavmodel)
+
+  # model-implied statistics
+  if (is.null(lavimplied) || length(lavimplied) == 0L) {
+    lavimplied <- lav_model_implied(lavmodel)
+  }
+
+  for (g in 1:lavsamplestats@ngroups) {
+    if (lavmodel@conditional.x) {
+      sigma_1 <- lavimplied$res.cov[[g]]
+      mu <- lavimplied$res.mean[[g]]
+      if (is.null(mu)) {
+        mu <- lavimplied$res.int[[g]]
+      }
+      th <- lavimplied$res.th[[g]]
+      pi0 <- lavimplied$res.slopes[[g]]
+      exo <- lavdata@eXo[[g]]
+    } else {
+      sigma_1 <- lavimplied$cov[[g]]
+      mu <- lavimplied$mean[[g]]
+      th <- lavimplied$th[[g]]
+      pi0 <- NULL
+      exo <- NULL
+    }
+
+    sc <- lav_pml_dploglik_dimplied(
+      sigma_hat = sigma_1,
+      mu_hat = mu,
+      th = th,
+      th_idx = lavmodel@th.idx[[g]],
+      num_idx = lavmodel@num.idx[[g]],
+      x = lavdata@X[[g]],
+      exo = exo,
+      wt = NULL,
+      pi0 = pi0,
+      lavcache = lavcache[[g]],
+      missing = lavdata@missing,
+      scores = TRUE,
+      negative = FALSE
+    )
+
+    wi <- lavdata@case.idx[[g]]
+    score_matrix[wi, ] <- sc %*% delta[[g]]
+  } # g
+
+  score_matrix
+}
+
 # this function is based on code originally written by Franz Classe (Munich)
 # for categorical data only!
-lav_scores_wls <- function(ntab = 0L,
-                           ntot = 0L,
-                           npar = 0L,
-                           lavdata = NULL,
-                           lavsamplestats = NULL,
-                           lavmodel = NULL,
-                           lavoptions = NULL) {
+lav_sc_wls <- function(ntab = 0L,
+                       ntot = 0L,
+                       npar = 0L,
+                       lavdata = NULL,
+                       lavsamplestats = NULL,
+                       lavmodel = NULL,
+                       lavoptions = NULL) {
   # internal function
-  doDummySingleVar <- function(X, lv, ntot, num) {
-    Xd <- matrix(NA, nrow = ntot, ncol = lv[num] - 1)
-    x <- X[, num]
+  do_dummy_single_var <- function(x_1, lv, ntot, num) {
+    xd <- matrix(NA, nrow = ntot, ncol = lv[num] - 1)
+    x <- x_1[, num]
     minx <- min(x)
     categ <- minx - 1
     v <- 1
     while (categ < lv[num] - 1) {
       categ <- categ + 1
-      Xd[, v] <- ifelse(x > categ, 1, 0)
+      xd[, v] <- ifelse(x > categ, 1, 0)
       v <- v + 1
     }
 
-    Xd
+    xd
   }
 
-  # containere for scores
+  # container for scores
   score_matrix <- matrix(NA, ntot, npar)
 
   # Delta matrix
-  Delta <- lav_model_delta(lavmodel = lavmodel)
+  delta <- lav_model_delta(lavmodel = lavmodel)
 
   # shortcuts
   lv <- lavdata@ov[["nlev"]]
 
   for (g in 1:lavsamplestats@ngroups) {
     nvar <- ncol(lavsamplestats@cov[[g]])
-    X <- lavdata@X[[g]]
+    x_1 <- lavdata@X[[g]]
 
     # convert categorical data to dummy variables
     # FIXME: skip continuous variables
-    Xd <- do.call(
+    xd <- do.call(
       cbind,
       lapply(
         1:nvar,
-        function(i) doDummySingleVar(X, lv, ntot, i)
+        function(i) do_dummy_single_var(x_1, lv, ntot, i)
       )
     )
 
     # e1
-    musd <- colMeans(Xd)
-    e1 <- t(t(Xd) - musd)
+    musd <- colMeans(xd)
+    e1 <- t(t(xd) - musd)
 
     # e2
-    mus <- colMeans(X)
-    y_minus_mu <- t(apply(X, 1L, function(x) x - mus))
+    mus <- colMeans(x_1)
+    y_minus_mu <- t(apply(x_1, 1L, function(x) x - mus))
     s_vech <- t(apply(y_minus_mu, 1L, function(i) {
-      lavaan::lav_matrix_vech(tcrossprod(i), diagonal = FALSE)
+      lavaan::lav_mat_vech(tcrossprod(i), diagonal = FALSE)
     })) # s=c( (y1-mu1)(y2-mu2)....
     sigma <- colMeans(s_vech)
     e2 <- t(apply(s_vech, 1L, function(x) x - sigma))
@@ -343,11 +495,11 @@ lav_scores_wls <- function(ntab = 0L,
     e <- cbind(e1, e2)
 
     # weight matrix
-    W <- lavsamplestats@WLS.V[[g]]
+    m_w <- lavsamplestats@WLS.V[[g]]
 
     # combine matrices
     wi <- lavdata@case.idx[[g]]
-    score_matrix[wi, ] <- t(t(Delta[[g]]) %*% W %*% t(e))
+    score_matrix[wi, ] <- t(t(delta[[g]]) %*% m_w %*% t(e))
   } # g
 
   score_matrix
@@ -355,22 +507,22 @@ lav_scores_wls <- function(ntab = 0L,
 
 
 # wls/gls/uls (continuous data only)
-lav_scores_ls <- function(ntab = 0L,
-                          ntot = 0L,
-                          npar = 0L,
-                          lavdata = NULL,
-                          lavsamplestats = NULL,
-                          lavmodel = NULL,
-                          lavoptions = NULL) {
+lav_sc_ls <- function(ntab = 0L,
+                      ntot = 0L,
+                      npar = 0L,
+                      lavdata = NULL,
+                      lavsamplestats = NULL,
+                      lavmodel = NULL,
+                      lavoptions = NULL) {
 
-  # containere for scores
+  # container for scores
   score_matrix <- matrix(NA, ntot, npar)
 
   # estimator
   estimator <- lavoptions$estimator
 
   # Delta matrix
-  Delta <- lav_model_delta(lavmodel = lavmodel)
+  delta <- lav_model_delta(lavmodel = lavmodel)
 
   # implied stats
   implied <- lav_model_implied(lavmodel)
@@ -378,52 +530,75 @@ lav_scores_ls <- function(ntab = 0L,
   for (g in 1:lavsamplestats@ngroups) {
     nvar <- ncol(lavsamplestats@cov[[g]])
     nobs <- lavsamplestats@nobs[[g]]
-    Y <- lavdata@X[[g]]
+    y <- lavdata@X[[g]]
 
     # center (not using model-implied!)
-    Yc <- t(t(Y) - colMeans(Y, na.rm = TRUE))
+    yc <- t(t(y) - colMeans(y, na.rm = TRUE))
 
     # create Z where the rows_i contain the following elements:
     #  - Y_i (if meanstructure is TRUE)
     #  - vech(Yc_i' %*% Yc_i) where Yc_i are the residuals
-    idx1 <- lav_matrix_vech_col_idx(nvar)
-    idx2 <- lav_matrix_vech_row_idx(nvar)
+    idx1 <- lav_mat_vech_col_idx(nvar)
+    idx2 <- lav_mat_vech_row_idx(nvar)
     if (lavmodel@meanstructure) {
-      Z <- cbind(Y, Yc[, idx1, drop = FALSE] * Yc[, idx2, drop = FALSE])
+      z <- cbind(y, yc[, idx1, drop = FALSE] * yc[, idx2, drop = FALSE])
     } else {
-      Z <- (Yc[, idx1, drop = FALSE] * Yc[, idx2, drop = FALSE])
+      z <- (yc[, idx1, drop = FALSE] * yc[, idx2, drop = FALSE])
     }
 
     # model-based sample statistics
     if (lavmodel@meanstructure) {
       sigma <- c(as.numeric(implied$mean[[g]]),
-                 lav_matrix_vech(implied$cov[[g]]))
+                 lav_mat_vech(implied$cov[[g]]))
     } else {
-      sigma <- lav_matrix_vech(implied$cov[[g]])
+      sigma <- lav_mat_vech(implied$cov[[g]])
     }
 
     # adjust sigma for N-1, so that colMeans(scores) == gradient
     # (not for the means)
     if (lavmodel@meanstructure) {
-      Z[,-seq_len(nvar)] <- Z[,-seq_len(nvar), drop = FALSE] * nobs / (nobs - 1)
+      z[, -seq_len(nvar)] <-
+                z[, -seq_len(nvar), drop = FALSE] * nobs / (nobs - 1)
     } else {
-      Z <- Z * nobs / (nobs - 1)
+      z <- z * nobs / (nobs - 1)
     }
 
     # compute Zc
-    Zc <- t(t(Z) - sigma)
-
-    # weight matrix
-    if (estimator == "ULS") {
-      W <- diag(ncol(Z))
-    } else {
-      W <- lavsamplestats@WLS.V[[g]]
-    }
+    zc <- t(t(z) - sigma)
 
     # combine matrices
     wi <- lavdata@case.idx[[g]]
-    score_matrix[wi, ] <- Zc %*% W %*% Delta[[g]]
+    if (estimator == "ULS") {
+      # identity weight matrix
+      score_matrix[wi, ] <- zc %*% delta[[g]]
+    } else if (estimator == "GLS" &&
+      is.null(lavsamplestats@WLS.V[[g]])) {
+      # GLS: WLS.V is no longer pre-computed (0.7-1); stream
+      # WLS.V %*% Delta without forming the matrix
+      v11_scale <- 1.0
+      if (isTRUE(lavmodel@estimator.args$gls.v11.mplus) &&
+        lavmodel@meanstructure && lavdata@data.type == "full") {
+        v11_scale <- lavsamplestats@nobs[[g]] /
+          (lavsamplestats@nobs[[g]] - 1)
+      }
+      wd <- lav_samp_wls_v_nt_prod(
+        m_icov = lavsamplestats@icov[[g]],
+        x = delta[[g]],
+        meanstructure = lavmodel@meanstructure,
+        fixed_x = lavmodel@fixed.x,
+        x_idx = lavsamplestats@x.idx[[g]],
+        v11_scale = v11_scale
+      )
+      score_matrix[wi, ] <- zc %*% wd
+    } else {
+      m_w <- lavsamplestats@WLS.V[[g]]
+      score_matrix[wi, ] <- zc %*% m_w %*% delta[[g]]
+    }
   } # g
 
   score_matrix
 }
+
+# estfun method for the sandwich package (thin forwarder; see lav_alias
+# in 00alias.R)
+estfun.lavaan <- lav_alias("lavScores")        # nolint

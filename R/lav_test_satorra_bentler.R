@@ -1,24 +1,35 @@
 # - 0.6-13: fix multiple-group UG^2 bug (reported by Gronneberg, Foldnes and
 #           Moss) when Satterthwaite = TRUE, ngroups > 1, and eq constraints.
 #           Use ug2.old.approach = TRUE to get the old result
+# - 0.7-1:  the traces are computed by the streamed worker
+#           lav_test_ug_trace_stream() (lav_test_utils.R) unless the U or
+#           UGamma matrices themselves are needed; shared helpers for the
+#           E.inv-recompute check, failure entries and labels
 
-lav_test_satorra_bentler <- function(lavobject = NULL,
+lav_test_sb <- function(lavobject = NULL,
                                      lavsamplestats = NULL,
                                      lavmodel = NULL,
                                      lavimplied = NULL,
                                      lavoptions = NULL,
                                      lavdata = NULL,
-                                     TEST.unscaled = NULL,
-                                     E.inv = NULL,
-                                     Delta = NULL,
-                                     WLS.V = NULL,
-                                     Gamma = NULL,
+                                     test_unscaled = NULL,
+                                     e_inv = NULL,
+                                     delta = NULL,
+                                     wls_v = NULL,
+                                     m_gamma = NULL,
                                      test = "satorra.bentler",
                                      method = "original",
-                                     ug2.old.approach = FALSE,
-                                     return.u = FALSE,
-                                     return.ugamma = FALSE) {
-  TEST <- list()
+                                     ug2_old_approach = FALSE,
+                                     return_u = FALSE,
+                                     return_ugamma = FALSE,
+                                     gamma_full = NULL) {
+  test_1 <- list()
+
+  # if a full (cross-group) Gamma is supplied, we must use the 'original'
+  # method (the only path that consumes a single assembled Gamma matrix)
+  if (!is.null(gamma_full)) {
+    method <- "original"
+  }
 
   if (!is.null(lavobject)) {
     lavsamplestats <- lavobject@SampleStats
@@ -26,57 +37,56 @@ lav_test_satorra_bentler <- function(lavobject = NULL,
     lavoptions <- lavobject@Options
     lavimplied <- lavobject@implied
     lavdata <- lavobject@Data
-    TEST$standard <- lavobject@test[[1]]
+    test_1$standard <- lavobject@test[[1]]
   } else {
-    TEST$standard <- TEST.unscaled
+    test_1$standard <- test_unscaled
   }
   npar <- lavmodel@nx.free
 
   # ug2.old.approach
-  if (missing(ug2.old.approach)) {
+  if (missing(ug2_old_approach)) {
     if (!is.null(lavoptions$ug2.old.approach)) {
-      ug2.old.approach <- lavoptions$ug2.old.approach
+      ug2_old_approach <- lavoptions$ug2.old.approach
     } else {
-      ug2.old.approach <- FALSE
+      ug2_old_approach <- FALSE
     }
   }
 
   # E.inv ok?
-  if (length(lavoptions$information) == 1L &&
-    length(lavoptions$h1.information) == 1L &&
-    length(lavoptions$observed.information) == 1L) {
-    E.inv.recompute <- FALSE
-  } else if (
-    (lavoptions$information[1] == lavoptions$information[2]) &&
-      (lavoptions$h1.information[1] == lavoptions$h1.information[2]) &&
-      (lavoptions$information[2] == "expected" ||
-        (lavoptions$observed.information[1] ==
-          lavoptions$observed.information[2]))) {
-    E.inv.recompute <- FALSE
-  } else {
-    E.inv.recompute <- TRUE
-    # change information options
-    lavoptions$information[1] <- lavoptions$information[2]
-    lavoptions$h1.information[1] <- lavoptions$h1.information[2]
-    lavoptions$observed.information[1] <- lavoptions$observed.information[2]
-  }
-  if (!is.null(E.inv) && !is.null(WLS.V) && !is.null(Delta)) {
-    E.inv.recompute <- FALSE # user-provided
+  lavoptions <- lav_test_change_options(lavoptions)
+  e_inv_recompute <- attr(lavoptions, "recompute")
+  attr(lavoptions, "recompute") <- NULL
+  if (!is.null(e_inv) && !is.null(wls_v) && !is.null(delta)) {
+    e_inv_recompute <- FALSE # user-provided
   }
 
   # check test
   if (!all(test %in% c(
     "satorra.bentler",
     "scaled.shifted",
-    "mean.var.adjusted"
+    "mean.var.adjusted",
+    "mean.var.adjusted.corrected",
+    "scaled.shifted.corrected"
   ))) {
     lav_msg_warn(gettext(
-      "test must be one of `satorra.bentler', `scaled.shifted' or
-      `mean.var.adjusted'; will use `satorra.bentler' only"))
+      "test must be one of `satorra.bentler', `scaled.shifted',
+      `mean.var.adjusted', `mean.var.adjusted.corrected' or
+      `scaled.shifted.corrected'; will use `satorra.bentler' only"))
     test <- "satorra.bentler"
   }
 
-  if (return.u) {
+  # corrected trace (Hayakawa 2018) tests need the U matrix and casewise data
+  corrected_trace <- any(test %in% c(
+    "mean.var.adjusted.corrected",
+    "scaled.shifted.corrected"
+  ))
+  if (corrected_trace) {
+    lav_test_hayakawa_check(
+      lavoptions = lavoptions, lavdata = lavdata, lavmodel = lavmodel
+    )
+  }
+
+  if (return_u || corrected_trace) {
     method <- "original"
   }
 
@@ -89,89 +99,80 @@ lav_test_satorra_bentler <- function(lavobject = NULL,
 
   # do we have E.inv, Delta, WLS.V?
   if (npar > 0L &&
-    (is.null(E.inv) || is.null(Delta) || is.null(WLS.V) || E.inv.recompute)) {
+    (is.null(e_inv) || is.null(delta) || is.null(wls_v) || e_inv_recompute)) {
     if (lavoptions$information.expected.mplus && lavoptions$estimator == "ML") {
-      E <- lav_model_information_expected_MLM(
+      m_e <- lav_model_info_expected_mlm(
         lavmodel = lavmodel,
         augmented = FALSE, inverted = FALSE,
         lavsamplestats = lavsamplestats, extra = TRUE
       )
     } else {
-      E <- lav_model_information(
+      m_e <- lav_model_info(
         lavmodel = lavmodel,
         lavimplied = lavimplied,
         lavsamplestats = lavsamplestats, lavdata = lavdata,
         lavoptions = lavoptions, extra = TRUE
       )
     }
-    E.inv <- try(lav_model_information_augment_invert(lavmodel,
-      information = E, inverted = TRUE
+    e_inv <- try(lav_model_info_augment_invert(lavmodel,
+      information = m_e, inverted = TRUE
     ), silent = TRUE)
-    if (inherits(E.inv, "try-error")) {
-      if (return.ugamma) {
+    if (inherits(e_inv, "try-error")) {
+      if (return_ugamma) {
         lav_msg_warn(gettext(
           "could not invert information matrix needed for UGamma"))
         return(NULL)
-      } else if (return.u) {
+      } else if (return_u) {
         lav_msg_warn(gettext(
           "could not invert information matrix needed for UfromUGamma"))
         return(NULL)
       } else {
-        TEST$standard$stat <- as.numeric(NA)
-        TEST$standard$stat.group <- rep(as.numeric(NA), lavdata@ngroups)
-        TEST$standard$pvalue <- as.numeric(NA)
-        TEST[[test[1]]] <- c(TEST$standard,
-          scaling.factor = as.numeric(NA),
-          shift.parameter = as.numeric(NA),
-          label = character(0)
+        na_out <- lav_test_scaled_na(test_1$standard,
+          test1 = test[1],
+          ngroups = lavdata@ngroups
         )
+        test_1$standard <- na_out$standard
+        test_1[[test[1]]] <- na_out$failed
         lav_msg_warn(gettext("could not invert information matrix needed for
                              robust test statistic"))
-        TEST[[test[1]]]$test <- test[1] # to prevent lavTestLRT error when robust test is detected for some but not all models
-        return(TEST)
+        return(test_1)
       }
     }
-    Delta <- attr(E, "Delta")
-    WLS.V <- attr(E, "WLS.V")
+    delta <- attr(m_e, "Delta")
+    wls_v <- attr(m_e, "WLS.V")
   }
 
   # catch df == 0
-  if ((TEST$standard$df == 0L || TEST$standard$df < 0) &&
-    !return.u && !return.ugamma) {
-    TEST[[test[1]]] <- c(TEST$standard,
-      scaling.factor = as.numeric(NA),
-      label = character(0)
+  if ((test_1$standard$df == 0L || test_1$standard$df < 0) &&
+    !return_u && !return_ugamma) {
+    na_out <- lav_test_scaled_na(test_1$standard,
+      test1 = test[1],
+      na_standard = FALSE, shift = FALSE
     )
-    TEST[[test[1]]]$test <- test[1] # to prevent lavTestLRT error when robust test is detected for some but not all models
-    return(TEST)
+    test_1[[test[1]]] <- na_out$failed
+    return(test_1)
   }
 
   # Gamma
-  if (is.null(Gamma)) {
-    Gamma <- lavsamplestats@NACOV
-    # still NULL? (perhaps estimator = ML)
-    if (is.null(Gamma[[1]])) {
-      if (!is.null(lavobject)) {
-        Gamma <- lav_object_gamma(lavobject, model.based = FALSE)
-      } else {
-        Gamma <- lav_object_gamma(
-          lavobject = NULL,
-          lavdata = lavdata,
-          lavoptions = lavoptions,
-          lavsamplestats = lavsamplestats,
-          lavh1 = NULL,
-          lavimplied = NULL,
-          ADF = TRUE,
-          model.based = FALSE
-        )
-      }
+  if (is.null(m_gamma)) {
+    # stored NACOV, else recompute with the fit-time settings
+    if (!is.null(lavobject)) {
+      m_gamma <- lav_gamma_used(lavobject)
+    } else {
+      m_gamma <- lav_gamma_used(
+        lavdata = lavdata,
+        lavoptions = lavoptions,
+        lavsamplestats = lavsamplestats,
+        lavh1 = NULL,
+        lavimplied = NULL
+      )
     }
   }
 
   if (lavoptions$information.expected.mplus && lavmodel@categorical) {
     for (g in 1:lavsamplestats@ngroups) {
-      Ng <- lavsamplestats@nobs[[g]]
-      Gamma[[g]] <- Gamma[[g]] / Ng * (Ng - 1L)
+      ng <- lavsamplestats@nobs[[g]]
+      m_gamma[[g]] <- m_gamma[[g]] / ng * (ng - 1L)
     }
   }
 
@@ -179,163 +180,165 @@ lav_test_satorra_bentler <- function(lavobject = NULL,
   ngroups <- lavsamplestats@ngroups
 
   # mean and variance adjusted?
-  Satterthwaite <- FALSE
-  if (any(test %in% c("mean.var.adjusted", "scaled.shifted"))) {
-    Satterthwaite <- TRUE
+  satterthwaite <- FALSE
+  if (any(test %in% c(
+    "mean.var.adjusted", "scaled.shifted",
+    "mean.var.adjusted.corrected", "scaled.shifted.corrected"
+  ))) {
+    satterthwaite <- TRUE
   }
 
   if (npar == 0) {
     # catch npar == 0 (eg baseline model if correlation structure)
-    trace.UGamma <- trace.UGamma2 <- U.all <- UG <- as.numeric(NA)
-    fg <- unlist(lavsamplestats@nobs) / lavsamplestats@ntotal
-    Gamma.f <- Gamma
-    for (g in 1:ngroups) {
-      Gamma.f[[g]] <- 1 / fg[g] * Gamma[[g]]
-    }
-    Gamma.all <- lav_matrix_bdiag(Gamma.f)
-    UG <- Gamma.all
-    trace.UGamma <- sum(diag(Gamma.all))
-    trace.UGamma2 <- sum(UG * t(UG))
+    u_all <- as.numeric(NA)
+    # Gamma_g / fg: the Cov(sqrt(ntotal) s_g) stacking convention (see the
+    # SCALING CONVENTIONS note in lav_samplestats_gamma.R)
+    gamma_f <- lav_gamma_rescale_ntotal(m_gamma,
+      nobs = lavsamplestats@nobs, ntotal = lavsamplestats@ntotal
+    )
+    gamma_all <- lav_mat_bdiag(gamma_f)
+    ug <- gamma_all
+    trace_ugamma <- sum(diag(gamma_all))
+    trace_ugamma2 <- sum(ug * t(ug))
     out <- list(
-      trace.UGamma = trace.UGamma, trace.UGamma2 = trace.UGamma2,
-      UGamma = UG, UfromUGamma = U.all
+      trace.UGamma = trace_ugamma, trace.UGamma2 = trace_ugamma2,
+      UGamma = ug, UfromUGamma = u_all
     )
   } else if (method == "original") {
-    out <- lav_test_satorra_bentler_trace_original(
-      Gamma = Gamma,
-      Delta = Delta, WLS.V = WLS.V, E.inv = E.inv,
+    out <- lav_test_sb_trace_original(
+      m_gamma = m_gamma,
+      delta = delta, wls_v = wls_v, e_inv = e_inv,
       ngroups = ngroups, nobs = lavsamplestats@nobs,
-      ntotal = lavsamplestats@ntotal, return.u = return.u,
-      return.ugamma = return.ugamma,
-      ug2.old.approach = ug2.old.approach,
-      Satterthwaite = Satterthwaite
+      ntotal = lavsamplestats@ntotal, return_u = return_u || corrected_trace,
+      return_ugamma = return_ugamma,
+      ug2_old_approach = ug2_old_approach,
+      satterthwaite = satterthwaite,
+      gamma_full = gamma_full
     )
   } else if (method == "orthogonal.complement") {
-    out <- lav_test_satorra_bentler_trace_complement(
-      Gamma = Gamma,
-      Delta = Delta, WLS.V = WLS.V, lavmodel = lavmodel,
+    out <- lav_test_sb_trace_complement(
+      m_gamma = m_gamma,
+      delta = delta, wls_v = wls_v, lavmodel = lavmodel,
       ngroups = ngroups, nobs = lavsamplestats@nobs,
       ntotal = lavsamplestats@ntotal,
-      return.ugamma = return.ugamma,
-      ug2.old.approach = ug2.old.approach,
-      Satterthwaite = Satterthwaite
+      return_ugamma = return_ugamma,
+      ug2_old_approach = ug2_old_approach,
+      satterthwaite = satterthwaite
     )
   } else if (method == "ABA") {
-    out <- lav_test_satorra_bentler_trace_ABA(
-      Gamma = Gamma,
-      Delta = Delta, WLS.V = WLS.V, E.inv = E.inv,
+    out <- lav_test_sb_trace_aba(
+      m_gamma = m_gamma,
+      m_delta = delta, wls_v = wls_v, e_inv = e_inv,
       ngroups = ngroups, nobs = lavsamplestats@nobs,
       ntotal = lavsamplestats@ntotal,
-      return.ugamma = return.ugamma,
-      ug2.old.approach = ug2.old.approach,
-      Satterthwaite = Satterthwaite
+      return_ugamma = return_ugamma,
+      ug2_old_approach = ug2_old_approach,
+      satterthwaite = satterthwaite
     )
   } else {
     lav_msg_stop(gettextf("method `%s' not supported", method))
   }
-  trace.UGamma <- out$trace.UGamma
-  trace.UGamma2 <- out$trace.UGamma2
+  trace_ugamma <- out$trace.UGamma
+  trace_ugamma2 <- out$trace.UGamma2
+
+  # corrected traces (Hayakawa 2018) from the casewise moment vectors
+  if (corrected_trace) {
+    u_mat <- out$UfromUGamma
+    if (is.list(u_mat)) {
+      u_mat <- u_mat[[1]] # single group only (checked above)
+    }
+    if (is.matrix(u_mat)) {
+      trace_c <- lav_test_hayakawa_trace2(
+        u = u_mat, m_y = lavdata@X[[1]],
+        meanstructure = lavmodel@meanstructure
+      )
+      trace_ugamma_c <- trace_c$trace.UGamma
+      trace_ugamma2_c <- trace_c$trace.UGamma2
+    } else {
+      trace_ugamma_c <- trace_ugamma2_c <- as.numeric(NA)
+    }
+    if (!is.finite(trace_ugamma2_c) || trace_ugamma2_c <= 0 ||
+      !is.finite(trace_ugamma_c) || trace_ugamma_c <= 0) {
+      lav_msg_warn(gettext(
+        "corrected trace estimates are not positive; the corrected
+        adjusted test statistics will be NA."))
+      trace_ugamma_c <- trace_ugamma2_c <- as.numeric(NA)
+    }
+  }
+
+  # Mplus-flavored labels?
+  mplus_flag <- lavoptions$information.expected.mplus
 
   if ("satorra.bentler" %in% test) {
     # same df
-    df.scaled <- TEST$standard$df
+    df_scaled <- test_1$standard$df
 
     # scaling factor
-    scaling.factor <- trace.UGamma / df.scaled
-    if (scaling.factor < 0) scaling.factor <- as.numeric(NA)
+    scaling_factor <- trace_ugamma / df_scaled
+    if (scaling_factor < 0) scaling_factor <- as.numeric(NA)
 
     # scaled test statistic per group
-    stat.group <- TEST$standard$stat.group / scaling.factor
+    stat_group <- test_1$standard$stat.group / scaling_factor
 
     # scaled test statistic global
-    stat <- sum(stat.group)
+    stat <- sum(stat_group)
 
-    # label
-    if (lavoptions$information.expected.mplus) {
-      if (lavoptions$estimator == "ML") {
-        label <-
-          "Satorra-Bentler correction (Mplus variant)"
-      } else if (lavoptions$estimator == "DWLS") {
-        label <-
-          "Satorra-Bentler correction (WLSM)"
-      } else if (lavoptions$estimator == "ULS") {
-        label <-
-          "Satorra-Bentler correction (ULSM)"
-      }
-    } else {
-      label <- "Satorra-Bentler correction"
-    }
-
-    TEST$satorra.bentler <-
+    test_1$satorra.bentler <-
       list(
         test = "satorra.bentler",
         stat = stat,
-        stat.group = stat.group,
-        df = df.scaled,
-        pvalue = 1 - pchisq(stat, df.scaled),
-        trace.UGamma = trace.UGamma,
-        scaling.factor = scaling.factor,
-        scaled.test.stat = TEST$standard$stat,
-        scaled.test = TEST$standard$test,
-        label = label
+        stat.group = stat_group,
+        df = df_scaled,
+        pvalue = 1 - pchisq(stat, df_scaled),
+        trace.UGamma = trace_ugamma,
+        scaling.factor = scaling_factor,
+        scaled.test.stat = test_1$standard$stat,
+        scaled.test = test_1$standard$test,
+        label = lav_test_scaled_label(
+          "satorra.bentler",
+          lavoptions$estimator, mplus_flag
+        )
       )
   }
 
   if ("mean.var.adjusted" %in% test) {
-    if (lavoptions$information.expected.mplus) {
-      df.scaled <- floor(trace.UGamma^2 / trace.UGamma2 + 0.5)
+    if (mplus_flag) {
+      df_scaled <- floor(trace_ugamma^2 / trace_ugamma2 + 0.5)
     } else {
       # more precise, fractional df
-      df.scaled <- trace.UGamma^2 / trace.UGamma2
+      df_scaled <- trace_ugamma^2 / trace_ugamma2
     }
 
     # scaling factor
-    scaling.factor <- trace.UGamma / df.scaled
-    if (scaling.factor < 0) scaling.factor <- as.numeric(NA)
+    scaling_factor <- trace_ugamma / df_scaled
+    if (scaling_factor < 0) scaling_factor <- as.numeric(NA)
 
-    if (ug2.old.approach) {
-      # scaled test statistic per group
-      stat.group <- TEST$standard$stat.group / scaling.factor
+    # scaled test statistic per group
+    stat_group <- test_1$standard$stat.group / scaling_factor
 
-      # scaled test statistic global
-      stat <- sum(stat.group)
+    # scaled test statistic global
+    if (ug2_old_approach) {
+      stat <- sum(stat_group)
     } else {
-      # scaled test statistic per group
-      stat.group <- TEST$standard$stat.group / scaling.factor
-
-      # scaled test statistic global
-      stat <- TEST$standard$stat / scaling.factor
+      stat <- test_1$standard$stat / scaling_factor
     }
 
-    # label
-    if (lavoptions$information.expected.mplus) {
-      if (lavoptions$estimator == "ML") {
-        label <-
-          "mean and variance adjusted correction (MLMV)"
-      } else if (lavoptions$estimator == "DWLS") {
-        label <-
-          "mean and variance adjusted correction (WLSMV)"
-      } else if (lavoptions$estimator == "ULS") {
-        label <-
-          "mean and variance adjusted correction (ULSMV)"
-      }
-    } else {
-      label <- "mean and variance adjusted correction"
-    }
-
-    TEST$mean.var.adjusted <-
+    test_1$mean.var.adjusted <-
       list(
         test = "mean.var.adjusted",
         stat = stat,
-        stat.group = stat.group,
-        df = df.scaled,
-        pvalue = 1 - pchisq(stat, df.scaled),
-        trace.UGamma = trace.UGamma,
-        trace.UGamma2 = trace.UGamma2,
-        scaling.factor = scaling.factor,
-        scaled.test.stat = TEST$standard$stat,
-        scaled.test = TEST$standard$test,
-        label = label
+        stat.group = stat_group,
+        df = df_scaled,
+        pvalue = 1 - pchisq(stat, df_scaled),
+        trace.UGamma = trace_ugamma,
+        trace.UGamma2 = trace_ugamma2,
+        scaling.factor = scaling_factor,
+        scaled.test.stat = test_1$standard$stat,
+        scaled.test = test_1$standard$test,
+        label = lav_test_scaled_label(
+          "mean.var.adjusted",
+          lavoptions$estimator, mplus_flag
+        )
       )
   }
 
@@ -345,266 +348,295 @@ lav_test_satorra_bentler <- function(lavobject = NULL,
     # www.statmodel.com
 
     # same df
-    df.scaled <- TEST$standard$df
+    df_scaled <- test_1$standard$df
 
     # scaling factor
     fg <- unlist(lavsamplestats@nobs) / lavsamplestats@ntotal
-    a <- sqrt(df.scaled / trace.UGamma2)
+    a <- sqrt(df_scaled / trace_ugamma2)
     if (isTRUE(a < 0) || is.nan(a)) a <- as.numeric(NA)
-    scaling.factor <- 1 / a
-    if (isTRUE(scaling.factor < 0)) scaling.factor <- as.numeric(NA)
+    scaling_factor <- 1 / a
+    if (isTRUE(scaling_factor < 0)) scaling_factor <- as.numeric(NA)
 
-    if (ug2.old.approach) {
+    if (ug2_old_approach) {
       # scaling factor
-      shift.parameter <- fg * (df.scaled - a * trace.UGamma)
+      shift_parameter <- fg * (df_scaled - a * trace_ugamma)
       # scaled test statistic per group
-      stat.group <- (TEST$standard$stat.group * a + shift.parameter)
+      stat_group <- (test_1$standard$stat.group * a + shift_parameter)
       # scaled test statistic global
-      stat <- sum(stat.group)
+      stat <- sum(stat_group)
     } else {
-      shift.parameter <- df.scaled - a * trace.UGamma
-      stat <- TEST$standard$stat * a + shift.parameter
-      stat.group <- TEST$standard$stat.group * a + fg * shift.parameter
+      shift_parameter <- df_scaled - a * trace_ugamma
+      stat <- test_1$standard$stat * a + shift_parameter
+      stat_group <- test_1$standard$stat.group * a + fg * shift_parameter
     }
 
-    # label
-    if (lavoptions$information.expected.mplus) {
-      if (lavoptions$estimator == "ML") {
-        label <-
-          "simple second-order correction (MLMV)"
-      } else if (lavoptions$estimator == "DWLS") {
-        label <-
-          "simple second-order correction (WLSMV)"
-      } else if (lavoptions$estimator == "ULS") {
-        label <-
-          "simple second-order correction (ULSMV)"
-      }
-    } else {
-      label <- "simple second-order correction"
-    }
-
-    TEST$scaled.shifted <-
+    test_1$scaled.shifted <-
       list(
         test = "scaled.shifted",
         stat = stat,
-        stat.group = stat.group,
-        df = df.scaled,
-        pvalue = 1 - pchisq(stat, df.scaled),
-        trace.UGamma = trace.UGamma,
-        trace.UGamma2 = trace.UGamma2,
-        scaling.factor = scaling.factor,
-        shift.parameter = shift.parameter,
-        scaled.test.stat = TEST$standard$stat,
-        scaled.test = TEST$standard$test,
-        label = label
+        stat.group = stat_group,
+        df = df_scaled,
+        pvalue = 1 - pchisq(stat, df_scaled),
+        trace.UGamma = trace_ugamma,
+        trace.UGamma2 = trace_ugamma2,
+        scaling.factor = scaling_factor,
+        shift.parameter = shift_parameter,
+        scaled.test.stat = test_1$standard$stat,
+        scaled.test = test_1$standard$test,
+        label = lav_test_scaled_label(
+          "scaled.shifted",
+          lavoptions$estimator, mplus_flag
+        )
       )
   }
 
-  if (return.ugamma) {
-    TEST$UGamma <- out$UGamma
+  if ("mean.var.adjusted.corrected" %in% test) {
+    # Hayakawa (2018): mean and variance adjusted test with the unbiased
+    # (Srivastava 2005; Himeno & Yamada 2014) estimator of tr(UGamma^2)
+    df_scaled <- trace_ugamma_c^2 / trace_ugamma2_c
+
+    # scaling factor
+    scaling_factor <- trace_ugamma2_c / trace_ugamma_c
+    if (isTRUE(scaling_factor < 0)) scaling_factor <- as.numeric(NA)
+
+    # scaled test statistic per group and global
+    stat_group <- test_1$standard$stat.group / scaling_factor
+    stat <- test_1$standard$stat / scaling_factor
+
+    test_1$mean.var.adjusted.corrected <-
+      list(
+        test = "mean.var.adjusted.corrected",
+        stat = stat,
+        stat.group = stat_group,
+        df = df_scaled,
+        pvalue = 1 - pchisq(stat, df_scaled),
+        trace.UGamma = trace_ugamma_c,
+        trace.UGamma2 = trace_ugamma2_c,
+        trace.UGamma2.naive = trace_ugamma2,
+        scaling.factor = scaling_factor,
+        scaled.test.stat = test_1$standard$stat,
+        scaled.test = test_1$standard$test,
+        label =
+          "mean and variance adjusted correction (corrected trace)"
+      )
   }
 
-  if (return.u) {
-    TEST$UfromUGamma <- out$UfromUGamma
+  if ("scaled.shifted.corrected" %in% test) {
+    # scaled and shifted test with the corrected estimator of tr(UGamma^2)
+    # (not in Hayakawa 2018, but the same substitution)
+    df_scaled <- test_1$standard$df
+
+    fg <- unlist(lavsamplestats@nobs) / lavsamplestats@ntotal
+    a <- sqrt(df_scaled / trace_ugamma2_c)
+    if (isTRUE(a < 0) || is.nan(a)) a <- as.numeric(NA)
+    scaling_factor <- 1 / a
+    if (isTRUE(scaling_factor < 0)) scaling_factor <- as.numeric(NA)
+
+    shift_parameter <- df_scaled - a * trace_ugamma_c
+    stat <- test_1$standard$stat * a + shift_parameter
+    stat_group <- test_1$standard$stat.group * a + fg * shift_parameter
+
+    test_1$scaled.shifted.corrected <-
+      list(
+        test = "scaled.shifted.corrected",
+        stat = stat,
+        stat.group = stat_group,
+        df = df_scaled,
+        pvalue = 1 - pchisq(stat, df_scaled),
+        trace.UGamma = trace_ugamma_c,
+        trace.UGamma2 = trace_ugamma2_c,
+        trace.UGamma2.naive = trace_ugamma2,
+        scaling.factor = scaling_factor,
+        shift.parameter = shift_parameter,
+        scaled.test.stat = test_1$standard$stat,
+        scaled.test = test_1$standard$test,
+        label = "simple second-order correction (corrected trace)"
+      )
   }
 
-  TEST
+  if (return_ugamma) {
+    test_1$UGamma <- out$UGamma
+  }
+
+  if (return_u) {
+    test_1$UfromUGamma <- out$UfromUGamma
+  }
+
+  test_1
 }
 
 # using the `classical' formula
 # UG = Gamma * [V - V Delta E.inv Delta' V']
-lav_test_satorra_bentler_trace_original <- function(Gamma = NULL,
-                                                    Delta = NULL,
-                                                    WLS.V = NULL,
-                                                    E.inv = NULL,
+#
+# if only the traces are needed (no return_u/return_ugamma, no cross-group
+# gamma_full), they are computed by the streamed worker
+# lav_test_ug_trace_stream() without ever forming U or U %*% Gamma
+# (this matters in the categorical setting -- and whenever the number of
+# variables grows -- where pstar is large)
+lav_test_sb_trace_original <- function(m_gamma = NULL,
+                                                    delta = NULL,
+                                                    wls_v = NULL,
+                                                    e_inv = NULL,
                                                     ngroups = NULL,
                                                     nobs = NULL,
                                                     ntotal = NULL,
-                                                    return.u = FALSE,
-                                                    return.ugamma = FALSE,
-                                                    ug2.old.approach = FALSE,
-                                                    Satterthwaite = FALSE) {
-  # this is what we did <0.6-13: everything per group
-  if (ug2.old.approach) {
-    UfromUGamma <- UG <- vector("list", ngroups)
-    trace.UGamma <- trace.UGamma2 <- rep(as.numeric(NA), ngroups)
+                                                    return_u = FALSE,
+                                                    return_ugamma = FALSE,
+                                                    ug2_old_approach = FALSE,
+                                                    satterthwaite = FALSE,
+                                                    gamma_full = NULL) {
+  # gamma_full: an already-assembled (full) Gamma matrix for the *stacked*
+  # statistics of all groups. When supplied (e.g. by sam() with across-group
+  # constraints, where Gamma has nonzero cross-group blocks), it is used as-is
+  # instead of block-diagonalizing the per-group m_gamma list. This forces the
+  # full (non per-group) computation path.
+  fg <- unlist(nobs) / ntotal
+
+  # fast path: only the traces are needed
+  if (!return_u && !return_ugamma && is.null(gamma_full)) {
+    out <- lav_test_ug_trace_stream(
+      m_gamma = m_gamma, delta = delta, wls_v = wls_v, e_inv = e_inv,
+      fg = fg, satterthwaite = satterthwaite,
+      old_approach = ug2_old_approach
+    )
+    return(list(
+      trace.UGamma = out$trace.UGamma, trace.UGamma2 = out$trace.UGamma2,
+      UGamma = as.numeric(NA), UfromUGamma = as.numeric(NA)
+    ))
+  }
+
+  # explicit path: the U and/or UGamma matrices themselves are needed
+  # (lavInspect, Hayakawa corrected traces, FMG eigenvalues, gamma_full)
+  if (ug2_old_approach) {
+    # this is what we did <0.6-13: everything per group
+    ufrom_ugamma <- ug <- vector("list", ngroups)
+    trace_ugamma <- trace_ugamma2 <- rep(as.numeric(NA), ngroups)
     for (g in 1:ngroups) {
-      fg <- nobs[[g]] / ntotal
-      Gamma.g <- Gamma[[g]] / fg ## ?? check this
-      Delta.g <- Delta[[g]]
-      if (is.matrix(WLS.V[[g]])) {
-        WLS.Vg <- WLS.V[[g]] * fg
+      gamma_g <- m_gamma[[g]] / fg[g]
+      if (is.matrix(wls_v[[g]])) {
+        wls_vg <- wls_v[[g]] * fg[g]
       } else {
-        WLS.Vg <- diag(WLS.V[[g]]) * fg
+        wls_vg <- diag(wls_v[[g]]) * fg[g]
       }
 
-      U <- (WLS.Vg - WLS.Vg %*% Delta[[g]] %*% E.inv %*%
-        t(Delta[[g]]) %*% WLS.Vg)
-      trace.UGamma[g] <- sum(U * Gamma.g)
+      u <- (wls_vg - wls_vg %*% delta[[g]] %*% e_inv %*%
+        t(delta[[g]]) %*% wls_vg)
+      trace_ugamma[g] <- sum(u * gamma_g)
 
-      if (return.u) {
-        UfromUGamma[[g]] <- U
+      if (return_u) {
+        ufrom_ugamma[[g]] <- u
       }
 
-      UG <- NULL
-      if (Satterthwaite || return.ugamma) {
-        UG.group <- U %*% Gamma.g
-        trace.UGamma2[g] <- sum(UG.group * t(UG.group))
-        UG[[g]] <- UG.group
+      ug <- NULL
+      if (satterthwaite || return_ugamma) {
+        ug_group <- u %*% gamma_g
+        trace_ugamma2[g] <- sum(ug_group * t(ug_group))
+        ug[[g]] <- ug_group
       }
     } # g
     # sum over groups
-    trace.UGamma <- sum(trace.UGamma)
-    trace.UGamma2 <- sum(trace.UGamma2)
-    U.all <- UfromUGamma # group-specific
+    trace_ugamma <- sum(trace_ugamma)
+    trace_ugamma2 <- sum(trace_ugamma2)
+    u_all <- ufrom_ugamma # group-specific
   } else {
-    trace.UGamma <- trace.UGamma2 <- U.all <- UG <- as.numeric(NA)
-    fg <- unlist(nobs) / ntotal
-    if (Satterthwaite || return.ugamma || return.u) {
-      # for trace.UGamma2, we can no longer compute the trace per group
-      V.g <- WLS.V
-      for (g in 1:ngroups) {
-        if (is.matrix(WLS.V[[g]])) {
-          V.g[[g]] <- fg[g] * WLS.V[[g]]
-        } else {
-          V.g[[g]] <- fg[g] * diag(WLS.V[[g]])
-        }
-      }
-      V.all <- lav_matrix_bdiag(V.g)
-      Gamma.f <- Gamma
-      for (g in 1:ngroups) {
-        Gamma.f[[g]] <- 1 / fg[g] * Gamma[[g]]
-      }
-      Gamma.all <- lav_matrix_bdiag(Gamma.f)
-      Delta.all <- do.call("rbind", Delta)
-      U.all <- V.all - V.all %*% Delta.all %*% E.inv %*% t(Delta.all) %*% V.all
-      UG <- U.all %*% Gamma.all
+    stacked <- lav_test_ug_stack(
+      m_gamma = m_gamma, delta = delta, wls_v = wls_v,
+      nobs = nobs, ntotal = ntotal, gamma_full = gamma_full
+    )
+    u_all <- stacked$v_all - stacked$v_all %*% stacked$delta_all %*%
+      e_inv %*% t(stacked$delta_all) %*% stacked$v_all
+    ug <- u_all %*% stacked$gamma_all
 
-      trace.UGamma <- sum(U.all * Gamma.all)
-      trace.UGamma2 <- sum(UG * t(UG))
-    } else {
-      # we only need trace.UGamma - this can be done group-specific
-      trace.UGamma.group <- numeric(ngroups)
-      for (g in 1:ngroups) {
-        Gamma.g <- Gamma[[g]] / fg[g]
-        Delta.g <- Delta[[g]]
-        if (is.matrix(WLS.V[[g]])) {
-          WLS.Vg <- WLS.V[[g]] * fg[g]
-        } else {
-          WLS.Vg <- diag(WLS.V[[g]]) * fg[g]
-        }
-
-        U <- (WLS.Vg - WLS.Vg %*% Delta[[g]] %*% E.inv %*%
-          t(Delta[[g]]) %*% WLS.Vg)
-        trace.UGamma.group[g] <- sum(U * Gamma.g)
-      }
-      trace.UGamma <- sum(trace.UGamma.group)
-    }
+    trace_ugamma <- sum(u_all * stacked$gamma_all)
+    trace_ugamma2 <- sum(ug * t(ug))
   }
 
   list(
-    trace.UGamma = trace.UGamma, trace.UGamma2 = trace.UGamma2,
-    UGamma = UG, UfromUGamma = U.all
+    trace.UGamma = trace_ugamma, trace.UGamma2 = trace_ugamma2,
+    UGamma = ug, UfromUGamma = u_all
   )
 }
 
 # using the orthogonal complement of Delta: Delta.c
 # UG = [ (Delta.c' W Delta.c)^{-1} (Delta.c' Gamma Delta.c)
-lav_test_satorra_bentler_trace_complement <- function(Gamma = NULL,
-                                                      Delta = NULL,
-                                                      WLS.V = NULL,
+lav_test_sb_trace_complement <- function(m_gamma = NULL,
+                                                      delta = NULL,
+                                                      wls_v = NULL,
                                                       lavmodel = NULL,
                                                       ngroups = NULL,
                                                       nobs = NULL,
                                                       ntotal = NULL,
-                                                      return.ugamma = FALSE,
-                                                      ug2.old.approach = FALSE,
-                                                      Satterthwaite = FALSE) {
+                                                      return_ugamma = FALSE,
+                                                      ug2_old_approach = FALSE,
+                                                      satterthwaite = FALSE) {
+  # handle equality constraints
+  # FIXME: inequality constraints are ignored!
+  eq_basis <- lav_con_eq_basis(lavmodel)
+
   # this is what we did <0.6-13: everything per group
   # does not work when ngroups > 1 + equality constraints
-  if (ug2.old.approach) {
-    UG <- vector("list", ngroups)
-    trace.UGamma <- trace.UGamma2 <- rep(as.numeric(NA), ngroups)
+  if (ug2_old_approach) {
+    ug <- vector("list", ngroups)
+    trace_ugamma <- trace_ugamma2 <- rep(as.numeric(NA), ngroups)
     for (g in 1:ngroups) {
       fg <- nobs[[g]] / ntotal
-      Gamma.g <- Gamma[[g]] / fg ## ?? check this
-      Delta.g <- Delta[[g]]
-      if (is.matrix(WLS.V[[g]])) {
-        WLS.Vg <- WLS.V[[g]] * fg
+      gamma_g <- m_gamma[[g]] / fg
+      delta_g <- delta[[g]]
+      if (is.matrix(wls_v[[g]])) {
+        wls_vg <- wls_v[[g]] * fg
       } else {
-        WLS.Vg <- diag(WLS.V[[g]]) * fg
+        wls_vg <- diag(wls_v[[g]]) * fg
       }
 
-      # handle equality constraints
-      # FIXME: inequality constraints are ignored!
-      if (lavmodel@eq.constraints) {
-        Delta.g <- Delta.g %*% lavmodel@eq.constraints.K
-      } else if (lavmodel@ceq.simple.only) {
-        Delta.g <- Delta.g %*% lavmodel@ceq.simple.K
+      if (!is.null(eq_basis)) {
+        delta_g <- delta_g %*% eq_basis
       }
 
       # orthogonal complement of Delta.g
-      Delta.c <- lav_matrix_orthogonal_complement(Delta.g)
+      delta_c <- lav_mat_ortho_complement(delta_g)
 
       ### FIXME: compute WLS.W directly, instead of using solve(WLS.V)
 
-      tmp1 <- solve(t(Delta.c) %*% solve(WLS.Vg) %*% Delta.c)
-      tmp2 <- t(Delta.c) %*% Gamma.g %*% Delta.c
+      tmp1 <- solve(t(delta_c) %*% solve(wls_vg) %*% delta_c)
+      tmp2 <- t(delta_c) %*% gamma_g %*% delta_c
 
-      trace.UGamma[g] <- sum(tmp1 * tmp2)
-      UG <- NULL
-      if (Satterthwaite || return.ugamma) {
-        UG.group <- tmp1 %*% tmp2
-        trace.UGamma2[g] <- sum(UG.group * t(UG.group))
-        UG[[g]] <- UG.group
+      trace_ugamma[g] <- sum(tmp1 * tmp2)
+      ug <- NULL
+      if (satterthwaite || return_ugamma) {
+        ug_group <- tmp1 %*% tmp2
+        trace_ugamma2[g] <- sum(ug_group * t(ug_group))
+        ug[[g]] <- ug_group
       }
     }
     # sum over groups
-    trace.UGamma <- sum(trace.UGamma)
-    trace.UGamma2 <- sum(trace.UGamma2)
+    trace_ugamma <- sum(trace_ugamma)
+    trace_ugamma2 <- sum(trace_ugamma2)
   } else {
-    trace.UGamma <- trace.UGamma2 <- UG <- as.numeric(NA)
-    fg <- unlist(nobs) / ntotal
-
-    V.g <- WLS.V
-    for (g in 1:ngroups) {
-      if (is.matrix(WLS.V[[g]])) {
-        V.g[[g]] <- fg[g] * WLS.V[[g]]
-      } else {
-        V.g[[g]] <- fg[g] * diag(WLS.V[[g]])
-      }
-    }
-    V.all <- lav_matrix_bdiag(V.g)
-    Gamma.f <- Gamma
-    for (g in 1:ngroups) {
-      Gamma.f[[g]] <- 1 / fg[g] * Gamma[[g]]
-    }
-    Gamma.all <- lav_matrix_bdiag(Gamma.f)
-    Delta.all <- do.call("rbind", Delta)
-
-    # handle equality constraints
-    # FIXME: inequality constraints are ignored!
-    if (lavmodel@eq.constraints) {
-      Delta.all <- Delta.all %*% lavmodel@eq.constraints.K
-    } else if (lavmodel@ceq.simple.only) {
-      Delta.all <- Delta.all %*% lavmodel@ceq.simple.K
+    trace_ugamma2 <- ug <- as.numeric(NA)
+    stacked <- lav_test_ug_stack(
+      m_gamma = m_gamma, delta = delta, wls_v = wls_v,
+      nobs = nobs, ntotal = ntotal
+    )
+    delta_all <- stacked$delta_all
+    if (!is.null(eq_basis)) {
+      delta_all <- delta_all %*% eq_basis
     }
 
-    # orthogonal complement of Delta.g
-    Delta.c <- lav_matrix_orthogonal_complement(Delta.all)
+    # orthogonal complement of Delta
+    delta_c <- lav_mat_ortho_complement(delta_all)
 
-    tmp1 <- solve(t(Delta.c) %*% solve(V.all) %*% Delta.c)
-    tmp2 <- t(Delta.c) %*% Gamma.all %*% Delta.c
+    tmp1 <- solve(t(delta_c) %*% solve(stacked$v_all) %*% delta_c)
+    tmp2 <- t(delta_c) %*% stacked$gamma_all %*% delta_c
 
-    UG <- tmp1 %*% tmp2
+    ug <- tmp1 %*% tmp2
 
-    trace.UGamma <- sum(tmp1 * tmp2)
-    trace.UGamma2 <- sum(UG * t(UG))
+    trace_ugamma <- sum(tmp1 * tmp2)
+    trace_ugamma2 <- sum(ug * t(ug))
   }
 
   list(
-    trace.UGamma = trace.UGamma, trace.UGamma2 = trace.UGamma2,
-    UGamma = UG
+    trace.UGamma = trace_ugamma, trace.UGamma2 = trace_ugamma2,
+    UGamma = ug
   )
 }
 
@@ -626,123 +658,82 @@ lav_test_satorra_bentler_trace_complement <- function(Gamma = NULL,
 
 # we write it like this to highlight the connection with MLR
 #
-lav_test_satorra_bentler_trace_ABA <- function(Gamma = NULL,
-                                               Delta = NULL,
-                                               WLS.V = NULL,
-                                               E.inv = NULL,
+lav_test_sb_trace_aba <- function(m_gamma = NULL,
+                                               m_delta = NULL,
+                                               wls_v = NULL,
+                                               e_inv = NULL,
                                                ngroups = NULL,
                                                nobs = NULL,
                                                ntotal = NULL,
-                                               return.ugamma = FALSE,
-                                               ug2.old.approach = FALSE,
-                                               Satterthwaite = FALSE) {
-  # this is what we did <0.6-13: everything per group
-  if (ug2.old.approach) {
-    UfromUGamma <- UG <- vector("list", ngroups)
-    trace.UGamma <- trace.UGamma2 <- rep(as.numeric(NA), ngroups)
+                                               return_ugamma = FALSE,
+                                               ug2_old_approach = FALSE,
+                                               satterthwaite = FALSE) {
+  # per-group computation: either the <0.6-13 approach (also for the
+  # UGamma^2 trace), or (default) for the first trace only
+  if (ug2_old_approach || !(satterthwaite || return_ugamma)) {
+    ug <- vector("list", ngroups)
+    trace_ugamma <- trace_ugamma2 <- rep(as.numeric(NA), ngroups)
 
     for (g in 1:ngroups) {
       fg <- nobs[[g]] / ntotal
-      Gamma.g <- Gamma[[g]] / fg ## ?? check this
-      Delta.g <- Delta[[g]]
+      gamma_g <- m_gamma[[g]] / fg
+      delta_g <- m_delta[[g]]
 
-      # diagonal WLS.V? we check for this since 0.5-17
+      # diagonal wls_v? we check for this since 0.5-17
       diagonal <- FALSE
-      if (is.matrix(WLS.V[[g]])) {
-        A1 <- WLS.V[[g]] * fg
-        AGA1 <- A1 %*% Gamma.g %*% A1
+      if (is.matrix(wls_v[[g]])) {
+        aa1 <- wls_v[[g]] * fg
+        aga1 <- aa1 %*% gamma_g %*% aa1
       } else {
         diagonal <- TRUE
-        a1 <- WLS.V[[g]] * fg # numeric vector!
-        AGA1 <- Gamma.g * tcrossprod(a1)
+        a1 <- wls_v[[g]] * fg # numeric vector!
+        aga1 <- gamma_g * tcrossprod(a1)
       }
 
-      # note: we have AGA1 at the end, to avoid ending up with
+      # note: we have aga1 at the end, to avoid ending up with
       # a transposed matrix (both parts are non-symmetric)
       if (diagonal) {
-        UG <- t(Gamma.g * a1) -
-          (Delta.g %*% tcrossprod(E.inv, Delta.g) %*% AGA1)
+        ug_group <- t(gamma_g * a1) -
+          (delta_g %*% tcrossprod(e_inv, delta_g) %*% aga1)
       } else {
-        UG <- (Gamma.g %*% A1) -
-          (Delta.g %*% tcrossprod(E.inv, Delta.g) %*% AGA1)
+        ug_group <- (gamma_g %*% aa1) -
+          (delta_g %*% tcrossprod(e_inv, delta_g) %*% aga1)
       }
 
-      trace.UGamma[g] <- sum(diag(UG))
-      if (Satterthwaite) {
-        trace.UGamma2[g] <- sum(UG * t(UG))
+      trace_ugamma[g] <- sum(diag(ug_group))
+      if (ug2_old_approach && satterthwaite) {
+        trace_ugamma2[g] <- sum(ug_group * t(ug_group))
       }
-    }
+    } # g
     # sum over groups
-    trace.UGamma <- sum(trace.UGamma)
-    trace.UGamma2 <- sum(trace.UGamma2)
-  } else {
-    trace.UGamma <- trace.UGamma2 <- UG <- as.numeric(NA)
-    fg <- unlist(nobs) / ntotal
-    if (Satterthwaite || return.ugamma) {
-      # for trace.UGamma2, we can no longer compute the trace per group
-      V.g <- WLS.V
-      for (g in 1:ngroups) {
-        if (is.matrix(WLS.V[[g]])) {
-          V.g[[g]] <- fg[g] * WLS.V[[g]]
-        } else {
-          V.g[[g]] <- fg[g] * diag(WLS.V[[g]])
-        }
-      }
-      V.all <- lav_matrix_bdiag(V.g)
-      Gamma.f <- Gamma
-      for (g in 1:ngroups) {
-        Gamma.f[[g]] <- 1 / fg[g] * Gamma[[g]]
-      }
-      Gamma.all <- lav_matrix_bdiag(Gamma.f)
-      Delta.all <- do.call("rbind", Delta)
-
-      AGA1 <- V.all %*% Gamma.all %*% V.all
-
-      UG <- (Gamma.all %*% V.all) -
-        (Delta.all %*% tcrossprod(E.inv, Delta.all) %*% AGA1)
-
-      trace.UGamma <- sum(diag(UG))
-      trace.UGamma2 <- sum(UG * t(UG))
+    trace_ugamma <- sum(trace_ugamma)
+    if (ug2_old_approach && satterthwaite) {
+      trace_ugamma2 <- sum(trace_ugamma2)
     } else {
-      trace.UGamma.group <- numeric(ngroups)
-      for (g in 1:ngroups) {
-        fg <- nobs[[g]] / ntotal
-        Gamma.g <- Gamma[[g]] / fg ## ?? check this
-        Delta.g <- Delta[[g]]
-
-        # diagonal WLS.V? we check for this since 0.5-17
-        diagonal <- FALSE
-        if (is.matrix(WLS.V[[g]])) {
-          A1 <- WLS.V[[g]] * fg
-          AGA1 <- A1 %*% Gamma.g %*% A1
-        } else {
-          diagonal <- TRUE
-          a1 <- WLS.V[[g]] * fg # numeric vector!
-          AGA1 <- Gamma.g * tcrossprod(a1)
-        }
-
-        # note: we have AGA1 at the end, to avoid ending up with
-        # a transposed matrix (both parts are non-symmetric)
-        if (diagonal) {
-          UG <- t(Gamma.g * a1) -
-            (Delta.g %*% tcrossprod(E.inv, Delta.g) %*% AGA1)
-        } else {
-          UG <- (Gamma.g %*% A1) -
-            (Delta.g %*% tcrossprod(E.inv, Delta.g) %*% AGA1)
-        }
-
-        trace.UGamma.group[g] <- sum(diag(UG))
-      } # g
-      trace.UGamma <- sum(trace.UGamma.group)
+      trace_ugamma2 <- as.numeric(NA)
     }
+    ug <- as.numeric(NA)
+  } else {
+    # for trace_ugamma2, we can no longer compute the trace per group
+    stacked <- lav_test_ug_stack(
+      m_gamma = m_gamma, delta = m_delta, wls_v = wls_v,
+      nobs = nobs, ntotal = ntotal
+    )
+    aga1 <- stacked$v_all %*% stacked$gamma_all %*% stacked$v_all
+
+    ug <- (stacked$gamma_all %*% stacked$v_all) -
+      (stacked$delta_all %*% tcrossprod(e_inv, stacked$delta_all) %*% aga1)
+
+    trace_ugamma <- sum(diag(ug))
+    trace_ugamma2 <- sum(ug * t(ug))
   }
 
-  if (!return.ugamma) {
-    UG <- NULL
+  if (!return_ugamma) {
+    ug <- NULL
   }
 
   list(
-    trace.UGamma = trace.UGamma, trace.UGamma2 = trace.UGamma2,
-    UGamma = UG
+    trace.UGamma = trace_ugamma, trace.UGamma2 = trace_ugamma2,
+    UGamma = ug
   )
 }

@@ -1,7 +1,8 @@
-lav_lavaan_step11_estoptim <- function(lavdata = NULL, # nolint
+lav_step11_estoptim <- function(lavdata = NULL,
                                        lavmodel = NULL,
                                        lavcache = NULL,
                                        lavsamplestats = NULL,
+                                       lavh1 = NULL,
                                        lavoptions = NULL,
                                        lavpartable = NULL) {
   # # # # # # # # # # # # # #
@@ -15,22 +16,22 @@ lav_lavaan_step11_estoptim <- function(lavdata = NULL, # nolint
   #     try x <- lav_optim_noniter(...)
   #   case "em"
   #     if nlevels < 2L *** error ***
-  #     try x <- lav_mvnorm_cluster_em_h0(...)
+  #     try x <- lav_mvn_cl_em_h0(...)
   #   case "gn"
   #     try x <- lav_optim_gn(...)
   #   case else
-  #     set 1 in lavoptions$optim.attempts is it wasn't specified
-  #     try x <- lav_model_estimate(...)
-  #     if not successfull and optim.attempts > 1L
+  #     set 1 in lavoptions$optim.attempts if it wasn't specified
+  #     try x <- lav_model_est(...)
+  #     if not successful and optim.attempts > 1L
   #       try x <- lav_optim_estimate(...) with
   #         options$optim.parscale = "standardized"
-  #       if not successfull and optim.attempts > 2L
+  #       if not successful and optim.attempts > 2L
   #         try x <- lav_optim_estimate(...) with start = "simple"
-  #         if not successfull and optim.attempts > 3L
+  #         if not successful and optim.attempts > 3L
   #           try x <- lav_optim_estimate(...) with
   #             options$optim.parscale = "standardized" and start = "simple"
   #   end select
-  #   if x not succesfully computed
+  #   if x not successfully computed
   #     ** warning **
   #     set starting values and appropriate attributes in x
   #   in case of non-linear constraints: store final con.jac and
@@ -41,7 +42,7 @@ lav_lavaan_step11_estoptim <- function(lavdata = NULL, # nolint
   #   initialize x and attributes (iterations, converged, warn.txt,
   #     control, dx) of x
   #   try fx <- lav_model_objective
-  #   if not successfull
+  #   if not successful
   #     fx = NA_real_
   #     attribute fx.group of fx = NA_real_
   #   store fx in attribute "fx" of x
@@ -56,39 +57,222 @@ lav_lavaan_step11_estoptim <- function(lavdata = NULL, # nolint
       cat("lavoptim           ... start:\n")
     }
 
-    # non-iterative methods (fabin, ...)
+    # the EM optimizer only supports two-level models with a single
+    # group, an ML-family estimator, no conditional.x, and no
+    # (nonlinear or inequality) constraints; if optim.method = "em" was
+    # merely the default (missing = "ml"; see lav_options_set), quietly
+    # fall back to "nlminb"; if the user asked for it explicitly, warn
+    if (lavoptions$optim.method == "em" &&
+        (lavdata@nlevels == 1L ||
+         lavdata@ngroups > 1L ||
+         lavmodel@conditional.x ||
+         lavmodel@estimator != "ML" ||
+         length(lavmodel@ceq.nonlinear.idx) > 0L ||
+         length(lavmodel@cin.linear.idx) > 0L ||
+         length(lavmodel@cin.nonlinear.idx) > 0L)) {
+      if (!isTRUE(lavoptions$.optim.em.fallback)) {
+        lav_msg_warn(gettext(
+          "optim.method = \"em\" is not available for this model;
+           using optim.method = \"nlminb\" instead."))
+      }
+      lavoptions$optim.method <- "nlminb"
+    }
+
+    # random slopes? check if the EM version can handle this model
+    rv_flag <- length(lavmodel@rv.ov) > 0L || length(lavmodel@rv.lv) > 0L
+    if (lavoptions$optim.method == "em" && rv_flag) {
+      em_reason <- lav_mvn_cl_rs_em_ok(lavcache[[1]]$rs)
+      if (length(em_reason) > 0L) {
+        if (!isTRUE(lavoptions$.optim.em.fallback)) {
+          lav_msg_warn(gettextf(
+            "optim.method = \"em\" is not available for this random-slope
+             model (%s); using optim.method = \"nlminb\" instead.",
+            paste(em_reason, collapse = "; ")))
+        }
+        lavoptions$optim.method <- "nlminb"
+      }
+    }
+
+    # non-iterative methods (fabin, miiv, ...)
     if (lavoptions$optim.method == "noniter") {
       x <- try(
         lav_optim_noniter(
           lavmodel = lavmodel,
           lavsamplestats = lavsamplestats,
+          lavh1 = lavh1,
           lavdata = lavdata,
           lavpartable = lavpartable,
           lavoptions = lavoptions
         ),
-        silent = TRUE
+        silent = FALSE
       )
       # EM for multilevel models
     } else if (lavoptions$optim.method == "em") {
       # multilevel only for now
       stopifnot(lavdata@nlevels > 1L)
-      x <- try(
-        lav_mvnorm_cluster_em_h0(
+
+      handoff_flag <- !isFALSE(lavoptions$em.args$nlminb_handoff)
+      em_fx_tol <- lavoptions$em.args$fx_tol
+      if (!is.numeric(em_fx_tol)) {
+        em_fx_tol <- 1e-08
+      }
+      em_dx_tol <- lavoptions$em.args$dx_tol
+      if (!is.numeric(em_dx_tol)) {
+        em_dx_tol <- 1e-04
+      }
+
+      # run the EM iterations, starting from the current parameter
+      # values of lavmodel_start
+      run_em <- function(lavmodel_start, fx_tol) {
+        if (rv_flag) {
+          # random slopes: dedicated EM algorithm
+          try(
+            lav_mvn_cl_rs_em_h0(
+              lavsamplestats = lavsamplestats,
+              lavdata = lavdata,
+              lavpartable = lavpartable,
+              lavmodel = lavmodel_start,
+              lavoptions = lavoptions,
+              lavcache = lavcache,
+              fx_tol = fx_tol,
+              dx_tol = em_dx_tol,
+              max_iter = lavoptions$em.args$max_iter,
+              mstep_verbose = isTRUE(lavoptions$em.args$verbose),
+              acceleration = lavoptions$em.args$acceleration
+            ),
+            silent = TRUE
+          )
+        } else {
+          try(
+            lav_mvn_cl_em_h0(
+              lavsamplestats = lavsamplestats,
+              lavdata = lavdata,
+              lavimplied = NULL,
+              lavpartable = lavpartable,
+              lavmodel = lavmodel_start,
+              lavoptions = lavoptions,
+              fx_tol = fx_tol,
+              dx_tol = em_dx_tol,
+              max_iter = lavoptions$em.args$max_iter,
+              mstep_verbose = isTRUE(lavoptions$em.args$verbose),
+              acceleration = lavoptions$em.args$acceleration,
+              fused = lavoptions$em.args$fused
+            ),
+            silent = TRUE
+          )
+        }
+      }
+
+      # EM-stall -> nlminb hand-off (new in 0.7-1): the EM iterations
+      # typically stop because the loglikelihood stalls (fx_tol) before
+      # the gradient becomes small (dx_tol); in that case, refine the
+      # solution with nlminb, warm-started at the EM values; if nlminb
+      # gets lost in parameter space (non-finite values, a worse
+      # solution) or does not converge, we keep the EM solution;
+      # returns list(x = , accepted = )
+      run_handoff <- function(x) {
+        accept <- FALSE
+        lavmodel_em <- lav_model_set_parameters(lavmodel,
+          x = as.numeric(x))
+        dx_em <- try(lav_model_grad(
+          lavmodel = lavmodel_em,
           lavsamplestats = lavsamplestats,
           lavdata = lavdata,
-          lavimplied = NULL,
-          lavpartable = lavpartable,
-          lavmodel = lavmodel,
-          lavoptions = lavoptions,
-          fx.tol = lavoptions$em.fx.tol,
-          dx.tol = lavoptions$em.dx.tol,
-          max.iter = lavoptions$em.iter.max
-        ),
-        silent = TRUE
-      )
-      # Gauss-Newton
+          lavcache = lavcache
+        ), silent = TRUE)
+        # random slopes: if the M-step model used the variance floor,
+        # the EM fixed point is not the optimum of the exact model:
+        # always run the hand-off
+        force_handoff <- isTRUE(attr(x, "rs.floored"))
+        if (!inherits(dx_em, "try-error") && all(is.finite(dx_em)) &&
+            (force_handoff || max(abs(dx_em)) >= em_dx_tol)) {
+          if (lav_verbose()) {
+            cat("EM stalled (max|grad| = ", max(abs(dx_em)),
+                "); handing off to nlminb\n")
+          }
+          # objective at the EM solution (for the accept/reject check)
+          fx_em <- try(lav_model_objective(
+            lavmodel = lavmodel_em,
+            lavsamplestats = lavsamplestats,
+            lavdata = lavdata,
+            lavcache = lavcache
+          ), silent = TRUE)
+          lavoptions2 <- lavoptions
+          lavoptions2$optim.method <- "nlminb"
+          # do NOT pin saturated blocks at their h1 values: the EM
+          # values are (at least as) good, and pinning would overwrite
+          # the warm start
+          lavoptions2$optim.fix.saturated <- FALSE
+          x2 <- try(
+            lav_model_est(
+              lavmodel = lavmodel_em, # warm start at the EM solution
+              lavpartable = lavpartable,
+              lavh1 = lavh1,
+              lavsamplestats = lavsamplestats,
+              lavdata = lavdata,
+              lavoptions = lavoptions2,
+              lavcache = lavcache
+            ),
+            silent = TRUE
+          )
+          accept <- (!inherits(x2, "try-error") &&
+            isTRUE(attr(x2, "converged")) &&
+            all(is.finite(x2)) &&
+            is.finite(attr(x2, "fx")[1]) &&
+            (inherits(fx_em, "try-error") || !is.finite(fx_em[1]) ||
+             attr(x2, "fx")[1] <= fx_em[1] + 1e-10))
+          if (accept) {
+            x <- x2
+          }
+          if (lav_verbose()) {
+            if (accept) {
+              cat("nlminb hand-off accepted (fx = ",
+                  attr(x2, "fx")[1], ")\n")
+            } else {
+              cat("nlminb hand-off rejected; keeping the EM solution\n")
+            }
+          }
+        }
+        list(x = x, accepted = accept)
+      }
+
+      # early hand-off (new in 0.7-1): when the nlminb hand-off is
+      # active, the EM phase does not need to iterate until fx_tol --
+      # it only needs to get close enough for a reliable warm start;
+      # run the EM with a loosened tolerance, and let nlminb finish
+      # (a safety net below reverts to the strict tolerance if nlminb
+      # fails)
+      early_flag <- handoff_flag &&
+        !isFALSE(lavoptions$em.args$early_handoff) &&
+        em_fx_tol < 1e-03
+      x <- run_em(lavmodel, if (early_flag) 1e-03 else em_fx_tol)
+
+      if (handoff_flag && !inherits(x, "try-error")) {
+        out_h <- run_handoff(x)
+        x <- out_h$x
+        if (early_flag && !out_h$accepted) {
+          # safety net: nlminb could not improve on the loose EM
+          # solution; finish the EM iterations with the strict
+          # tolerance (warm start at the current values), and try the
+          # hand-off once more (this reproduces the non-early
+          # behavior)
+          if (lav_verbose()) {
+            cat("early hand-off failed; resuming EM with fx_tol = ",
+                em_fx_tol, "\n")
+          }
+          x_strict <- run_em(
+            lav_model_set_parameters(lavmodel, x = as.numeric(x)),
+            em_fx_tol
+          )
+          if (!inherits(x_strict, "try-error")) {
+            x <- run_handoff(x_strict)$x
+          }
+        }
+      }
+
+      # Gauss-Newton (Fisher scoring with Levenberg-Marquardt damping);
+      # the default for DLS
     } else if (lavoptions$optim.method == "gn") {
-      # only tested for DLS (for now)
       x <- try(
         lav_optim_gn(
           lavmodel = lavmodel,
@@ -96,6 +280,21 @@ lav_lavaan_step11_estoptim <- function(lavdata = NULL, # nolint
           lavdata = lavdata,
           lavpartable = lavpartable,
           lavoptions = lavoptions
+        ),
+        silent = TRUE
+      )
+
+      # reduced-bias M-estimation (RBM); optim.method is nlminb, so this is
+      # keyed on the estimator.args marker instead
+    } else if (!is.null(lavoptions$estimator.args$rbm.method)) {
+      x <- try(
+        lav_model_est_rbm(
+          lavmodel = lavmodel,
+          lavpartable = lavpartable,
+          lavsamplestats = lavsamplestats,
+          lavdata = lavdata,
+          lavoptions = lavoptions,
+          lavcache = lavcache
         ),
         silent = TRUE
       )
@@ -112,9 +311,10 @@ lav_lavaan_step11_estoptim <- function(lavdata = NULL, # nolint
         cat("attempt 1 -- default options\n")
       }
       x <- try(
-        lav_model_estimate(
+        lav_model_est(
           lavmodel = lavmodel,
           lavpartable = lavpartable,
+          lavh1 = lavh1,
           lavsamplestats = lavsamplestats,
           lavdata = lavdata,
           lavoptions = lavoptions,
@@ -134,9 +334,10 @@ lav_lavaan_step11_estoptim <- function(lavdata = NULL, # nolint
           cat("attempt 2 -- optim.parscale = \"standardized\"\n")
         }
         x <- try(
-          lav_model_estimate(
+          lav_model_est(
             lavmodel = lavmodel,
             lavpartable = lavpartable,
+            lavh1 = lavh1,
             lavsamplestats = lavsamplestats,
             lavdata = lavdata,
             lavoptions = lavoptions2,
@@ -155,9 +356,10 @@ lav_lavaan_step11_estoptim <- function(lavdata = NULL, # nolint
           cat("attempt 3 -- start = \"simple\"\n")
         }
         x <- try(
-          lav_model_estimate(
+          lav_model_est(
             lavmodel = lavmodel,
             lavpartable = lavpartable,
+            lavh1 = lavh1,
             lavsamplestats = lavsamplestats,
             lavdata = lavdata,
             lavoptions = lavoptions,
@@ -182,9 +384,10 @@ lav_lavaan_step11_estoptim <- function(lavdata = NULL, # nolint
           )
         }
         x <- try(
-          lav_model_estimate(
+          lav_model_est(
             lavmodel = lavmodel,
             lavpartable = lavpartable,
+            lavh1 = lavh1,
             lavsamplestats = lavsamplestats,
             lavdata = lavdata,
             lavoptions = lavoptions2,
@@ -200,7 +403,7 @@ lav_lavaan_step11_estoptim <- function(lavdata = NULL, # nolint
       # run this even if we already have a converged solution
       # perhaps we find a better solution?
       if (lavoptions$rstarts > 0L) {
-        x.rstarts <- vector("list", length = lavoptions$rstarts)
+        x_rstarts <- vector("list", length = lavoptions$rstarts)
         if (lav_verbose()) {
           str(x)
           cat("trying again with random starts (", lavoptions$rstarts,
@@ -212,11 +415,12 @@ lav_lavaan_step11_estoptim <- function(lavdata = NULL, # nolint
           if (lav_verbose()) {
             cat("-- random start run: ", i, "\n")
           }
-          x.rstarts[[i]] <-
+          x_rstarts[[i]] <-
             try(
-              lav_model_estimate(
+              lav_model_est(
                 lavmodel = lavmodel,
                 lavpartable = lavpartable,
+                lavh1 = lavh1,
                 lavsamplestats = lavsamplestats,
                 lavdata = lavdata,
                 lavoptions = lavoptions,
@@ -228,51 +432,51 @@ lav_lavaan_step11_estoptim <- function(lavdata = NULL, # nolint
         }
 
         # pick best solution (if any)
-        x.converged <- vector("list", length = 0L)
-        fx.rstarts <- numeric(0L)
-        ok.flag <- sapply(x.rstarts, function(x) {
+        x_converged <- vector("list", length = 0L)
+        fx_rstarts <- numeric(0L)
+        ok_flag <- sapply(x_rstarts, function(x) {
             if (inherits(x, "try-error")) {
-              return(FALSE)
+              FALSE
             } else {
-              return(attr(x, "converged"))
+              attr(x, "converged")
             }
           })
-        if (sum(ok.flag) > 0L) {
-          x.converged <- x.rstarts[ok.flag]
+        if (sum(ok_flag) > 0L) {
+          x_converged <- x_rstarts[ok_flag]
         }
-        if (length(x.converged) > 0L) {
-          fx.rstarts <- sapply(x.converged, "attr", "fx")
-          x.best <- x.converged[[which.min(fx.rstarts)]]
-          fx.best <- attr(x.best, "fx")[1]
+        if (length(x_converged) > 0L) {
+          fx_rstarts <- sapply(x_converged, "attr", "fx")
+          x_best <- x_converged[[which.min(fx_rstarts)]]
+          fx_best <- attr(x_best, "fx")[1]
 
           # if we did not find a converged solution, use x.best
           if (inherits(x, "try-error") || !attr(x, "converged")) {
-            x <- x.best
+            x <- x_best
 
 
             # if we already had a converged solution, only replace
             # if fx.best is better than attr(x, "fx")[1]
           } else {
-            if (fx.best < attr(x, "fx")[1]) {
-              x <- x.best
+            if (fx_best < attr(x, "fx")[1]) {
+              x <- x_best
             }
           }
         }
 
-        attr(x, "x.rstarts") <- x.rstarts
+        attr(x, "x.rstarts") <- x_rstarts
       } # random starts
     }
 
     # optimization failed with error
     if (inherits(x, "try-error")) {
-      warn.txt <- gettext("Model estimation FAILED! Returning starting values.")
+      warn_txt <- gettext("Model estimation FAILED! Returning starting values.")
       x <- lav_model_get_parameters(
         lavmodel = lavmodel,
         type = "free"
       ) # starting values
       attr(x, "iterations") <- 0L
       attr(x, "converged") <- FALSE
-      attr(x, "warn.txt") <- warn.txt
+      attr(x, "warn.txt") <- warn_txt
       attr(x, "control") <- lavoptions$control
       attr(x, "dx") <- numeric(0L)
       fx <- as.numeric(NA)
@@ -281,9 +485,9 @@ lav_lavaan_step11_estoptim <- function(lavdata = NULL, # nolint
     }
 
     # if a warning was produced, say it here
-    warn.txt <- attr(x, "warn.txt")
-    if (!is.null(warn.txt) && nchar(warn.txt) > 0L) {
-      lav_msg_warn(gettext(warn.txt))
+    warn_txt <- attr(x, "warn.txt")
+    if (!is.null(warn_txt) && nchar(warn_txt) > 0L) {
+      lav_msg_warn(gettext(warn_txt))
     }
 
     # in case of non-linear constraints: store final con.jac and con.lambda
@@ -348,12 +552,12 @@ lav_lavaan_step11_estoptim <- function(lavdata = NULL, # nolint
   lavoptim$warn.txt <- attr(x, "warn.txt")
   lavoptim$parscale <- attr(x, "parscale")
   lavoptim$partrace <- attr(x, "partrace")
-  fx.copy <- fx <- attr(x, "fx")
+  fx_copy <- fx <- attr(x, "fx")
   attributes(fx) <- NULL
   lavoptim$fx <- fx
-  lavoptim$fx.group <- attr(fx.copy, "fx.group")
-  if (!is.null(attr(fx.copy, "logl.group"))) {
-    lavoptim$logl.group <- attr(fx.copy, "logl.group")
+  lavoptim$fx.group <- attr(fx_copy, "fx.group")
+  if (!is.null(attr(fx_copy, "logl.group"))) {
+    lavoptim$logl.group <- attr(fx_copy, "logl.group")
     lavoptim$logl <- sum(lavoptim$logl.group)
   } else {
     lavoptim$logl.group <- as.numeric(NA)
@@ -364,9 +568,13 @@ lav_lavaan_step11_estoptim <- function(lavdata = NULL, # nolint
     lavoptim$x.rstarts <- attr(x, "x.rstarts")
   }
 
-  lavpartable <- lav_partable_set_cache(lavpartable, force = TRUE)
+  lavpartable <- lav_pt_set_cache(lavpartable, force = TRUE)
   list(
     lavoptim = lavoptim, lavmodel = lavmodel, lavpartable = lavpartable,
-    x = x
+    x = x,
+    # lavoptions may have been updated (e.g., the em -> nlminb
+    # fallback): return it, so that the fitted object records the
+    # optimizer that was actually used
+    lavoptions = lavoptions
   )
 }

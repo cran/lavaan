@@ -1,29 +1,29 @@
 \name{lav_plot}
 \alias{lav_plot}
-\title{Creates diagram code for tikz, svg or creates an Rplot}
+\title{Create diagram code for tikz or svg, or produce an R plot}
 \usage{
 lav_plot(model = NULL,
         infile = NULL,
         varlv = FALSE,
         placenodes = NULL,
         edgelabelsbelow = NULL,
-        group.covar.indicators = FALSE,
-        common.opts = list(sloped.labels = TRUE,
+        group_covar_indicators = FALSE,
+        common_opts = list(sloped_labels = TRUE,
                            mlovcolors = c("lightgreen", "lightblue"),
                            italic = TRUE,
                            lightness = 1,
-                           auto.subscript = TRUE),
+                           auto_subscript = TRUE),
         rplot = list(outfile = "",
                      addgrid = TRUE),
         tikz = list(outfile = "",
                     cex = 1.3,
                     standalone = FALSE),
         svg = list(outfile = "",
-                   stroke.width = 2L,
-                   font.size = 20L,
-                   idx.font.size = 15L,
+                   stroke_width = 2L,
+                   font_size = 20L,
+                   idx_font_size = 15L,
                    dy = 5L,
-                   font.family = "Latin Modern Math, arial, Aerial, sans",
+                   font_family = "Latin Modern Math, arial, Arial, sans",
                    standalone = FALSE)
         )
 }
@@ -33,20 +33,20 @@ lav_plot(model = NULL,
 lavaan object (in which case the \code{ParTable} object is extracted and column
 \code{est} is used as value to show).
 Should be \code{NULL} if infile is given.}
-\item{infile}{A character string specifying the file which contains the model
+\item{infile}{A character string specifying the file that contains the model
 syntax.}
 \item{varlv}{A logical indicating that the (residual) variance of a variable
-should be plotted as a separate latent variable (with a smaller circle then
-ordinary latent variables). In this case covariances between two such variables
-will be plotted as covariance between the latent variables for the variance.}
+should be plotted as a separate latent variable (with a smaller circle than
+ordinary latent variables). In this case, a covariance between two such variables
+is plotted as a covariance between their variance latent variables.}
 \item{placenodes}{optional list with members \code{\var{nodename} = c(row, column)},
 \code{row} and \code{column} don't have to be integers.}
 \item{edgelabelsbelow}{optional list with members \code{c(\var{nodename1},
 \var{nodename2})}.}
-\item{group.covar.indicators}{logical, should items with indicators which
+\item{group_covar_indicators}{logical, should items with indicators which
 have an explicit covariance link be placed in the same group, i.e. forced
 to be on the same side of the diagram?}
-\item{common.opts}{options common to the three types of generated plots.}
+\item{common_opts}{options common to the three types of generated plots.}
 \item{rplot}{options for creating Rplot,
 see \code{\link{lav_plotinfo_rgraph}}.}
 \item{tikz}{options for creating code for tikz plot,
@@ -55,16 +55,16 @@ see \code{\link{lav_plotinfo_tikzcode}}.}
 see \code{\link{lav_plotinfo_svgcode}}.}
 }
 \details{
-If \code{rplot} is specified or neither \code{tikz} nor \code{svg} are specified
-an R plot is generated, possibly stored in a png file if the outfile member of
-\code{rplot} is set. If \code{tikz} is specified the code for a tikz diagram is
-stored in the specified \code{outfile}, and the same for svg.
+If \code{rplot} is specified, or if neither \code{tikz} nor \code{svg} is
+specified, an R plot is generated, and stored in a png file if the outfile
+member of \code{rplot} is set. If \code{tikz} is specified, the code for a tikz
+diagram is stored in the specified \code{outfile}; the same applies to svg.
 
-The lav_plot command \strong{tries} to create a nice plot from the input model, 
-but one should keep the names of the variables short and sometimes rearrange the
-nodes in the plot. As an example the (slightly modified) example of the
-\code{sem} function in \code{lavaan} results in the following first plot
-hereunder. If we use the placenodes argument, we get the second plot.
+The lav_plot command \strong{tries} to create a nice plot from the input model,
+but the variable names should be kept short, and the nodes in the plot may
+sometimes need to be rearranged. As an example, the (slightly modified) example
+of the \code{sem} function in \code{lavaan} produces the first plot shown below.
+Using the placenodes argument produces the second plot.
 \if{html}{\figure{semex0.svg}{options: width=500 alt="sem example before"}}
 \if{latex}{\figure{semex0.pdf}{options: width=3in}}
 \if{html}{\figure{semex.svg}{options: width=500 alt="sem example after"}}
@@ -77,7 +77,7 @@ the \code{lav_\dots} functions.
 NULL, invisible
 }
 \description{
-Creates code to make a diagram in tikz or svg or plot the diagram or store
+Creates code to draw a diagram in tikz or svg, plots the diagram, or stores
 the diagram in a png file.
 }
 \seealso{
@@ -104,7 +104,7 @@ model <- 'alpha11  =~ 1 * x1 + x2 + x3     # latent variable
           '
 lav_plot(model)
 lav_plot(model,
-        placenodes=list(Theta_1 = c(2, 2.5)),
+        placenodes=list(Theta1 = c(2, 2.5)),
         tikz = list(outfile=stdout()))
 modelml <- '
         level: 1
@@ -114,7 +114,7 @@ modelml <- '
         y_2 ~~ cv24 * y_5
   '
 tikzcodeml <- lav_plot(modelml,
-              common.opts = list(auto.subscript = FALSE),
+              common_opts = list(auto_subscript = FALSE),
               svg = list(outfile=stdout())
               )
 
@@ -140,7 +140,7 @@ tmp <- readLines("tmp.tex")
 writeLines(tmp, zz)
 writeLines(" ", zz)
 lav_plot(modelml,
-        common.opts = list(sloped.labels = FALSE,
+        common_opts = list(sloped_labels = FALSE,
                            mlovcolors = c("lightgreen", "lightblue")),
         tikz = list(outfile = "tmp.tex", cex = 1.4)
         )
@@ -177,7 +177,7 @@ tmp <- readLines("tmp.svg")
 writeLines(tmp, zz)
 writeLines("<br />", zz)
 lav_plot(modelml,
-        common.opts = list(sloped.labels = FALSE),
+        common_opts = list(sloped_labels = FALSE),
         tikz = list(outfile = "tmp.svg")
         )
 tmp <- readLines("tmp.svg")

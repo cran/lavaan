@@ -5,20 +5,22 @@
 # 4. catML fit based on DWLS fit (for robust RMSEA/CFI)
 
 
-# 1. fit an 'independence' model
+# 1. fit an 'independence/baseline' model
 #    note that for ML (and ULS and DWLS), the 'estimates' of the
 #    independence model are simply the observed variances
 #    but for GLS and WLS, this is not the case!!
-lav_object_independence <- function(object = NULL,
-                                    # or
-                                    lavsamplestats = NULL,
-                                    lavdata = NULL,
-                                    lavcache = NULL,
-                                    lavoptions = NULL,
-                                    lavpartable = NULL,
-                                    lavh1 = NULL,
-                                    # local options
-                                    se = FALSE) {
+#
+#  - YR 01 Feb 2026: allow for baseline.type = "nested"
+lav_object_baseline <- function(object = NULL,
+                                # or
+                                lavsamplestats = NULL,
+                                lavdata = NULL,
+                                lavcache = NULL,
+                                lavoptions = NULL,
+                                lavpartable = NULL,
+                                lavh1 = NULL,
+                                # local options
+                                se = FALSE) {
   # object or slots?
   if (!is.null(object)) {
     stopifnot(inherits(object, "lavaan"))
@@ -29,34 +31,57 @@ lav_object_independence <- function(object = NULL,
     lavdata <- object@Data
     lavcache <- object@Cache
     lavoptions <- object@Options
+    lavpartable <- object@ParTable
     lavpta <- object@pta
     lavh1 <- object@h1
     if (is.null(lavoptions$estimator.args)) {
       lavoptions$estimator.args <- list()
     }
   } else {
-    lavpta <- lav_partable_attributes(lavpartable)
-    lavpartable <- lav_partable_set_cache(lavpartable, lavpta)
+    lavpta <- lav_pt_attributes(lavpartable)
+    lavpartable <- lav_pt_set_cache(lavpartable, lavpta)
   }
 
   # if two-level, force conditional.x = FALSE (for now)
-  if (lavdata@nlevels > 1L && lavoptions$conditional.x) {
+  # exception: two-level (D)WLS, where the baseline model supports (and
+  # needs) conditional.x
+  if (lavdata@nlevels > 1L && lavoptions$conditional.x &&
+      !lavoptions$estimator %in% c("WLS", "DWLS", "ULS")) {
     lavoptions$conditional.x <- FALSE
   }
 
   # construct parameter table for independence model
-  lavpartable <- lav_partable_indep_or_unrestricted(
-    lavobject = NULL,
-    lavdata = lavdata, lavpta = lavpta, lavoptions = lavoptions,
-    lavsamplestats = lavsamplestats, lavh1 = lavh1, independent = TRUE
-  )
+  if (!is.null(lavoptions$baseline.type) &&
+    lavoptions$baseline.type == "nested") {
+    lavpartable <- lav_pt_baseline(
+      lavobject = NULL,
+      lavpartable = lavpartable, lavh1 = lavh1
+    )
+  } else {
+    lavpartable <- lav_pt_indep_or_unrestricted(
+      lavobject = NULL,
+      lavdata = lavdata, lavpta = lavpta, lavoptions = lavoptions,
+      lavsamplestats = lavsamplestats, lavh1 = lavh1, independent = TRUE
+    )
+    # auxiliary variables (FIML saturated correlates): free the auxiliary
+    # covariances in the baseline, so the auxiliary variables stay saturated
+    # (the model observed variables remain uncorrelated); see lav_aux.R
+    if (length(lavoptions$aux) > 0L) {
+      lavpartable <- lav_aux_satcor_baseline(
+        indep_partable = lavpartable,
+        aux = lavoptions$aux,
+        ov_names = lavdata@ov.names,
+        ngroups = lavdata@ngroups
+      )
+    }
+  }
 
   # new in 0.6-6: add lower bounds for ov.var
   if (!is.null(lavoptions$optim.bounds)) {
     lavoptions$bounds <- "doe.maar"
     lavoptions$effect.coding <- "" # to avoid warning
     lavoptions$optim.bounds <- list(lower = "ov.var")
-    lavpartable <- lav_partable_add_bounds(
+    lavpartable <- lav_pt_add_bounds(
       partable = lavpartable,
       lavh1 = lavh1, lavdata = lavdata,
       lavsamplestats = lavsamplestats, lavoptions = lavoptions
@@ -69,21 +94,18 @@ lav_object_independence <- function(object = NULL,
       # nothing to do
     } else {
       lavoptions$estimator.args$dls.GammaNT <- "sample"
-      dls.a <- lavoptions$estimator.args$dls.a
       for (g in 1:lavsamplestats@ngroups) {
-        GammaNT <- lav_samplestats_Gamma_NT(
-          COV            = lavsamplestats@cov[[g]],
-          MEAN           = lavsamplestats@mean[[g]],
-          rescale        = FALSE,
-          x.idx          = lavsamplestats@x.idx[[g]],
-          fixed.x        = lavoptions$fixed.x,
-          conditional.x  = lavoptions$conditional.x,
-          meanstructure  = lavoptions$meanstructure,
-          slopestructure = lavoptions$conditional.x
-        )
-        W.DLS <- (1 - dls.a) * lavsamplestats@NACOV[[g]] + dls.a * GammaNT
         # overwrite
-        lavsamplestats@WLS.V[[g]] <- lav_matrix_symmetric_inverse(W.DLS)
+        lavsamplestats@WLS.V[[g]] <- lav_dls_wls_v_g(
+          m_cov         = lavsamplestats@cov[[g]],
+          m_mean        = lavsamplestats@mean[[g]],
+          nacov_g       = lavsamplestats@NACOV[[g]],
+          dls_a         = lavoptions$estimator.args$dls.a,
+          x_idx         = lavsamplestats@x.idx[[g]],
+          fixed_x       = lavoptions$fixed.x,
+          conditional_x = lavoptions$conditional.x,
+          meanstructure = lavoptions$meanstructure
+        )
       }
     }
   }
@@ -94,24 +116,23 @@ lav_object_independence <- function(object = NULL,
       lavoptions$se <- "standard"
     }
   } else {
-    # 0.6-18: slower, but safer to just keep it
-
-    # 0.6-20 -- except if se = "bootstrap" -> "none"
-    if (lavoptions$se == "bootstrap") {
+    # the baseline standard errors are never used (only the baseline
+    # test statistics feed CFI/TLI and friends), so skip the vcov step
+    # (since 0.7-1); the scaled/robust tests recompute E.inv, Delta and
+    # WLS.V themselves when no vcov is available -- as has always been
+    # the case for se = "bootstrap", where the baseline was already
+    # fitted with se = "none" since 0.6-20
+    # exception: two.stage/robust.two.stage, where the scaled test
+    # reuses the two-stage vcov ingredients; keep se as-is there
+    if (!any(lavoptions$missing == c("two.stage", "robust.two.stage"))) {
       lavoptions$se <- "none"
     }
-
-    ## FIXME: if test = scaled, we need it anyway?
-    # if(lavoptions$missing %in% c("two.stage", "two.stage.robust")) {
-    # don't touch it
-    # } else {
-    #    lavoptions$se <- "none"
-    # }
   }
 
   # change options
   lavoptions$h1 <- FALSE # already provided by lavh1
   lavoptions$baseline <- FALSE # of course
+  lavoptions$fit.by.level <- FALSE
   lavoptions$loglik <- TRUE # eg for multilevel
   lavoptions$implied <- TRUE # needed for loglik (multilevel)
   lavoptions$check.start <- FALSE
@@ -123,10 +144,12 @@ lav_object_independence <- function(object = NULL,
   lavoptions$rstarts <- 0L # no random starts
 
   # ALWAYS do.fit and set optim.method = "nlminb" (if npar > 0)
-  npar <- lav_partable_npar(lavpartable)
+  npar <- lav_pt_npar(lavpartable)
   if (npar > 0L) {
     lavoptions$do.fit <- TRUE
-    lavoptions$optim.method <- "nlminb"
+    if (lavoptions$optim.method != "noniter") {
+      lavoptions$optim.method <- "nlminb"
+    }
   } else {
     # perhaps a correlation structure?
     lavoptions$optim.method <- "none"
@@ -145,64 +168,23 @@ lav_object_independence <- function(object = NULL,
   # lavpartable, and they should be in the right order (unlike the
   # intercepts)
 
-  FIT <- lavaan(lavpartable,
-    slotOptions     = lavoptions,
-    slotSampleStats = lavsamplestats,
-    slotData        = lavdata,
-    slotCache       = lavcache,
+  fit <- lavaan(lavpartable,
+    slot_options     = lavoptions,
+    slot_sample_stats = lavsamplestats,
+    slot_data        = lavdata,
+    slot_cache       = lavcache,
     sloth1          = lavh1
   )
 
-  FIT
-}
-
-
-# 2. unrestricted model
-lav_object_unrestricted <- function(object, se = FALSE) {
-
-  object <- lav_object_check_version(object)
-  # construct parameter table for unrestricted model
-  lavpartable <- lav_partable_unrestricted(object)
-
-  # adapt options
-  lavoptions <- object@Options
-
-  # se
-  if (se) {
-    if (lavoptions$se == "none") {
-      lavoptions$se <- "standard"
-    }
-  } else {
-    ## FIXME: if test = scaled, we need it anyway?
-    lavoptions$se <- "none"
-  }
-
-  # ALWAYS do.fit
-  lavoptions$do.fit <- TRUE
-
-  # needed?
-  if (any(lavpartable$op == "~1")) lavoptions$meanstructure <- TRUE
-
-  lavh1 <- object@h1
-
-  FIT <- lavaan(lavpartable,
-    slotOptions     = lavoptions,
-    slotSampleStats = object@SampleStats,
-    slotData        = object@Data,
-    slotCache       = object@Cache,
-    sloth1          = lavh1
-  )
-
-  FIT
+  fit
 }
 
 
 # 3. extended model (used for modification indices)
 lav_object_extended <- function(object, add = NULL,
-                                remove.duplicated = TRUE,
-                                all.free = FALSE,
-                                do.fit = FALSE) {
-
+                                remove_duplicated = TRUE,
+                                all_free = FALSE,
+                                do_fit = FALSE) {
   object <- lav_object_check_version(object)
   # partable original model
   partable <- object@ParTable[c(
@@ -211,39 +193,39 @@ lav_object_extended <- function(object, add = NULL,
   )]
 
   # new in 0.6-3: check for non-parameters
-  nonpar.idx <- which(partable$op %in% c("==", ":=", "<", ">"))
+  nonpar_idx <- which(partable$op %in% c("==", ":=", "<", ">"))
 
   # always add block/group/level
   if (!is.null(object@ParTable$group)) {
     partable$group <- object@ParTable$group
   } else {
     partable$group <- rep(1L, length(partable$lhs))
-    if (length(nonpar.idx) > 0L) {
-      partable$group[nonpar.idx] <- 0L
+    if (length(nonpar_idx) > 0L) {
+      partable$group[nonpar_idx] <- 0L
     }
   }
   if (!is.null(object@ParTable$level)) {
     partable$level <- object@ParTable$level
   } else {
     partable$level <- rep(1L, length(partable$lhs))
-    if (length(nonpar.idx) > 0L) {
-      partable$level[nonpar.idx] <- 0L
+    if (length(nonpar_idx) > 0L) {
+      partable$level[nonpar_idx] <- 0L
     }
   }
   if (!is.null(object@ParTable$block)) {
     partable$block <- object@ParTable$block
   } else {
     partable$block <- rep(1L, length(partable$lhs))
-    if (length(nonpar.idx) > 0L) {
-      partable$block[nonpar.idx] <- 0L
+    if (length(nonpar_idx) > 0L) {
+      partable$block[nonpar_idx] <- 0L
     }
   }
 
-  # TDJ: Added to prevent error when lav_partable_merge() is called below.
+  # TDJ: Added to prevent error when lav_pt_merge() is called below.
   #      Problematic if object@ParTable is missing one of the requested slots,
   #      which returns a NULL slot with a missing <NA> name.  For example:
   #        example(cfa)
-  #        lav_partable_independence(lavdata = fit@Data, lavpta = fit@pta,
+  #        lav_pt_independence(lavdata = fit@Data, lavpta = fit@pta,
   #                                  lavoptions = lavInspect(fit, "options"))
   #     Has no "label" or "plabel" elements.
   empties <- which(sapply(partable, is.null))
@@ -251,23 +233,23 @@ lav_object_extended <- function(object, add = NULL,
     partable[empties] <- NULL
   }
 
-  if (all.free) {
+  if (all_free) {
     partable$user <- rep(1L, length(partable$lhs))
-    non.free.idx <- which(partable$free == 0L & partable$op != "==" &
+    non_free_idx <- which(partable$free == 0L & partable$op != "==" &
       partable$op != ":=" & partable$op != "<" &
       partable$op != ">")
-    partable$free[non.free.idx] <- 1L
-    partable$user[non.free.idx] <- 10L
+    partable$free[non_free_idx] <- 1L
+    partable$user[non_free_idx] <- 10L
   }
 
   # replace 'start' column, since lav_model will fill these in in GLIST
   partable$start <- lavParameterEstimates(object,
-    remove.system.eq = FALSE,
-    remove.def = FALSE,
-    remove.eq = FALSE,
-    remove.ineq = FALSE,
-    remove.nonfree = FALSE,
-    remove.unused = FALSE
+    remove_system_eq = FALSE,
+    remove_def = FALSE,
+    remove_eq = FALSE,
+    remove_ineq = FALSE,
+    remove_nonfree = FALSE,
+    remove_unused = FALSE
   )$est
 
   # add new parameters, extend model
@@ -277,41 +259,41 @@ lav_object_extended <- function(object, add = NULL,
       !is.null(add$op),
       !is.null(add$rhs)
     )
-    ADD <- add
+    add_1 <- add
   } else if (is.character(add)) {
-    ngroups <- lav_partable_ngroups(partable)
-    ADD.orig <- lav_model_partable(add, ngroups = ngroups)
-    ADD <- ADD.orig[, c("lhs", "op", "rhs", "user", "label")] # minimum
+    ngroups <- lav_pt_ngroups(partable)
+    add_orig <- lav_model_pt(add, ngroups = ngroups)
+    add_1 <- add_orig[, c("lhs", "op", "rhs", "user", "label")] # minimum
 
     # always add block/group/level
-    if (!is.null(ADD.orig$group)) {
-      ADD$group <- ADD.orig$group
+    if (!is.null(add_orig$group)) {
+      add_1$group <- add_orig$group
     } else {
-      ADD$group <- rep(1L, length(ADD$lhs))
+      add_1$group <- rep(1L, length(add_1$lhs))
     }
-    if (!is.null(ADD.orig$level)) {
-      ADD$level <- ADD.orig$level
+    if (!is.null(add_orig$level)) {
+      add_1$level <- add_orig$level
     } else {
-      ADD$level <- rep(1L, length(ADD$lhs))
+      add_1$level <- rep(1L, length(add_1$lhs))
     }
-    if (!is.null(ADD.orig$block)) {
-      ADD$block <- ADD.orig$block
+    if (!is.null(add_orig$block)) {
+      add_1$block <- add_orig$block
     } else {
-      ADD$block <- rep(1L, length(ADD$lhs))
+      add_1$block <- rep(1L, length(add_1$lhs))
     }
 
-    remove.idx <- which(ADD$user == 0)
-    if (length(remove.idx) > 0L) {
-      ADD <- ADD[-remove.idx, ]
+    remove_idx <- which(add_1$user == 0)
+    if (length(remove_idx) > 0L) {
+      add_1 <- add_1[-remove_idx, ]
     }
-    ADD$start <- rep(0, nrow(ADD))
-    ADD$free <- rep(1, nrow(ADD))
-    ADD$user <- rep(10, nrow(ADD))
+    add_1$start <- rep(0, nrow(add_1))
+    add_1$free <- rep(1, nrow(add_1))
+    add_1$user <- rep(10, nrow(add_1))
   }
 
   # merge
-  LIST <- lav_partable_merge(partable, ADD,
-    remove.duplicated = remove.duplicated,
+  list_1 <- lav_pt_merge(partable, add_1,
+    remove_duplicated = remove_duplicated,
     warn = FALSE
   )
 
@@ -324,35 +306,42 @@ lav_object_extended <- function(object, add = NULL,
   # }
 
   # redo 'free'
-  free.idx <- which(LIST$free > 0)
-  LIST$free[free.idx] <- 1:length(free.idx)
+  free_idx <- which(list_1$free > 0)
+  list_1$free[free_idx] <- seq_along(free_idx)
 
   # adapt options
   lavoptions <- object@Options
 
   # do.fit?
-  lavoptions$do.fit <- do.fit
+  lavoptions$do.fit <- do_fit
 
   # needed?
-  if (any(LIST$op == "~1")) lavoptions$meanstructure <- TRUE
+  if (any(list_1$op == "~1")) lavoptions$meanstructure <- TRUE
 
   # switch off 'consider switching to parameterization = theta' warning
   # (modindices!)
   lavoptions$check.delta.cat.mediator <- FALSE
 
-  FIT <- lavaan(LIST,
-    slotOptions     = lavoptions,
-    slotSampleStats = object@SampleStats,
-    slotData        = object@Data,
-    slotCache       = object@Cache,
+  # no need for the partially saturated models (multilevel)
+  lavoptions$fit.by.level <- FALSE
+
+  fit <- lavaan(list_1,
+    slot_options     = lavoptions,
+    slot_sample_stats = object@SampleStats,
+    slot_data        = object@Data,
+    slot_cache       = object@Cache,
     sloth1          = object@h1
   )
 
-  FIT
+  fit
 }
 
 # 4. catml model
-lav_object_catml <- function(lavobject = NULL) {
+# allow_refit: if an input correlation matrix is not positive definite,
+# it is always smoothed; but the model parameters are only re-estimated
+# if allow_refit = TRUE (if FALSE, we keep the original -- typically
+# DWLS -- estimates, and merely re-evaluate; as in lavaan <= 0.6-13)
+lav_object_catml <- function(lavobject = NULL, allow_refit = TRUE) {
   stopifnot(inherits(lavobject, "lavaan"))
   stopifnot(lavobject@Model@categorical)
 
@@ -364,66 +353,81 @@ lav_object_catml <- function(lavobject = NULL) {
 
   # if only categorical variables: remove thresholds and intercepts
   refit <- FALSE
-  partable.catml <- parTable(lavobject)
-  rm.idx <- which(partable.catml$op %in% c("|", "~1"))
+  partable_catml <- parTable(lavobject)
+  rm_idx <- which(partable_catml$op %in% c("|", "~1"))
   # remove also any constraints that refer to the labels that belong
   # to these intercepts/thresholds (new in 0.6-20)
-  th.int.labels <- unique(partable.catml$label[rm.idx],
-                          partable.catml$plabel[rm.idx])
-  if (any(nchar(th.int.labels) == 0L)) {
-    th.int.labels <- th.int.labels[- which(nchar(th.int.labels) == 0L)]
+  th_int_labels <- unique(
+    partable_catml$label[rm_idx],
+    partable_catml$plabel[rm_idx]
+  )
+  if (any(nchar(th_int_labels) == 0L)) {
+    th_int_labels <- th_int_labels[-which(nchar(th_int_labels) == 0L)]
   }
-  con.idx <- which(partable.catml$op %in% c("==", "<", ">", ":=") &
-                   (partable.catml$lhs %in% th.int.labels |
-                    partable.catml$rhs %in% th.int.labels))
-  partable.catml <- partable.catml[-c(rm.idx, con.idx), ]
+  con_idx <- which(partable_catml$op %in% c("==", "<", ">", ":=") &
+    (partable_catml$lhs %in% th_int_labels |
+      partable_catml$rhs %in% th_int_labels))
+  partable_catml <- partable_catml[-c(rm_idx, con_idx), ]
   # never rotate (new in 0.6-19), as we only need fit measures
-  if (!is.null(partable.catml$efa)) {
-    partable.catml$efa <- NULL
-    partable.catml$free <- partable.catml$free.unrotated
+  if (!is.null(partable_catml$efa)) {
+    partable_catml$efa <- NULL
+    if (!is.null(partable_catml$free.unrotated)) { # e.g., rotation = "none"
+      partable_catml$free <- partable_catml$free.unrotated
+    }
   }
 
   if (!all(lavdata@ov$type == "ordered")) {
     refit <- TRUE
-    partable.catml$start <- partable.catml$est
-    partable.catml$se <- NULL
-    partable.catml$ustart <- partable.catml$est
+    partable_catml$start <- partable_catml$est
+    partable_catml$se <- NULL
+    partable_catml$ustart <- partable_catml$est
     for (b in seq_len(lavpta$nblocks)) {
-      ov.names.num <- lavpta$vnames$ov.num[[b]]
-      ov.var.idx <- which(partable.catml$op == "~~" &
-        partable.catml$lhs %in% ov.names.num &
-        partable.catml$lhs == partable.catml$rhs)
-      partable.catml$free[ov.var.idx] <- 0L
+      ov_names_num <- lavpta$vnames$ov.num[[b]]
+      ov_var_idx <- which(partable_catml$op == "~~" &
+        partable_catml$lhs %in% ov_names_num &
+        partable_catml$lhs == partable_catml$rhs)
+      partable_catml$free[ov_var_idx] <- 0L
     }
   }
-  partable.catml <- lav_partable_complete(partable.catml)
+  # re-attach the data-based ov order (ov_order = "data"). parTable() has
+  # stripped the "ovda" attribute and the row-subsetting above drops
+  # attributes, so without this the model would be rebuilt in model order
+  # while the reused sample statistics / data remain in data order, leading
+  # to a mismatched (inflated) catML chi-square. Harmless no-op when the
+  # data order already equals the model order.
+  attr(partable_catml, "ovda") <- lavdata@ov.names[[1]]
+
+  partable_catml <- lav_pt_complete(partable_catml)
 
   # adapt lavsamplestats
   for (g in seq_len(lavdata@ngroups)) {
     lavsamplestats@WLS.V[[g]] <- NULL
     lavsamplestats@WLS.VD[[g]] <- NULL
-    COR <- lavsamplestats@cov[[g]]
+    cor_1 <- lavsamplestats@cov[[g]]
     # check if COV is pd or not
-    ev <- eigen(COR, symmetric = TRUE, only.values = TRUE)$values
+    ev <- eigen(cor_1, symmetric = TRUE, only.values = TRUE)$values
     if (any(ev < .Machine$double.eps^(1 / 2))) {
       # not PD!
-      COV <- cov2cor(lav_matrix_symmetric_force_pd(COR, tol = 1e-04))
-      lavsamplestats@cov[[g]] <- COV
-      lavsamplestats@var[[g]] <- diag(COV)
-      refit <- TRUE
+      cov_1 <- cov2cor(lav_mat_sym_force_pd(cor_1, tol = 1e-04))
+      lavsamplestats@cov[[g]] <- cov_1
+      lavsamplestats@var[[g]] <- diag(cov_1)
+      if (allow_refit) {
+        refit <- TRUE
+      }
     } else {
-      COV <- COR
+      cov_1 <- cor_1
     }
 
-    current.warn <- lav_warn()
-    if (lav_warn(FALSE))
-      on.exit(lav_warn(current.warn), TRUE)
-    out <- lav_samplestats_icov(
-      COV = COV, ridge = 1e-05,
-      x.idx = lavsamplestats@x.idx[[g]],
+    current_warn <- lav_warn()
+    if (lav_warn(FALSE)) {
+      on.exit(lav_warn(current_warn), TRUE)
+    }
+    out <- lav_samp_icov(
+      cov_1 = cov_1, ridge = 1e-05,
+      x_idx = lavsamplestats@x.idx[[g]],
       ngroups = lavdata@ngroups, g = g
     )
-    lav_warn(current.warn)
+    lav_warn(current_warn)
     lavsamplestats@icov[[g]] <- out$icov
     lavsamplestats@cov.log.det[[g]] <- out$cov.log.det
 
@@ -451,6 +455,10 @@ lav_object_catml <- function(lavobject = NULL) {
   lavoptions$test <- "standard" # always for now
   lavoptions$rotation <- "none" # new in 0.6-19
   lavoptions$baseline <- TRUE # also for RMSEA?
+  # the robust corrections assume the (default) independence baseline
+  # (Savalei, 2021, eq. 6b); never use a 'nested' baseline here
+  lavoptions$baseline.type <- "independence"
+  lavoptions$fit.by.level <- FALSE
   if (!refit) {
     lavoptions$optim.method <- "none"
     lavoptions$optim.force.converged <- TRUE
@@ -459,12 +467,15 @@ lav_object_catml <- function(lavobject = NULL) {
   }
 
   # dummy fit
-  FIT <- lavaan(
-    slotParTable = partable.catml,
-    slotSampleStats = lavsamplestats,
-    slotData = lavdata,
-    slotOptions = lavoptions
+  fit <- lavaan(
+    slot_par_table = partable_catml,
+    slot_sample_stats = lavsamplestats,
+    slot_data = lavdata,
+    slot_options = lavoptions
   )
 
-  FIT
+  fit
 }
+
+# synonym (thin forwarder; see lav_alias in 00alias.R)
+lav_object_independence <- lav_alias("lav_object_baseline")

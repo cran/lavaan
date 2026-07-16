@@ -38,9 +38,9 @@ lav_test_browne <- function(lavobject = NULL,
                             lavh1 = NULL,
                             lavimplied = NULL,
                             # further options:
-                            n.minus.one = "default",
-                            ADF = TRUE,
-                            model.based = FALSE) {
+                            n_minus_one = "default",
+                            adf = TRUE,
+                            model_based = FALSE) {
   if (!is.null(lavobject)) {
     # check input
     if (!inherits(lavobject, "lavaan")) {
@@ -57,12 +57,22 @@ lav_test_browne <- function(lavobject = NULL,
     lavimplied <- lavobject@implied
   }
 
-  if (!ADF && lavmodel@categorical) {
-    lav_msg_stop(gettext("normal theory version not available in the categorical
-                         setting."))
+  if (lavmodel@categorical) {
+    if (!adf) {
+      lav_msg_warn(gettext("normal theory version of Browne's residual test
+        not available in the categorical setting; switching to ADF."))
+      adf <- TRUE
+    }
+    if (model_based) {
+      lav_msg_stop(gettext("model-based version of Browne's residual test not
+        available in the categorical setting; switching to sample-based."))
+      model_based <- FALSE
+    }
   }
-  if (lavdata@missing != "listwise" && !model.based) {
-    lav_msg_stop(gettext("Browne's test is not available when data is missing"))
+  if (lavdata@missing != "listwise" && !model_based) {
+    lav_msg_stop(gettext("sample-based version of Browne's test is not
+      available when data is missing; switching to model-based."))
+    model_based <- TRUE
   }
   if (lavdata@nlevels > 1L) {
     lav_msg_stop(gettext("Browne's test is not available when data is
@@ -73,199 +83,276 @@ lav_test_browne <- function(lavobject = NULL,
                          equality constraints are involved."))
   }
 
-  if (!is.logical(n.minus.one)) {
+  if (!is.logical(n_minus_one)) {
     if (lavoptions$estimator == "ML" &&
       lavoptions$likelihood == "normal") {
-      n.minus.one <- FALSE
+      n_minus_one <- FALSE
     } else {
-      n.minus.one <- TRUE
+      n_minus_one <- TRUE
+    }
+  }
+
+  # linear equality constraints? NOTE: do not test the packing flags
+  # (@eq.constraints / @ceq.simple.only) here -- they are both FALSE when
+  # equality constraints coexist with inequality constraints or bounds,
+  # and the constraints would silently be dropped from the projection
+  eq_basis <- lav_con_eq_basis(lavmodel)
+  lineq_flag <- !is.null(eq_basis)
+
+  # can we use the fast version?
+  fast_flag <- FALSE
+  if (!adf && !lineq_flag && !lavmodel@conditional.x &&
+      !lavmodel@group.w.free) {
+    fast_flag <- TRUE
+    if (model_based) {
+      implied <- lavimplied
+    } else {
+      implied <- lavh1$implied
     }
   }
 
   # ingredients
-  Delta <- lav_model_delta(lavmodel)
-  if (ADF) {
+  delta <- lav_model_delta(lavmodel)
+  if (adf) {
     # ADF version
-    if (!is.null(lavsamplestats@NACOV[[1]])) {
-      Gamma <- lavsamplestats@NACOV
+    # note: the stored NACOV can only be used for the sample-based
+    # version; the model-based version must recompute Gamma at the
+    # model-implied moments (before 0.7-1, browne.residual.adf.model
+    # silently returned the sample-based statistic whenever a NACOV
+    # was stored, e.g. for the (D)WLS-family estimators)
+    if (!model_based &&
+        !is.null(lavsamplestats@NACOV[[1]]) &&
+        !lavoptions$se == "robust.sem.nt") { # eg, estimator = "ULS"/"DWLS"
+      gamma_1 <- lavsamplestats@NACOV
     } else {
       if (!is.null(lavobject)) {
         if (lavobject@Data@data.type != "full") {
           lav_msg_stop(gettext("ADF version not available without full data or
                                user-provided Gamma/NACOV matrix"))
         }
-        Gamma <- lav_object_gamma(lavobject,
-          ADF = TRUE,
-          model.based = model.based
+        gamma_1 <- lav_object_gamma(lavobject,
+          adf = TRUE,
+          model_based = model_based
         )
       } else {
         if (lavdata@data.type != "full") {
           lav_msg_stop(gettext("ADF version not available without full data or
                                user-provided Gamma/NACOV matrix"))
         }
-        Gamma <- lav_object_gamma(
+        gamma_1 <- lav_object_gamma(
           lavobject = NULL,
           lavdata = lavdata,
           lavoptions = lavoptions,
           lavsamplestats = lavsamplestats,
           lavh1 = lavh1,
           lavimplied = lavimplied,
-          ADF = TRUE,
-          model.based = model.based
+          adf = TRUE,
+          model_based = model_based
         )
       }
     }
-  } else {
+  } else if (!fast_flag) {
     # NT version
     if (!is.null(lavobject)) {
-      Gamma <- lav_object_gamma(lavobject,
-        ADF = FALSE,
-        model.based = model.based
+      gamma_1 <- lav_object_gamma(lavobject,
+        adf = FALSE,
+        model_based = model_based
       )
     } else {
-      Gamma <- lav_object_gamma(
+      gamma_1 <- lav_object_gamma(
         lavobject = NULL,
         lavdata = lavdata,
         lavoptions = lavoptions,
         lavsamplestats = lavsamplestats,
         lavh1 = lavh1,
         lavimplied = lavimplied,
-        ADF = FALSE,
-        model.based = model.based
+        adf = FALSE,
+        model_based = model_based
       )
     }
   }
-  WLS.obs <- lavsamplestats@WLS.obs
-  WLS.est <- lav_model_wls_est(lavmodel)
+  wls_obs <- lavsamplestats@WLS.obs
+  wls_est <- lav_model_wls_est(lavmodel)
   nobs <- lavsamplestats@nobs
   ntotal <- lavsamplestats@ntotal
 
-  # linear equality constraints?
-  lineq.flag <- FALSE
-  if (lavmodel@eq.constraints) {
-    lineq.flag <- TRUE
-  } else if (lavmodel@ceq.simple.only) {
-    lineq.flag <- TRUE
-  }
-
   # compute T.B per group
-  ngroups <- length(WLS.obs)
-  stat.group <- numeric(ngroups)
+  ngroups <- length(wls_obs)
+  stat_group <- numeric(ngroups)
 
   # 1. standard setting: no equality constraints
-  if (!lineq.flag) {
+  if (!lineq_flag) {
     for (g in seq_len(ngroups)) {
-      RES <- WLS.obs[[g]] - WLS.est[[g]]
-      Delta.g <- Delta[[g]]
-      Delta.c <- lav_matrix_orthogonal_complement(Delta.g)
-      tDGD <- crossprod(Delta.c, Gamma[[g]]) %*% Delta.c
-      # if fixed.x = TRUE, Gamma[[g]] may contain zero col/rows
-      tDGD.inv <- lav_matrix_symmetric_inverse(tDGD)
-      if (n.minus.one) {
-        Ng <- nobs[[g]] - 1L
+      res <- wls_obs[[g]] - wls_est[[g]]
+      delta_g <- delta[[g]]
+      if (n_minus_one) {
+        ng <- nobs[[g]] - 1L
       } else {
-        Ng <- nobs[[g]]
+        ng <- nobs[[g]]
       }
-      tResDelta.c <- crossprod(RES, Delta.c)
-      stat.group[g] <-
-        Ng * drop(tResDelta.c %*% tDGD.inv %*% t(tResDelta.c))
+      if (fast_flag) {
+        stat_group[g] <- lav_test_browne_nt_fast(
+          res = res, delta = delta_g,
+          sample_cov = implied$cov[[g]], sample_nobs = ng,
+          meanstructure = lavmodel@meanstructure,
+          x_idx = lavsamplestats@x.idx[[g]]
+        )
+      } else {
+        # naive formula base computation (slow!)
+        delta_c <- lav_mat_ortho_complement(delta_g)
+        t_dgd <- crossprod(delta_c, gamma_1[[g]]) %*% delta_c
+        # if fixed.x = TRUE, gamma_1[[g]] may contain zero col/rows
+        t_dgd_inv <- lav_mat_sym_inverse(t_dgd)
+        t_res_delta_c <- crossprod(res, delta_c)
+        stat_group[g] <-
+          ng * drop(t_res_delta_c %*% t_dgd_inv %*% t(t_res_delta_c))
+      }
     }
-    STAT <- sum(stat.group)
+    stat <- sum(stat_group)
 
     # 2. linear equality constraint
-  } else if (lineq.flag) {
-    RES.all <- do.call("c", WLS.obs) - do.call("c", WLS.est)
-    Delta.all <- do.call("rbind", Delta)
-    if (lavmodel@eq.constraints) {
-      Delta.g <- Delta.all %*% lavmodel@eq.constraints.K
-    } else if (lavmodel@ceq.simple.only) {
-      Delta.g <- Delta.all %*% lavmodel@ceq.simple.K
-    }
-    Gamma.inv.weighted <- vector("list", ngroups)
+  } else if (lineq_flag) {
+    res_all <- do.call("c", wls_obs) - do.call("c", wls_est)
+    delta_all <- do.call("rbind", delta)
+    delta_g <- delta_all %*% eq_basis
+    gamma_inv_weighted <- vector("list", ngroups)
     for (g in seq_len(ngroups)) {
-      if (n.minus.one) {
-        Ng <- nobs[[g]] - 1L
+      if (n_minus_one) {
+        ng <- nobs[[g]] - 1L
       } else {
-        Ng <- nobs[[g]]
+        ng <- nobs[[g]]
       }
-      Gamma.inv.temp <- try(solve(Gamma[[g]]), silent = TRUE)
-      if (inherits(Gamma.inv.temp, "try-error")) {
+      gamma_inv_temp <- try(solve(gamma_1[[g]]), silent = TRUE)
+      if (inherits(gamma_inv_temp, "try-error")) {
         # TDJ: This will happen whenever an (otherwise) unrestricted
         #      covariance matrix has a structure to it, such as equal
         #      variances (and certain covariances) for 2 members of an
         #      indistinguishable dyad (represented as 2 columns).  In
         #      such cases, their (N)ACOV elements are also identical.
-        Gamma.inv.temp <- MASS::ginv(Gamma[[g]])
+        gamma_inv_temp <- MASS::ginv(gamma_1[[g]])
       }
-      Gamma.inv.weighted[[g]] <- Gamma.inv.temp * Ng / ntotal
+      gamma_inv_weighted[[g]] <- gamma_inv_temp * ng / ntotal
     }
-    GI <- lav_matrix_bdiag(Gamma.inv.weighted)
-    tDGiD <- t(Delta.g) %*% GI %*% Delta.g
-    tDGiD.inv <- MASS::ginv(tDGiD) # GI may be rank-deficient
-    q1 <- drop(t(RES.all) %*% GI %*% RES.all)
-    q2 <- drop(t(RES.all) %*%
-      GI %*% Delta.g %*% tDGiD.inv %*% t(Delta.g) %*% GI %*%
-      RES.all)
-    STAT <- ntotal * (q1 - q2)
-    stat.group <- STAT * unlist(nobs) / ntotal # proxy only
-
-    # 3. nonlinear equality constraints
-  } else {
-    # TODO
+    gi <- lav_mat_bdiag(gamma_inv_weighted)
+    t_dgi_d <- t(delta_g) %*% gi %*% delta_g
+    t_dgi_d_inv <- MASS::ginv(t_dgi_d) # GI may be rank-deficient
+    q1 <- drop(t(res_all) %*% gi %*% res_all)
+    q2 <- drop(t(res_all) %*%
+      gi %*% delta_g %*% t_dgi_d_inv %*% t(delta_g) %*% gi %*%
+      res_all)
+    stat <- ntotal * (q1 - q2)
+    stat_group <- stat * unlist(nobs) / ntotal # proxy only
   }
+  # (nonlinear equality constraints were caught at the top)
 
 
   # DF
   if (!is.null(lavobject)) {
-    DF <- lavobject@test[[1]]$df
+    df_1 <- lavobject@test[[1]]$df
   } else {
     # same approach as in lav_test.R
-    df <- lav_partable_df(lavpartable)
-    if (nrow(lavmodel@con.jac) > 0L) {
-      ceq.idx <- attr(lavmodel@con.jac, "ceq.idx")
-      if (length(ceq.idx) > 0L) {
-        neq <- qr(lavmodel@con.jac[ceq.idx, , drop = FALSE])$rank
-        df <- df + neq
-      }
-    } else if (lavmodel@ceq.simple.only) {
-      # needed??
-      ndat <- lav_partable_ndat(lavpartable)
-      npar <- max(lavpartable$free)
-      df <- ndat - npar
-    }
-    DF <- df
+    df_1 <- lav_test_df(lavpartable = lavpartable, lavmodel = lavmodel)
   }
 
-  if (ADF) {
-    if (model.based) {
+  if (adf) {
+    if (model_based) {
       # using model-based Gamma
-      NAME <- "browne.residual.adf.model"
-      LABEL <- "Browne's residual (ADF model-based) test"
+      name <- "browne.residual.adf.model"
+      label <- "Browne's residual (ADF model-based) test"
     } else {
       # regular one
-      NAME <- "browne.residual.adf"
-      LABEL <- "Browne's residual-based (ADF) test"
+      name <- "browne.residual.adf"
+      label <- "Browne's residual-based (ADF) test"
     }
   } else {
-    if (model.based) {
+    if (model_based) {
       # using model-implied Sigma (instead of S)
       # also called the 'reweighted least-squares (RLS)' version
-      NAME <- "browne.residual.nt.model"
-      LABEL <- "Browne's residual (NT model-based) test"
+      name <- "browne.residual.nt.model"
+      label <- "Browne's residual (NT model-based) test"
     } else {
       # regular one
-      NAME <- "browne.residual.nt"
-      LABEL <- "Browne's residual-based (NT) test"
+      name <- "browne.residual.nt"
+      label <- "Browne's residual-based (NT) test"
     }
   }
   out <- list(
-    test = NAME,
-    stat = STAT,
-    stat.group = stat.group,
-    df = DF,
+    test = name,
+    stat = stat,
+    stat.group = stat_group,
+    df = df_1,
     refdistr = "chisq",
-    pvalue = 1 - pchisq(STAT, DF),
-    label = LABEL
+    pvalue = 1 - pchisq(stat, df_1),
+    label = label
   )
   out
+}
+
+
+# faster version for the NT setting with no constraints
+lav_test_browne_nt_fast <- function(res = NULL, delta = NULL,
+                                    sample_cov = NULL, sample_nobs = NULL,
+                                    meanstructure = FALSE,
+                                    x_idx = integer(0L)) {
+  nvar <- nrow(sample_cov)
+  pstar <- nvar * (nvar + 1L) / 2L
+  q <- ncol(delta)
+  nrow_expected <- if (meanstructure) nvar + pstar else pstar
+  stopifnot(length(res) == nrow_expected, nrow(delta) == nrow_expected)
+
+  # only once
+  s_inv <- solve(sample_cov)
+
+  # handle fixed.x = TRUE
+  if (length(x_idx) > 0L) {
+    s_inv[x_idx, ] <- 0.0
+    s_inv[, x_idx] <- 0.0
+  }
+
+  # vech
+  diag_idx <- lav_mat_diagh_idx(nvar)
+
+  # applies gamma_cov_inv = 0.5 * t(D) %*% (S.inv %x% S.inv) %*% D
+  # to a pstar-vector 'x'
+  apply_gamma_inv <- function(x) {
+    x_cov <- x
+    if (meanstructure) {
+      x_mean <- x[seq_len(nvar)]
+      x_cov <- x[nvar + seq_len(pstar)]
+      out_mean <- drop(s_inv %*% x_mean)
+    }
+
+    m_w <- lav_mat_vech_rev(x_cov)
+    z <- s_inv %*% m_w %*% s_inv
+    out_cov <- lav_mat_vech(z)
+    out_cov[diag_idx] <- out_cov[diag_idx] / 2.0
+    out <- out_cov
+    if (meanstructure) {
+      out <- c(out_mean, out_cov)
+    }
+    out
+  }
+
+  u <- apply_gamma_inv(res)
+  gamma_inv_delta <- matrix(0.0, nrow_expected, q)
+  for (j in seq_len(q)) {
+    gamma_inv_delta[, j] <- apply_gamma_inv(delta[, j])
+  }
+  a <- crossprod(delta, gamma_inv_delta)
+  b <- crossprod(delta, u)
+  ab_inv_b <- tryCatch(
+    {
+      r_chol <- chol(a)
+      backsolve(r_chol, forwardsolve(t(r_chol), b))
+    },
+    error = function(e) {
+      MASS::ginv(a) %*% b
+    }
+  )
+
+  term1 <- as.numeric(crossprod(res, u)) # t(res) Ginv res
+  term2 <- as.numeric(crossprod(b, ab_inv_b)) # t(b) A^{-1} b
+
+  stat <- sample_nobs * (term1 - term2)
+  stat
 }

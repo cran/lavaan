@@ -1,4 +1,4 @@
-lav_lavaan_step12_implied <- function(lavoptions = NULL,
+lav_step12_implied <- function(lavoptions = NULL,
                                       lavmodel = NULL) {
   # # # # # # # # # # # #
   # #  12. lavimplied # #
@@ -19,18 +19,20 @@ lav_lavaan_step12_implied <- function(lavoptions = NULL,
   lavimplied
 }
 
-lav_lavaan_step12_loglik <- function(lavoptions = NULL,
+lav_step12_loglik <- function(lavoptions = NULL,
                                      lavdata = NULL,
                                      lavsamplestats = NULL,
                                      lavh1 = NULL,
                                      lavimplied = NULL,
-                                     lavmodel = NULL) {
+                                     lavmodel = NULL,
+                                     lavcache = NULL) {
   # # # # # # # # # # # #
   # #  12. lavloglik  # #
   # # # # # # # # # # # #
 
-  # only when missing = "ml" and zero coverage
-  if (lavoptions$missing == "ml" && lavoptions$model.type == "unrestricted" &&
+  # only when missing = "ml" (or "ml.x") and zero coverage
+  if (lavoptions$missing %in% c("ml", "ml.x") &&
+      lavoptions$model.type == "unrestricted" &&
       length(lavh1) == 0L) {
     lavh1 <- list(implied = lavimplied,
                   logl = list())
@@ -48,7 +50,8 @@ lav_lavaan_step12_loglik <- function(lavoptions = NULL,
       lavh1 = lavh1,
       lavimplied = lavimplied,
       lavmodel = lavmodel,
-      lavoptions = lavoptions
+      lavoptions = lavoptions,
+      lavcache = lavcache
     )
     if (lav_verbose()) {
       cat(" done.\n")

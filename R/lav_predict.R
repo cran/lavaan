@@ -26,7 +26,7 @@ setMethod(
     }
     lavPredict(
       object = object, newdata = newdata, type = "lv", method = "EBM",
-      fsm = FALSE, rel = FALSE, optim.method = "bfgs"
+      fsm = FALSE, rel = FALSE, optim_method = "bfgs"
     )
   }
 )
@@ -48,15 +48,23 @@ lav_efalist_predict <- function(object, ...) {
 }
 
 # public function
-lavPredict <- function(object, newdata = NULL, # keep order of predict(), 0.6-7
+lavPredict <- function(object, newdata = NULL, # keep order of predict(), 0.6-7 # nolint
                        type = "lv", method = "EBM", transform = FALSE,
                        se = "none", acov = "none", label = TRUE, fsm = FALSE,
                        mdist = FALSE, rel = FALSE,
-                       append.data = FALSE, assemble = FALSE, # or TRUE?
-                       level = 1L, optim.method = "bfgs", ETA = NULL,
-                       drop.list.single.group = TRUE) {
+                       append_data = FALSE, assemble = FALSE, # or TRUE?
+                       level = 1L, optim_method = "bfgs", eta = NULL,
+                       parallel = c("auto", "no", "multicore", "snow"),
+                       ncpus = NULL, cl = NULL,
+                       drop_list_single_group = TRUE,
+                       mdist_draws = 2000L,
+                      ...) {
+  dotdotdot <- list(...)
+  lav_adapt_func(environment(), dotdotdot, NULL)
   # check object
   object <- lav_object_check_version(object)
+
+  parallel <- match.arg(parallel)
 
   # catch efaList objects
   if (inherits(object, "efaList")) {
@@ -79,6 +87,66 @@ lavPredict <- function(object, newdata = NULL, # keep order of predict(), 0.6-7
   lavimplied <- object@implied
   lavpartable <- object@ParTable
 
+  # random slopes? use the dedicated empirical Bayes route:
+  # - level = 2: posterior means of the between latent variables
+  #   (including the random slopes); se = "standard" gives the
+  #   posterior standard deviations
+  # - level = 1: within factor scores, conditional on the posterior
+  #   means of the cluster-level random effects (exact posterior means)
+  if (length(lavmodel@rv.ov) > 0L || length(lavmodel@rv.lv) > 0L) {
+    if (tolower(type) != "lv") {
+      lav_msg_stop(gettext(
+        "for models with random slopes, only type = \"lv\" is
+         supported (for now)."))
+    }
+    if (!tolower(method) %in% c("ebm", "regression")) {
+      lav_msg_stop(gettext(
+        "for models with random slopes, only method = \"EBM\" is
+         supported (the posterior means)."))
+    }
+    if (!is.null(newdata)) {
+      lav_msg_stop(gettext(
+        "newdata is not supported (yet) for models with random
+         slopes."))
+    }
+    if (fsm || mdist || rel || transform || append_data) {
+      lav_msg_stop(gettext(
+        "the fsm/mdist/rel/transform/append_data options are not
+         supported (yet) for models with random slopes."))
+    }
+    se_flag <- !is.null(se) && se != "none"
+    if (se_flag && level == 1L) {
+      lav_msg_stop(gettext(
+        "standard errors for the level-1 factor scores are not
+         available (yet) for models with random slopes."))
+    }
+    eb <- lav_mvn_cl_rs_eb(
+      lavmodel = lavmodel, lavdata = lavdata,
+      lavcache = object@Cache, se = se_flag
+    )
+    if (level == 2L) {
+      out1 <- eb$l2
+      se1 <- eb$se2
+    } else {
+      out1 <- eb$l1
+      se1 <- NULL
+    }
+    if (!label) {
+      colnames(out1) <- NULL
+    }
+    class(out1) <- c("lavaan.matrix", "matrix")
+    if (!drop_list_single_group) {
+      out1 <- list(out1)
+      if (!is.null(se1)) {
+        se1 <- list(se1)
+      }
+    }
+    if (se_flag) {
+      attr(out1, "se") <- se1
+    }
+    return(out1)
+  }
+
   # warn if the model does not contain any 'regular' latent variables
   if (length(lav_object_vnames(lavpartable, "lv.regular")) == 0L) {
     lav_msg_warn(gettextf("fitted model does not contain regular
@@ -92,9 +160,11 @@ lavPredict <- function(object, newdata = NULL, # keep order of predict(), 0.6-7
     lavpartable = lavpartable, newdata = newdata, type = type, method = method,
     transform = transform, se = se, acov = acov, label = label,
     fsm = fsm, rel = rel,
-    mdist = mdist, append.data = append.data, assemble = assemble,
-    level = level, optim.method = optim.method, ETA = ETA,
-    drop.list.single.group = drop.list.single.group
+    mdist = mdist, append_data = append_data, assemble = assemble,
+    level = level, optim_method = optim_method, eta = eta,
+    parallel = parallel, ncpus = ncpus, cl = cl,
+    drop_list_single_group = drop_list_single_group,
+    mdist_draws = mdist_draws
   )
 
   res
@@ -102,23 +172,25 @@ lavPredict <- function(object, newdata = NULL, # keep order of predict(), 0.6-7
 
 # internal version, to be used if lavobject does not exist yet
 lav_predict_internal <- function(lavmodel = NULL,
-                                 lavdata = NULL,
-                                 lavsamplestats = NULL,
-                                 lavh1 = NULL,
-                                 lavimplied = NULL,
-                                 lavpartable = NULL,
-                                 # standard options
-                                 newdata = NULL, # keep order of predict(), 0.6-7
-                                 type = "lv", method = "EBM", transform = FALSE,
-                                 se = "none", acov = "none", label = TRUE,
-                                 fsm = FALSE, rel = FALSE,
-                                 mdist = FALSE,
-                                 append.data = FALSE, assemble = FALSE, # or TRUE?
-                                 level = 1L, optim.method = "bfgs", ETA = NULL,
-                                 drop.list.single.group = TRUE) {
+                               lavdata = NULL,
+                               lavsamplestats = NULL,
+                               lavh1 = NULL,
+                               lavimplied = NULL,
+                               lavpartable = NULL,
+                               # standard options
+                               newdata = NULL, # keep order of predict(), 0.6-7
+                               type = "lv", method = "EBM", transform = FALSE,
+                               se = "none", acov = "none", label = TRUE,
+                               fsm = FALSE, rel = FALSE,
+                               mdist = FALSE,
+                               append_data = FALSE, assemble = FALSE, # or TRUE?
+                               level = 1L, optim_method = "bfgs", eta = NULL,
+                               parallel = "no", ncpus = NULL, cl = NULL,
+                               drop_list_single_group = TRUE,
+                               mdist_draws = 2000L) {
   # type
   type <- tolower(type)
-  lavpta <- lav_partable_attributes(lavpartable)
+  lavpta <- lav_pt_attributes(lavpartable)
   if (type %in% c("latent", "lv", "factor", "factor.score", "factorscore")) {
     type <- "lv"
   } else if (type %in% c("ov", "yhat")) {
@@ -127,25 +199,32 @@ lav_predict_internal <- function(lavmodel = NULL,
     type <- "resid"
   }
 
-  # if resid, not for categorical
-  if (type == "resid" && lavmodel@categorical) {
-    lav_msg_stop(gettext("casewise residuals not available if data is categorical"))
+  # if resid, not for categorical, unless mdist = TRUE: in that case the
+  # expected residuals of the latent responses are computed by Monte Carlo
+  # integration (Mansolf & Reise, 2017; see lav_predict_mdist_cat)
+  if (type == "resid" && lavmodel@categorical && !mdist) {
+    lav_msg_stop(gettext(
+      "casewise residuals not available if data is categorical
+      (unless mdist = TRUE)"))
   }
 
-  # append.data? check level
-  if (append.data && level > 1L) {
-    lav_msg_warn(gettext("append.data not available if level > 1L"))
-    append.data <- FALSE
+  # append_data? check level
+  if (append_data && level > 1L) {
+    lav_msg_warn(gettext("append_data not available if level > 1L"))
+    append_data <- FALSE
   }
 
-  # mdist? -> fsm = TRUE
-  if (mdist) {
+  # mdist? -> fsm = TRUE (continuous data only; for categorical data the
+  # distances are computed by Monte Carlo integration, and no factor score
+  # matrix is involved)
+  mdist_cat_flag <- mdist && lavmodel@categorical
+  if (mdist && !mdist_cat_flag) {
     fsm <- TRUE
   }
 
   # se?
   if (acov != "none") {
-    se <- acov # ACOV implies SE
+    se <- acov # acov implies se
   }
   if (se != "none") {
     if (is.logical(se) && se) {
@@ -157,14 +236,13 @@ lav_predict_internal <- function(lavmodel = NULL,
     if (type != "lv") {
       lav_msg_stop(gettext("standard errors only available if type = \"lv\""))
     }
-    if (lavmodel@categorical) {
-      se <- acov <- "none"
-      lav_msg_warn(gettext(
-        "standard errors not available (yet) for non-normal data"))
-    }
+    # NOTE: for categorical data, the standard errors are computed in
+    # lav_predict_eta_ebm_ml() from the curvature of the (EBM/ML) objective at
+    # the optimum, and so differ from one response pattern to the next.
     # if(lavdata@missing %in% c("ml", "ml.x")) {
     #    se <- acov <- "none"
-    #    warning("lavaan WARNING: standard errors not available (yet) for missing data + fiml")
+    #    warning("lavaan WARNING: standard errors not
+    #                 available (yet) for missing data + fiml")
     # }
   }
 
@@ -177,99 +255,138 @@ lav_predict_internal <- function(lavmodel = NULL,
     } else if (is.null(lavdata@X[[1]])) {
       lav_msg_stop(gettext("no local copy of data; FIXME!"))
     } else {
-      data.obs <- lavdata@X
-      ov.names <- lavdata@ov.names
+      data_obs <- lavdata@X
+      ov_names <- lavdata@ov.names
     }
-    eXo <- lavdata@eXo
+    exo <- lavdata@eXo
   } else {
-    OV <- lavdata@ov
-    newData <- lav_lavdata(
+    ov <- lavdata@ov
+    # for multilevel models, the cluster variable must be present in
+    # newdata, so that a fresh cluster structure (Lp) can be built
+    if (lavdata@nlevels > 1L &&
+        !all(lavdata@cluster %in% names(newdata))) {
+      lav_msg_stop(gettextf(
+        "newdata does not contain the cluster variable(s): %s",
+        lav_msg_view(lavdata@cluster, "none")))
+    }
+    new_data <- lav_lavdata(
       data = newdata,
       group = lavdata@group,
-      ov.names = lavdata@ov.names,
-      ov.names.x = lavdata@ov.names.x,
-      ordered = OV$name[OV$type == "ordered"],
+      cluster = lavdata@cluster,
+      ov_names = lavdata@ov.names,
+      ov_names_x = lavdata@ov.names.x,
+      ov_names_l = lavdata@ov.names.l,
+      ordered = ov$name[ov$type == "ordered"],
       lavoptions = list(
         std.ov = lavdata@std.ov,
         group.label = lavdata@group.label,
+        level.label = lavdata@level.label,
         missing = lavdata@missing
       ), # was FALSE before?
-      allow.single.case = TRUE
+      allow_single_case = TRUE
     )
-    # if ordered, check if number of levels is till the same (new in 0.6-7)
+    # if ordered, check if number of levels is still the same (new in 0.6-7)
     if (lavmodel@categorical) {
-      orig.ordered.idx <- which(lavdata@ov$type == "ordered")
-      orig.ordered.lev <- lavdata@ov$nlev[orig.ordered.idx]
-      match.new.idx <- match(
-        lavdata@ov$name[orig.ordered.idx],
-        newData@ov$name
+      orig_ordered_idx <- which(lavdata@ov$type == "ordered")
+      orig_ordered_lev <- lavdata@ov$nlev[orig_ordered_idx]
+      match_new_idx <- match(
+        lavdata@ov$name[orig_ordered_idx],
+        new_data@ov$name
       )
-      new.ordered.lev <- newData@ov$nlev[match.new.idx]
-      if (any(orig.ordered.lev - new.ordered.lev != 0)) {
+      new_ordered_lev <- new_data@ov$nlev[match_new_idx]
+      if (any(orig_ordered_lev - new_ordered_lev != 0)) {
         lav_msg_stop(
           gettext("mismatch number of categories for some ordered variables
                   in newdata compared to original data.")
         )
       }
     }
-    data.obs <- newData@X
-    eXo <- newData@eXo
-    ov.names <- newData@ov.names
+    data_obs <- new_data@X
+    exo <- new_data@eXo
+    ov_names <- new_data@ov.names
+
+    # for multilevel models, replace lavdata by the freshly-built
+    # newdata object: the downstream code needs the newdata cluster
+    # structure (Lp), missing patterns (Mp) and dimensions (new in
+    # 0.7-1); lavsamplestats is kept as-is (only used for the
+    # model-implied quantities)
+    if (lavdata@nlevels > 1L) {
+      lavdata <- new_data
+    }
+  }
+
+  # categorical data + mdist: expected (squared) M-distances of the latent
+  # responses, via Monte Carlo integration (Mansolf & Reise, 2017)
+  if (mdist_cat_flag) {
+    if (!type %in% c("lv", "resid", "yhat")) {
+      lav_msg_stop(gettext(
+        "mdist is only available if type is one of: lv resid yhat"))
+    }
+    if (level > 1L) {
+      lav_msg_stop(gettext(
+        "mdist with categorical data is not available if level > 1L"))
+    }
+    mdist_cat <- lav_predict_mdist_cat(
+      lavmodel = lavmodel, lavdata = lavdata, lavimplied = lavimplied,
+      data_obs = data_obs, exo = exo,
+      type = type, method = method, ndraws = mdist_draws
+    )
+    # (squared metric, as in the continuous case)
+    mdist_1 <- lapply(mdist_cat, "[[", "d2")
   }
 
   if (type == "lv") {
-    if (!is.null(ETA)) {
+    if (!is.null(eta)) {
       lav_msg_warn(gettext("lvs will be predicted here;
-                           supplying ETA has no effect"))
+                           supplying eta= has no effect"))
     }
 
     # post fit check (lv pd?)
     # ok <- lav_object_post_check(object)
     # if(!ok) {
-    #    stop("lavaan ERROR: lavInspect(,\"post.check\") is not TRUE; factor scores can not be computed. See the WARNING message.")
+    #    stop("lavaan ERROR: lavInspect(,\"post.check\") is not TRUE;
+    #       factor scores can not be computed. See the WARNING message.")
     # }
 
     out <- lav_predict_eta(
       lavobject = NULL, lavmodel = lavmodel,
       lavdata = lavdata, lavsamplestats = lavsamplestats,
-      lavimplied = lavimplied, se = se, acov = acov, level = level,
-      data.obs = data.obs, eXo = eXo, method = method,
-      fsm = fsm, rel = rel, transform = transform, optim.method = optim.method
+      lavimplied = lavimplied, lavpta = lavpta,
+      se = se, acov = acov, level = level,
+      data_obs = data_obs, exo = exo, method = method,
+      fsm = fsm, rel = rel, transform = transform, optim_method = optim_method,
+      parallel = parallel, ncpus = ncpus, cl = cl
     )
 
     # extract fsm here
     if (fsm) {
-      FSM <- attr(out, "fsm")
+      fsm_1 <- attr(out, "fsm")
     }
 
-	# extract rel here
-	if (rel) {
-	  REL <- attr(out, "rel")
-	}
+  # extract rel here
+  if (rel) {
+    rel_1 <- attr(out, "rel")
+  }
 
     # extract se here
     if (se != "none") {
-      SE <- attr(out, "se")
+      se_1 <- attr(out, "se")
       if (acov != "none") {
-        ACOV <- attr(out, "acov")
+        acov_1 <- attr(out, "acov")
       }
     }
 
     # remove dummy lv? (removes attr!)
     out <- lapply(seq_len(lavdata@ngroups), function(g) {
       # determine block
-      if (lavdata@nlevels == 1L) {
-        b <- g
-      } else {
-        b <- (g - 1) * lavdata@nlevels + level
-      }
-      lv.idx <- c(
+      b <- lav_predict_block_idx(lavdata, g, level)
+      lv_idx <- c(
         lavmodel@ov.y.dummy.lv.idx[[b]],
         lavmodel@ov.x.dummy.lv.idx[[b]]
       )
       ret <- out[[g]]
-      if (length(lv.idx) > 0L) {
-        ret <- out[[g]][, -lv.idx, drop = FALSE]
+      if (length(lv_idx) > 0L) {
+        ret <- out[[g]][, -lv_idx, drop = FALSE]
       }
       ret
     })
@@ -277,27 +394,23 @@ lav_predict_internal <- function(lavmodel = NULL,
     # we need to remove the dummy's before we transform
     # (update 0.6-20: no longer needed... as transform happens internally)
     if (fsm) {
-      FSM <- lapply(seq_len(lavdata@ngroups), function(g) {
+      fsm_1 <- lapply(seq_len(lavdata@ngroups), function(g) {
         # determine block
-        if (lavdata@nlevels == 1L) {
-          b <- g
-        } else {
-          b <- (g - 1) * lavdata@nlevels + level
-        }
-        lv.idx <- c(
+        b <- lav_predict_block_idx(lavdata, g, level)
+        lv_idx <- c(
           lavmodel@ov.y.dummy.lv.idx[[b]],
           lavmodel@ov.x.dummy.lv.idx[[b]]
         )
         # ov.idx <- lavmodel@ov.x.dummy.ov.idx[[b]]
         # or should we use pta$vidx$ov.ind?
-        ov.ind <- lavpta$vidx$ov.ind[[b]]
-        ret <- FSM[[g]]
-        if (length(lv.idx) > 0L) {
-          if (is.matrix(FSM[[g]])) {
-            ret <- FSM[[g]][-lv.idx, ov.ind, drop = FALSE]
-          } else if (is.list(FSM[[g]])) {
-            FSM[[g]] <- lapply(FSM[[g]], function(x) {
-              ret <- x[-lv.idx, ov.ind, drop = FALSE]
+        ov_ind <- lavpta$vidx$ov.ind[[b]]
+        ret <- fsm_1[[g]]
+        if (length(lv_idx) > 0L) {
+          if (is.matrix(fsm_1[[g]])) {
+            ret <- fsm_1[[g]][-lv_idx, ov_ind, drop = FALSE]
+          } else if (is.list(fsm_1[[g]])) {
+            fsm_1[[g]] <- lapply(fsm_1[[g]], function(x) {
+              ret <- x[-lv_idx, ov_ind, drop = FALSE]
               ret
             })
           }
@@ -323,16 +436,16 @@ lav_predict_internal <- function(lavmodel = NULL,
 #                                      lavimplied = lavimplied)
 #       }
 #
-#       # update FSM
+#       # update fsm_1
 #       if (fsm) {
-#         FSM <- lapply(seq_len(lavdata@ngroups), function(g) {
+#         fsm_1 <- lapply(seq_len(lavdata@ngroups), function(g) {
 #           # determine block
 #           if (lavdata@nlevels == 1L) {
 #             b <- g
 #           } else {
 #             b <- (g - 1) * lavdata@nlevels + level
 #           }
-#           ret <- tmat[[b]] %*% FSM[[g]]
+#           ret <- tmat[[b]] %*% fsm_1[[g]]
 #           ret
 #         })
 #       }
@@ -354,8 +467,8 @@ lav_predict_internal <- function(lavmodel = NULL,
 #         #            returning original factor scores."))
 #         #  return(out[[g]])
 #         #}
-#         #fs.inv.sqrt <- lav_matrix_symmetric_sqrt(FS.cov.inv)
-#         #veta.sqrt <- lav_matrix_symmetric_sqrt(VETA[[g]])
+#         #fs.inv.sqrt <- lav_mat_sym_sqrt(FS.cov.inv)
+#         #veta.sqrt <- lav_mat_sym_sqrt(VETA[[g]])
 #         #tmp <- FS.centered %*% fs.inv.sqrt %*% veta.sqrt
 #         tmp <- FS.centered %*% t(tmat[[b]])
 #         ret <- t(t(tmp) + drop(EETA[[g]]))
@@ -365,74 +478,73 @@ lav_predict_internal <- function(lavmodel = NULL,
 #     }
 
     # new in 0.6-17
-    if (mdist) {
-      VETA <- lav_model_veta(lavmodel = lavmodel, remove.dummy.lv = TRUE)
-      EETA <- lav_model_eeta(
+    if (mdist && !mdist_cat_flag) {
+      veta <- lav_model_veta(lavmodel = lavmodel, remove_dummy_lv = TRUE)
+      eeta <- lav_model_eeta(
         lavmodel = lavmodel,
-        lavsamplestats = lavsamplestats, remove.dummy.lv = TRUE
+        lavsamplestats = lavsamplestats, remove_dummy_lv = TRUE
       )
-      MDIST <- lapply(seq_len(lavdata@ngroups), function(g) {
-        A <- FSM[[g]]
-        Sigma <- lavimplied$cov[[g]]
+      # under conditional.x, lavimplied has no joint 'cov'; the relevant Sigma
+      # is Cov(y|x) = res.cov (partial matching would wrongly pick cov.x)
+      implied_cov <- if (lavmodel@conditional.x) {
+        lavimplied$res.cov
+      } else {
+        lavimplied$cov
+      }
+      mdist_1 <- lapply(seq_len(lavdata@ngroups), function(g) {
+        a <- fsm_1[[g]]
+        sigma <- implied_cov[[g]]
         if (transform) {
-          fs.cov <- VETA[[g]]
+          fs_cov <- veta[[g]]
         } else {
-          fs.cov <- A %*% Sigma %*% t(A)
+          fs_cov <- a %*% sigma %*% t(a)
         }
-        fs.cov.inv <- solve(fs.cov)
-        # Mahalobis distance
-        fs.c <- t(t(out[[g]]) - EETA[[g]]) # center
-        df.squared <- rowSums((fs.c %*% fs.cov.inv) * fs.c)
-        ret <- df.squared # squared!
+        fs_cov_inv <- solve(fs_cov)
+        # Mahalanobis distance
+        fs_c <- t(t(out[[g]]) - eeta[[g]]) # center
+        df_squared <- rowSums((fs_c %*% fs_cov_inv) * fs_c)
+        ret <- df_squared # squared!
         ret
       })
     }
 
     # append original/new data? (also remove attr)
-    if (append.data && level == 1L) {
+    if (append_data && level == 1L) {
       out <- lapply(seq_len(lavdata@ngroups), function(g) {
-        ret <- cbind(out[[g]], data.obs[[g]])
+        ret <- cbind(out[[g]], data_obs[[g]])
         ret
       })
     }
 
     if (se != "none") {
-      SE <- lapply(seq_len(lavdata@ngroups), function(g) {
+      se_1 <- lapply(seq_len(lavdata@ngroups), function(g) {
         # determine block
-        if (lavdata@nlevels == 1L) {
-          b <- g
-        } else {
-          b <- (g - 1) * lavdata@nlevels + level
-        }
-        lv.idx <- c(
+        b <- lav_predict_block_idx(lavdata, g, level)
+        lv_idx <- c(
           lavmodel@ov.y.dummy.lv.idx[[b]],
           lavmodel@ov.x.dummy.lv.idx[[b]]
         )
-        ret <- SE[[g]]
-        if (length(lv.idx) > 0L) {
-          ret <- SE[[g]][, -lv.idx, drop = FALSE]
+        ret <- se_1[[g]]
+        if (length(lv_idx) > 0L) {
+          ret <- se_1[[g]][, -lv_idx, drop = FALSE]
         }
         ret
       })
       if (acov != "none") {
-        ACOV <- lapply(seq_len(lavdata@ngroups), function(g) {
+        acov_1 <- lapply(seq_len(lavdata@ngroups), function(g) {
           # determine block
-          if (lavdata@nlevels == 1L) {
-            b <- g
-          } else {
-            b <- (g - 1) * lavdata@nlevels + level
-          }
-          lv.idx <- c(
+          b <- lav_predict_block_idx(lavdata, g, level)
+          lv_idx <- c(
             lavmodel@ov.y.dummy.lv.idx[[b]],
             lavmodel@ov.x.dummy.lv.idx[[b]]
           )
-          ret <- ACOV[[g]]
-          if (length(lv.idx) > 0L) {
-            if (is.matrix(ACOV[[g]])) {
-              ret <- ACOV[[g]][-lv.idx, -lv.idx, drop = FALSE]
-            } else if (is.list(ACOV[[g]])) {
-              ret <- lapply(ACOV[[g]], function(x) {
-                ret <- x[-lv.idx, -lv.idx, drop = FALSE]
+          ret <- acov_1[[g]]
+          if (length(lv_idx) > 0L) {
+            if (is.matrix(acov_1[[g]])) {
+              ret <- acov_1[[g]][-lv_idx, -lv_idx, drop = FALSE]
+            } else if (is.list(acov_1[[g]])) {
+              ret <- lapply(acov_1[[g]], function(x) {
+                ret <- x[-lv_idx, -lv_idx, drop = FALSE]
                 ret
               })
             }
@@ -445,64 +557,65 @@ lav_predict_internal <- function(lavmodel = NULL,
     # label?
     if (label) {
       for (g in seq_len(lavdata@ngroups)) {
-        if (lavdata@nlevels > 1L) {
-          gg <- (g - 1) * lavdata@nlevels + level
-        } else {
-          gg <- g
-        }
+        gg <- lav_predict_block_idx(lavdata, g, level)
 
-        if (append.data) {
+        if (append_data) {
           colnames(out[[g]]) <- c(
             lavpta$vnames$lv[[gg]],
-            ov.names[[g]]
+            ov_names[[g]]
           ) # !not gg
         } else {
           colnames(out[[g]]) <- lavpta$vnames$lv[[gg]]
         }
 
         if (fsm) {
-          if (is.null(FSM[[g]])) {
+          # column names = manifest indicators. For models with composites the
+          # factor-score matrix also has columns for the composite indicators,
+          # so use the full set of observed indicators (ov = ov.ind + ov.cind)
+          # rather than ov.ind alone.
+          fsm_ov <- if (lavmodel@composites) {
+            lavpta$vnames$ov[[gg]]
+          } else {
+            lavpta$vnames$ov.ind[[gg]]
+          }
+          if (is.null(fsm_1[[g]])) {
             # skip
-          } else if (is.matrix(FSM[[g]])) {
-            dimnames(FSM[[g]]) <- list(
-              lavpta$vnames$lv[[gg]],
-              # ov.names[[g]]) # !not gg
-              lavpta$vnames$ov.ind[[gg]]
-            )
-          } else if (is.list(FSM[[g]])) {
-            FSM[[g]] <- lapply(FSM[[g]], function(x) {
-              dimnames(x) <- list(
-                lavpta$vnames$lv[[gg]],
-                # ov.names[[g]]) # !not gg
-                lavpta$vnames$ov.ind[[gg]]
-              )
+          } else if (is.matrix(fsm_1[[g]])) {
+            if (ncol(fsm_1[[g]]) == length(fsm_ov)) {
+              dimnames(fsm_1[[g]]) <- list(lavpta$vnames$lv[[gg]], fsm_ov)
+            }
+          } else if (is.list(fsm_1[[g]])) {
+            fsm_1[[g]] <- lapply(fsm_1[[g]], function(x) {
+              if (ncol(x) == length(fsm_ov)) {
+                dimnames(x) <- list(lavpta$vnames$lv[[gg]], fsm_ov)
+              }
               x
             })
           }
         }
 
         if (se != "none") {
-          if (!is.null(SE[[g]])) {
-            colnames(SE[[g]]) <- lavpta$vnames$lv[[gg]]
+          if (!is.null(se_1[[g]])) {
+            colnames(se_1[[g]]) <- lavpta$vnames$lv[[gg]]
           }
         }
 
         if (rel) {
-          if (!is.null(REL[[g]])) {
-            names(REL[[g]]) <- lavpta$vnames$lv[[gg]]
+          if (!is.null(rel_1[[g]])) {
+            names(rel_1[[g]]) <- lavpta$vnames$lv[[gg]]
           }
         }
 
         if (acov != "none") {
-          if (is.null(ACOV[[g]])) {
+          if (is.null(acov_1[[g]])) {
             # skip
-          } else if (is.matrix(ACOV[[g]])) {
-            dimnames(ACOV[[g]]) <- list(
+          } else if (is.matrix(acov_1[[g]])) {
+            dimnames(acov_1[[g]]) <- list(
               lavpta$vnames$lv[[gg]],
               lavpta$vnames$lv[[gg]]
             )
-          } else if (is.list(ACOV[[g]])) {
-            ACOV[[g]] <- lapply(ACOV[[g]], function(x) {
+          } else if (is.list(acov_1[[g]])) {
+            acov_1[[g]] <- lapply(acov_1[[g]], function(x) {
               dimnames(x) <- list(
                 lavpta$vnames$lv[[gg]],
                 lavpta$vnames$lv[[gg]]
@@ -517,10 +630,10 @@ lav_predict_internal <- function(lavmodel = NULL,
       if (lavdata@ngroups > 1L) {
         names(out) <- lavdata@group.label
         if (se != "none") {
-          names(SE) <- lavdata@group.label
+          names(se_1) <- lavdata@group.label
         }
         if (acov != "none") {
-          names(ACOV) <- lavdata@group.label
+          names(acov_1) <- lavdata@group.label
         }
       }
     } # label
@@ -529,76 +642,95 @@ lav_predict_internal <- function(lavmodel = NULL,
     # factor scores
     # resid: y - yhat
   } else if (type %in% c("yhat", "resid")) {
-    resid.flag <- type == "resid"
-    out <- lav_predict_yhat(
-      lavobject = NULL, lavmodel = lavmodel,
-      lavdata = lavdata, lavsamplestats = lavsamplestats,
-      lavimplied = lavimplied,
-      data.obs = data.obs, eXo = eXo,
-      ETA = ETA, method = method, optim.method = optim.method,
-      fsm = fsm,
-      resid.flag = resid.flag
-    )
-    if (fsm) {
-      FSM <- attr(out, "fsm")
+    resid_flag <- type == "resid"
+    if (resid_flag && mdist_cat_flag) {
+      # categorical data: the expected casewise residuals of the latent
+      # responses (a by-product of the Monte Carlo integration)
+      out <- lapply(mdist_cat, "[[", "resid")
+    } else {
+      out <- lav_predict_yhat(
+        lavobject = NULL, lavmodel = lavmodel,
+        lavdata = lavdata, lavsamplestats = lavsamplestats,
+        lavimplied = lavimplied,
+        data_obs = data_obs, exo = exo,
+        eta = eta, method = method, optim_method = optim_method,
+        fsm = fsm,
+        resid_flag = resid_flag
+      )
+      if (fsm) {
+        fsm_1 <- attr(out, "fsm")
+      }
     }
 
     # label?
     if (label) {
       for (g in seq_len(lavdata@ngroups)) {
-        colnames(out[[g]]) <- lavpta$vnames$ov[[g]]
+        if (ncol(out[[g]]) == length(lavpta$vnames$ov[[g]])) {
+          colnames(out[[g]]) <- lavpta$vnames$ov[[g]]
+        } else {
+          # conditional.x: the columns only cover the non-exogenous ov's
+          colnames(out[[g]]) <- lavpta$vnames$ov.nox[[g]]
+        }
       }
     }
 
     # mdist
-    if (mdist) {
-      LAMBDA <- lav_model_lambda(
+    if (mdist && !mdist_cat_flag) {
+      mm_lambda <- lav_model_lambda(
         lavmodel = lavmodel,
-        remove.dummy.lv = FALSE
+        remove_dummy_lv = FALSE,
+        use_wmat = TRUE
       )
-      MDIST <- lapply(seq_len(lavdata@ngroups), function(g) {
-        Sigma <- lavimplied$cov[[g]]
-        LA <- LAMBDA[[g]]
+      # under conditional.x, lavimplied has no joint 'cov'; the relevant Sigma
+      # is Cov(y|x) = res.cov (partial matching would wrongly pick cov.x)
+      implied_cov <- if (lavmodel@conditional.x) {
+        lavimplied$res.cov
+      } else {
+        lavimplied$cov
+      }
+      mdist_1 <- lapply(seq_len(lavdata@ngroups), function(g) {
+        sigma <- implied_cov[[g]]
+        la <- mm_lambda[[g]]
         if (type == "resid") {
-          ILA <- diag(ncol(Sigma)) - LA %*% FSM[[g]]
-          Omega.e <- ILA %*% Sigma %*% t(ILA)
-          eig <- eigen(Omega.e, symmetric = TRUE)
-          A <- eig$vectors[, seq_len(nrow(LA) - ncol(LA)),
+          ila <- diag(ncol(sigma)) - la %*% fsm_1[[g]]
+          omega_e <- ila %*% sigma %*% t(ila)
+          eig <- eigen(omega_e, symmetric = TRUE)
+          a <- eig$vectors[, seq_len(nrow(la) - ncol(la)),
             drop = FALSE
           ]
         } else if (type == "yhat") {
-          LAA <- LA %*% FSM[[g]]
-          Omega.e <- LAA %*% Sigma %*% t(LAA)
-          eig <- eigen(Omega.e, symmetric = TRUE)
-          A <- eig$vectors[, seq_len(ncol(LA)), drop = FALSE]
+          laa <- la %*% fsm_1[[g]]
+          omega_e <- laa %*% sigma %*% t(laa)
+          eig <- eigen(omega_e, symmetric = TRUE)
+          a <- eig$vectors[, seq_len(ncol(la)), drop = FALSE]
         }
-        outA <- apply(out[[g]], 1L, function(x) {
-          colSums(A * x, na.rm = TRUE)
+        out_a <- apply(out[[g]], 1L, function(x) {
+          colSums(a * x, na.rm = TRUE)
         })
-        if (is.matrix(outA)) {
-          outA <- t(outA)
+        if (is.matrix(out_a)) {
+          out_a <- t(out_a)
         } else {
-          outA <- as.matrix(outA)
+          out_a <- as.matrix(out_a)
         }
         # if(lavmodel@meanstructure) {
-        #     est.mean <- drop(t(lavimplied$mean[[g]]) %*% A)
+        #     est.mean <- drop(t(lavimplied$mean[[g]]) %*% a)
         #     if(type == "resid") {
-        #         obs.mean <- drop(lavh1$implied$mean[[g]] %*% A)
-        #         est.mean <- drop(t(lavimplied$mean[[g]]) %*% A)
+        #         obs.mean <- drop(lavh1$implied$mean[[g]] %*% a)
+        #         est.mean <- drop(t(lavimplied$mean[[g]]) %*% a)
         #         outA.mean <- obs.mean - est.mean
         #     } else if(type == "yhat") {
         #         outA.mean <- est.mean
         #     }
         # } else {
-        #     outA.mean <- colMeans(outA)
+        #     outA.mean <- colMeans(out_a)
         # }
-        outA.cov <- t(A) %*% Omega.e %*% A
-        outA.cov.inv <- solve(outA.cov)
-        # Mahalobis distance
-        # outA.c <- t( t(outA) - outA.mean ) # center
-        outA.c <- outA
-        df.squared <- rowSums((outA.c %*% outA.cov.inv) * outA.c)
-        ret <- df.squared # squared!
+        out_a_cov <- t(a) %*% omega_e %*% a
+        out_a_cov_inv <- solve(out_a_cov)
+        # Mahalanobis distance
+        # out_a_c <- t( t(out_a) - outA.mean ) # center
+        out_a_c <- out_a
+        df_squared <- rowSums((out_a_c %*% out_a_cov_inv) * out_a_c)
+        ret <- df_squared # squared!
         ret
       })
     }
@@ -610,8 +742,8 @@ lav_predict_internal <- function(lavmodel = NULL,
       lavobject = NULL, lavmodel = lavmodel,
       lavdata = lavdata, lavsamplestats = lavsamplestats,
       lavimplied = lavimplied,
-      data.obs = data.obs, eXo = eXo,
-      ETA = ETA, method = method, optim.method = optim.method
+      data_obs = data_obs, exo = exo,
+      eta = eta, method = method, optim_method = optim_method
     )
 
     # label?
@@ -627,7 +759,7 @@ lav_predict_internal <- function(lavmodel = NULL,
   # lavaan.matrix
   out <- lapply(out, "class<-", c("lavaan.matrix", "matrix"))
 
-  if (lavdata@ngroups == 1L && drop.list.single.group) {
+  if (lavdata@ngroups == 1L && drop_list_single_group) {
     res <- out[[1L]]
   } else {
     res <- out
@@ -636,57 +768,69 @@ lav_predict_internal <- function(lavmodel = NULL,
   # assemble multiple groups into a single data.frame? (new in 0.6-4)
   if (lavdata@ngroups > 1L && assemble) {
     if (!is.null(newdata)) {
-      lavdata <- newData
+      lavdata <- new_data
     }
-    DATA <- matrix(as.numeric(NA),
+    data_1 <- matrix(as.numeric(NA),
       nrow = sum(unlist(lavdata@norig)),
       ncol = ncol(out[[1L]])
     ) # assume == per g
-    colnames(DATA) <- colnames(out[[1L]])
+    colnames(data_1) <- colnames(out[[1L]])
     for (g in seq_len(lavdata@ngroups)) {
-      DATA[lavdata@case.idx[[g]], ] <- out[[g]]
+      data_1[lavdata@case.idx[[g]], ] <- out[[g]]
     }
-    DATA <- as.data.frame(DATA, stringsAsFactors = FALSE)
+    data_1 <- as.data.frame(data_1, stringsAsFactors = FALSE)
 
     if (!is.null(newdata)) {
-      DATA[, lavdata@group] <- newdata[, lavdata@group]
+      data_1[, lavdata@group] <- newdata[, lavdata@group]
     } else {
       # add group
-      DATA[, lavdata@group] <- rep(as.character(NA), nrow(DATA))
+      data_1[, lavdata@group] <- rep(as.character(NA), nrow(data_1))
       if (lavdata@missing == "listwise") {
-        # we will loose the group label of omitted variables!
-        DATA[unlist(lavdata@case.idx), lavdata@group] <-
+        # we will lose the group label of omitted variables!
+        data_1[unlist(lavdata@case.idx), lavdata@group] <-
           rep(lavdata@group.label, unlist(lavdata@nobs))
       } else {
-        DATA[unlist(lavdata@case.idx), lavdata@group] <-
+        data_1[unlist(lavdata@case.idx), lavdata@group] <-
           rep(lavdata@group.label, unlist(lavdata@norig))
       }
     }
 
-    res <- DATA
+    res <- data_1
   }
 
   if (fsm && type == "lv") {
-    attr(res, "fsm") <- FSM
+    attr(res, "fsm") <- fsm_1
   }
 
   if (rel && type == "lv") {
-    attr(res, "rel") <- REL
+    attr(res, "rel") <- rel_1
   }
 
   if (mdist) {
-    attr(res, "mdist") <- MDIST
+    attr(res, "mdist") <- mdist_1
   }
 
   if (se != "none") {
-    attr(res, "se") <- SE
+    attr(res, "se") <- se_1
     # return full sampling covariance matrix?
     if (acov == "standard") {
-      attr(res, "acov") <- ACOV
+      attr(res, "acov") <- acov_1
     }
   }
 
   res
+}
+
+# map a group index 'g' (and a level) to the corresponding block index 'b'
+# in the per-block model matrices (GLIST, veta, eeta, ...). For single-level
+# models the block is just the group; for multilevel models the blocks are
+# interleaved per group as (g - 1) * nlevels + level.
+lav_predict_block_idx <- function(lavdata, g, level = 1L) {
+  if (lavdata@nlevels == 1L) {
+    g
+  } else {
+    (g - 1L) * lavdata@nlevels + level
+  }
 }
 
 # internal function
@@ -694,17 +838,18 @@ lav_predict_eta <- function(lavobject = NULL, # for convenience
                             # sub objects
                             lavmodel = NULL, lavdata = NULL,
                             lavsamplestats = NULL,
-                            lavimplied = NULL,
+                            lavimplied = NULL, lavpta = NULL,
                             # new data
-                            data.obs = NULL, eXo = NULL,
+                            data_obs = NULL, exo = NULL,
                             # options
                             method = "EBM",
                             fsm = FALSE,
-							rel = FALSE,
+              rel = FALSE,
                             transform = FALSE,
                             se = "none", acov = "none",
                             level = 1L,
-                            optim.method = "bfgs") {
+                            optim_method = "bfgs",
+                            parallel = "no", ncpus = NULL, cl = NULL) {
   # full object?
   if (inherits(lavobject, "lavaan")) {
     lavdata <- lavobject@Data
@@ -722,74 +867,98 @@ lav_predict_eta <- function(lavobject = NULL, # for convenience
     method <- "ml"
   }
 
-  # normal case?
+  # at this point, method is either "ebm" (= regression/EB) or "ml" (= Bartlett)
+  if (!method %in% c("ebm", "ml")) {
+    lav_msg_stop(gettextf("unknown method: %s.", method))
+  }
+
   if (all(lavdata@ov$type == "numeric")) {
-    if (method == "ebm") {
-      out <- lav_predict_eta_normal(
-        lavobject = lavobject,
-        lavmodel = lavmodel, lavdata = lavdata,
-        lavimplied = lavimplied, se = se, acov = acov,
-        level = level, lavsamplestats = lavsamplestats,
-        data.obs = data.obs, eXo = eXo, fsm = fsm, rel = rel,
-        transform = transform
-      )
-    } else if (method == "ml") {
-      out <- lav_predict_eta_bartlett(
-        lavobject = lavobject,
-        lavmodel = lavmodel, lavdata = lavdata,
-        lavimplied = lavimplied, se = se, acov = acov,
-        level = level, lavsamplestats = lavsamplestats,
-        data.obs = data.obs, eXo = eXo, fsm = fsm, rel = rel,
-        transform = transform
-      )
-    } else {
-      lav_msg_stop(gettextf("unkown method: %s.", method))
-    }
+    # normal case: closed-form regression (EBM) or Bartlett (ML) scores
+    out <- lav_predict_eta_normal(
+      lavobject = lavobject,
+      lavmodel = lavmodel, lavdata = lavdata,
+      lavimplied = lavimplied, lavpta = lavpta, se = se, acov = acov,
+      level = level, lavsamplestats = lavsamplestats,
+      data_obs = data_obs, exo = exo, fsm = fsm, rel = rel,
+      transform = transform, method = method
+    )
   } else {
-    if (method == "ebm") {
-      out <- lav_predict_eta_ebm_ml(
-        lavobject = lavobject,
-        lavmodel = lavmodel, lavdata = lavdata,
-        lavsamplestats = lavsamplestats, se = se, acov = acov,
-        level = level, data.obs = data.obs, eXo = eXo,
-        ML = FALSE, optim.method = optim.method
-      )
-    } else if (method == "ml") {
-      out <- lav_predict_eta_ebm_ml(
-        lavobject = lavobject,
-        lavmodel = lavmodel, lavdata = lavdata,
-        lavsamplestats = lavsamplestats, se = se, acov = acov,
-        level = level, data.obs = data.obs, eXo = eXo,
-        ML = TRUE, optim.method = optim.method
-      )
-    } else {
-      lav_msg_stop(gettextf("unkown method: %s.", method))
-    }
+    # non-normal case: numerical optimisation of the latent scores
+    out <- lav_predict_eta_ebm_ml(
+      lavobject = lavobject,
+      lavmodel = lavmodel, lavdata = lavdata,
+      lavsamplestats = lavsamplestats, se = se, acov = acov,
+      level = level, data_obs = data_obs, exo = exo,
+      ml = (method == "ml"), optim_method = optim_method,
+      parallel = parallel, ncpus = ncpus, cl = cl
+    )
   }
 
   out
 }
 
 
+# (pseudo-)inverse used in the factor-score machinery.
+# For a converged model the model-implied Sigma is positive definite, and
+# (lambda' Sigma.inv lambda) is invertible in all but a few "by construction"
+# singular settings (e.g. a single-indicator construct with a fixed zero
+# residual variance). In particular, for models with composites both matrices
+# are well-conditioned, so we use an exact (and fast) solve() here; we only fall
+# back to the Moore-Penrose pseudo-inverse for the genuinely singular cases that
+# originally motivated MASS::ginv(). This keeps the common path exact and avoids
+# relying on ginv() for composites.
+lav_predict_solve <- function(x) {
+  out <- try(solve(x), silent = TRUE)
+  if (inherits(out, "try-error")) {
+    out <- MASS::ginv(x)
+  }
+  # drop dimnames so the result behaves exactly like MASS::ginv() downstream
+  dimnames(out) <- NULL
+  out
+}
+
 # factor scores - normal case
 # NOTE: this is the classic 'regression' method; for the linear/continuous
 #       case, this is equivalent to both EB and EBM
+# factor scores - normal (continuous) case - closed-form
+#
+# Two methods are supported, differing only in the factor-score coefficient
+# matrix 'C' (mapping centered data to latent scores) and in the corresponding
+# conditional covariance used for standard errors:
+#
+#  - method = "regression" (aka EB/EBM/Thurstone): C = Psi Lambda' Sigma.inv
+#       For the linear/continuous case this is equivalent to both EB and EBM.
+#
+#  - method = "bartlett" (aka ML): C = (Lambda' Sigma.inv Lambda).inv Lambda'
+#                                      Sigma.inv
+#       The usual formula uses Theta.inv, but to deal with a singular THETA
+#       (zeroes on the diagonal) we use the 'GLS' version with Sigma.inv
+#       instead (Bentler & Yuan, 1997, 'Optimal Conditionally Unbiased
+#       Equivariant Factor Score Estimators', in Berkane (Ed) 'Latent variable
+#       modeling with applications to causality', Springer-Verlag).
+#
+# NOTE: instead of solve(), we use lav_predict_solve() (a pseudo-inverse
+#       fallback) for the special settings where -by construction-
+#       (Lambda' Sigma.inv Lambda) is singular. For Bartlett scores this
+#       destroys the conditionally-unbiased property.
 lav_predict_eta_normal <- function(lavobject = NULL, # for convenience
                                    # sub objects
                                    lavmodel = NULL, lavdata = NULL,
                                    lavsamplestats = NULL,
-                                   lavimplied = NULL,
+                                   lavimplied = NULL, lavpta = NULL,
                                    # optional new data
-                                   data.obs = NULL, eXo = NULL,
+                                   data_obs = NULL, exo = NULL,
                                    se = "none", acov = "none", level = 1L,
                                    fsm = FALSE, rel = FALSE,
-                                   transform = FALSE) {
+                                   transform = FALSE,
+                                   method = "regression") {
   # full object?
   if (inherits(lavobject, "lavaan")) {
     lavmodel <- lavobject@Model
     lavdata <- lavobject@Data
     lavsamplestats <- lavobject@SampleStats
     lavimplied <- lavobject@implied
+    lavpta <- lavobject@pta
   } else {
     stopifnot(
       !is.null(lavmodel), !is.null(lavdata),
@@ -797,543 +966,407 @@ lav_predict_eta_normal <- function(lavobject = NULL, # for convenience
     )
   }
 
-  if (is.null(data.obs)) {
-    data.obs <- lavdata@X
-    newdata.flag <- FALSE
+  # Bartlett (ML) or regression (EB/EBM) scores?
+  bartlett <- tolower(method) %in% c("ml", "bartlett", "bartlet")
+
+  # method-specific factor-score coefficient matrix 'C' (maps centered data to
+  # latent scores), as a function of Lambda, Sigma.inv and Psi (= veta_g)
+  #
+  # higher-order factors (Bartlett only): a higher-order factor has no
+  # observed indicators, so its column in Lambda is empty, and the
+  # (pseudo-inverse based) Bartlett mapping returns all-zero scores for this
+  # factor; if lambda_star (the 'collapsed' loadings, see below) is provided,
+  # the rows for the higher-order factors are taken from the Bartlett mapping
+  # based on lambda_star instead (the other rows are left untouched)
+  compute_fsc <- function(lambda, sigma_inv, veta_g, lambda_star = NULL,
+                          fixes = NULL) {
+    if (bartlett) {
+      fsc <- lav_predict_solve(t(lambda) %*% sigma_inv %*% lambda) %*%
+        t(lambda) %*% sigma_inv
+      if (!is.null(lambda_star)) {
+        for (fx in fixes) {
+          ls_t <- lambda_star[, fx$tcols, drop = FALSE]
+          fsc_star <- lav_predict_solve(
+            t(ls_t) %*% sigma_inv %*% ls_t) %*% t(ls_t) %*% sigma_inv
+          fsc[fx$cols, ] <- fsc_star[match(fx$cols, fx$tcols), ,
+                                     drop = FALSE]
+        }
+      }
+      fsc
+    } else {
+      veta_g %*% t(lambda) %*% sigma_inv
+    }
+  }
+
+  # method-specific conditional (co)variance of the factor scores, used for the
+  # standard errors and the full sampling covariance matrix (acov)
+  #
+  # if 'fsc' (and 'sigma') are provided (higher-order factors, Bartlett only),
+  # the general expression Var(fs - eta) = C Sigma C' - C Lambda Psi -
+  # Psi Lambda' C' + Psi is used instead: the standard expression below
+  # assumes C Lambda = I, which no longer holds for the higher-order rows
+  compute_fscov <- function(lambda, sigma_inv, veta_g,
+                            fsc = NULL, sigma = NULL) {
+    if (bartlett) {
+      # traditional formula uses solve(Lambda' Theta.inv Lambda); we use the
+      # Sigma.inv version (minus Psi) to handle negative/zero variances, with
+      # a pseudo-inverse fallback (lav_predict_solve)
+      if (is.null(fsc)) {
+        lav_predict_solve(t(lambda) %*% sigma_inv %*% lambda) - veta_g
+      } else {
+        cl_psi <- fsc %*% lambda %*% veta_g
+        fsc %*% sigma %*% t(fsc) - cl_psi - t(cl_psi) + veta_g
+      }
+    } else {
+      veta_g - veta_g %*% t(lambda) %*% sigma_inv %*% lambda %*% veta_g
+    }
+  }
+
+  if (is.null(data_obs)) {
+    data_obs <- lavdata@X
+    newdata_flag <- FALSE
   } else {
-    newdata.flag <- TRUE
+    newdata_flag <- TRUE
   }
   # eXo not needed
 
   # missings? and missing = "ml"?
   if (lavdata@missing %in% c("ml", "ml.x")) {
-    if (newdata.flag) {
-      MP <- vector("list", lavdata@ngroups)
+    if (newdata_flag) {
+      mp_1 <- vector("list", lavdata@ngroups)
       for (g in seq_len(lavdata@ngroups)) {
-        MP[[g]] <- lav_data_missing_patterns(data.obs[[g]])
+        mp_1[[g]] <- lav_data_mi_patterns(data_obs[[g]])
       }
     } else {
-      MP <- lavdata@Mp
+      mp_1 <- lavdata@Mp
     }
   }
 
-  LAMBDA <- lav_model_lambda(lavmodel = lavmodel, remove.dummy.lv = FALSE)
-  Sigma.hat <- lavimplied$cov
-  Sigma.inv <- lapply(Sigma.hat, MASS::ginv)
-  VETA <- lav_model_veta(lavmodel = lavmodel)
-  EETA <- lav_model_eeta(lavmodel = lavmodel, lavsamplestats = lavsamplestats)
-  EY <- lav_model_ey(lavmodel = lavmodel, lavsamplestats = lavsamplestats)
+  mm_lambda <- lav_model_lambda(lavmodel = lavmodel, remove_dummy_lv = FALSE,
+                                use_wmat = TRUE)
 
-  FS <- vector("list", length = lavdata@ngroups)
+  # conditional.x: the model-implied Sigma/means refer to the residual y|x
+  # system, and the exogenous x-part is handled separately (per case). We
+  # therefore use the *conditional* (given-x) model-implied quantities:
+  #  - Sigma      = Cov(y|x) = res.cov (NOT the joint 'cov', which under
+  #                 conditional.x does not exist in lavimplied)
+  #  - V(ETA)     = Cov(eta|x) = (I-B)^-1 Psi (I-B)^-T (no Gamma cov.x Gamma'
+  #                 term), keeping the dummy latent variables so that it stays
+  #                 conformable with the full LAMBDA
+  #  - E(ETA|x_i) and E(Y|x_i) are per-case quantities (computed in the loop)
+  cond_x <- lavmodel@conditional.x
+  if (cond_x) {
+    # exo may be NULL when called via the 'lavobject' convenience path
+    if (is.null(exo)) {
+      exo <- lavdata@eXo
+    }
+    sigma_hat <- lavimplied$res.cov
+    veta <- lav_model_vetax(lavmodel = lavmodel, remove_dummy_lv = FALSE)
+    eetax <- lav_model_eetax(
+      lavmodel = lavmodel, lavsamplestats = lavsamplestats,
+      exo = exo, nobs = lapply(data_obs, NROW)
+    )
+    res_int <- lavimplied$res.int
+    res_slopes <- lavimplied$res.slopes
+  } else {
+    sigma_hat <- lavimplied$cov
+    veta <- lav_model_veta(lavmodel = lavmodel)
+    eeta <- lav_model_eeta(lavmodel = lavmodel,
+                           lavsamplestats = lavsamplestats)
+    ey <- lav_model_ey(lavmodel = lavmodel, lavsamplestats = lavsamplestats)
+  }
+  sigma_inv <- lapply(sigma_hat, lav_predict_solve)
+
+  # Bartlett + higher-order factors (new in 0.7-1): collapse the measurement
+  # chain, just like in sam(): LAMBDA.star = LAMBDA %*% solve(I - B), where B
+  # only contains the factor loadings of the higher-order factors (the rows
+  # of the latent indicators); for each higher-order factor, the columns of
+  # LAMBDA.star for its 'layer' (the factor itself + all factors that are
+  # neither an ancestor nor a descendant in the measurement chain, keeping
+  # only the topmost ones) define a collapsed measurement model
+  # y = LAMBDA.star ETA2 + epsilon.star, and the (Sigma.inv form of the)
+  # Bartlett mapping based on these columns provides the mapping-matrix row
+  # for that factor; factors of the same layer share the same mapping
+  mm_lambda_star <- vector("list", length = length(mm_lambda))
+  ho_fixes <- vector("list", length = length(mm_lambda))
+  if (bartlett && !is.null(lavpta) && !is.null(lavpta$vnames$lv.ind)) {
+    lambda_mm_idx <- which(names(lavmodel@GLIST) == "lambda")
+    mm_idx_block <- lav_model_group_mm_indices(lavmodel@nmat)
+    for (b in seq_along(mm_lambda)) {
+      lv_ind_names <- lavpta$vnames$lv.ind[[b]]
+      if (length(lv_ind_names) == 0L) next
+      empty_idx <- which(apply(mm_lambda[[b]], 2L,
+                               function(x) all(x == 0)))
+      if (length(empty_idx) == 0L) next
+      mlist <- lavmodel@GLIST[mm_idx_block[[b]]]
+      if (is.null(mlist$beta)) next
+      lv_names <- lavmodel@dimNames[[lambda_mm_idx[b]]][[2L]]
+      # keep only the rows of the latent indicators; other (structural)
+      # regressions must not enter the collapsed loadings
+      this_beta <- mlist$beta
+      this_beta[is.na(this_beta)] <- 0
+      keep_row_idx <- match(lv_ind_names, lv_names)
+      bstar <- matrix(0, nrow = nrow(this_beta), ncol = ncol(this_beta))
+      bstar[keep_row_idx, ] <- this_beta[keep_row_idx, , drop = FALSE]
+      ib_inv <- solve(diag(nrow(bstar)) - bstar)
+      lambda_star_b <- mm_lambda[[b]] %*% ib_inv
+      # reach[r, j] = TRUE: factor j influences factor r through the
+      # measurement chain (r is a latent indicator of j, possibly indirectly)
+      reach <- abs(ib_inv) > 1e-12
+      diag(reach) <- FALSE
+      # the factors we can fix: empty column in LAMBDA, but non-empty
+      # column in LAMBDA.star
+      fix_idx <- empty_idx[apply(lambda_star_b[, empty_idx, drop = FALSE],
+                                 2L, function(x) any(x != 0))]
+      if (length(fix_idx) == 0L) next
+      fixes <- list()
+      for (j in fix_idx) {
+        # this factor's layer: neither ancestors nor descendants of j, ...
+        allowed <- which(!reach[j, ] & !reach[, j])
+        # ... keeping only the topmost factors (no ancestor within the set)
+        tcols <- allowed[!apply(reach[allowed, allowed, drop = FALSE],
+                                1L, any)]
+        key <- paste(tcols, collapse = "-")
+        if (is.null(fixes[[key]])) {
+          fixes[[key]] <- list(tcols = tcols, cols = j)
+        } else {
+          fixes[[key]]$cols <- c(fixes[[key]]$cols, j)
+        }
+      }
+      mm_lambda_star[[b]] <- lambda_star_b
+      ho_fixes[[b]] <- fixes
+    }
+  }
+
+  fs <- vector("list", length = lavdata@ngroups)
   if (fsm) {
-    FSM <- vector("list", length = lavdata@ngroups)
+    fsm_1 <- vector("list", length = lavdata@ngroups)
   }
   if (rel) {
-    REL <- vector("list", length = lavdata@ngroups)
+    rel_1 <- vector("list", length = lavdata@ngroups)
   }
   if (transform) {
-    TMAT <- lav_predict_tmat_green(lavmodel = lavmodel,
-                                   lavimplied = lavimplied)
+    # correlation-preserving transformation: Green (regression) or
+    # Krijnen/McDonald (Bartlett) determinacy matrix
+    if (bartlett) {
+      tmat <- lav_predict_tmat_det(lavmodel = lavmodel, lavimplied = lavimplied)
+    } else {
+      tmat <- lav_predict_tmat_green(lavmodel = lavmodel,
+                                     lavimplied = lavimplied)
+    }
   }
 
   if (acov != "none") {
-    se <- acov # ACOV implies SE
+    se <- acov # acov implies SE
   }
   if (se != "none") {
-    SE <- vector("list", length = lavdata@ngroups)
+    se_1 <- vector("list", length = lavdata@ngroups)
     # return full sampling covariance matrix?
     if (acov != "none") {
-      ACOV <- vector("list", length = lavdata@ngroups)
+      acov_1 <- vector("list", length = lavdata@ngroups)
     }
   }
 
   for (g in 1:lavdata@ngroups) {
     # determine block
-    if (lavdata@nlevels == 1L) {
-      b <- g
-    } else {
-      b <- (g - 1) * lavdata@nlevels + level
-    }
+    b <- lav_predict_block_idx(lavdata, g, level)
 
-    VETA.g <- VETA[[b]]
-    EETA.g <- EETA[[b]]
-    LAMBDA.g <- LAMBDA[[b]]
-    EY.g <- EY[[b]]
-    Sigma.inv.g <- Sigma.inv[[b]]
+    veta_g <- veta[[b]]
+    lambda_g <- mm_lambda[[b]]
+    sigma_inv_g <- sigma_inv[[b]]
+    if (!cond_x) {
+      eeta_g <- eeta[[b]]
+      ey_g <- ey[[b]]
+    }
+    # higher-order factors (Bartlett only; NULL otherwise)
+    lambda_star_g <- mm_lambda_star[[b]]
+    ho_fixes_g <- ho_fixes[[b]]
 
     if (lavdata@nlevels > 1L) {
-      Lp <- lavdata@Lp[[g]]
-      YLp <- lavsamplestats@YLp[[g]]
+      lp <- lavdata@Lp[[g]]
+
+      # cluster means (Y2); recompute from data_obs (rather than the
+      # sample statistics) so that the same code path handles newdata,
+      # where the cluster structure comes from lavdata (= the newdata
+      # object; see lav_predict_internal)
+      y2_g <- rowsum.default(data_obs[[g]],
+        group = lp$cluster.idx[[2]], reorder = FALSE, na.rm = FALSE
+      ) / lp$cluster.size[[2]]
 
       # implied for this group
-      group.idx <- (g - 1) * lavdata@nlevels + seq_len(lavdata@nlevels)
-      implied.group <- lapply(lavimplied, function(x) x[group.idx])
+      group_idx <- (g - 1) * lavdata@nlevels + seq_len(lavdata@nlevels)
+      implied_group <- lapply(lavimplied, function(x) x[group_idx])
 
       # random effects (=random intercepts or cluster means)
-      out <- lav_mvnorm_cluster_implied22l(
-        Lp = Lp,
-        implied = implied.group
-      )
-      MB.j <- lav_mvnorm_cluster_em_estep_ranef(
-        YLp = YLp, Lp = Lp,
-        sigma.w = out$sigma.w, sigma.b = out$sigma.b,
-        sigma.zz = out$sigma.zz, sigma.yz = out$sigma.yz,
-        mu.z = out$mu.z, mu.w = out$mu.w, mu.b = out$mu.b,
-        se = FALSE
-      )
-
-      ov.idx <- Lp$ov.idx
-
-      if (level == 1L) {
-        data.W <- data.obs[[g]][, ov.idx[[1]]]
-        data.B <- MB.j[Lp$cluster.idx[[2]], , drop = FALSE]
-
-        # center
-        data.obs.g <- data.W - data.B
-      } else if (level == 2L) {
-        Data.B <- matrix(0,
-          nrow = nrow(MB.j),
-          ncol = ncol(data.obs[[g]])
-        )
-        Data.B[, ov.idx[[1]]] <- MB.j
-        between.idx <- Lp$between.idx[[2 * g]]
-        if (length(between.idx) > 0L) {
-          Data.B[, between.idx] <- data.obs[[g]][
-            !duplicated(Lp$cluster.idx[[2]]),
-            between.idx
-          ]
-        }
-        data.obs.g <- Data.B[, ov.idx[[2]]]
-      } else {
-        lav_msg_stop(gettext("only 2 levels are supported"))
-      }
-    } else {
-      data.obs.g <- data.obs[[b]]
-    }
-
-    nfac <- ncol(VETA.g)
-    if (nfac == 0L) {
-      FS[[g]] <- matrix(0, lavdata@nobs[[g]], nfac)
-      next
-    }
-
-    # center data
-    Yc <- t(t(data.obs.g) - EY.g)
-
-    # sampling weights? -- CHECKME: needed??
-    if (!is.null(lavdata@weights[[g]]) && level == 1L) {
-      # EY.g is already weighted
-      # use sampling.weights.normalization == "group"
-      WT <- lavdata@weights[[g]]
-      WT2 <- WT / sum(WT) * lavdata@nobs[[g]]
-      Yc <- Yc * sqrt(WT2)
-    }
-
-    # global factor score coefficient matrix 'C'
-    FSC <- VETA.g %*% t(LAMBDA.g) %*% Sigma.inv.g
-
-    # transform?
-    if (transform) {
-      FSC <- TMAT[[b]] %*% FSC
-    }
-
-    # store fsm?
-    if (fsm) {
-      FSM.g <- FSC
-    }
-
-	# reliability?
-	if (rel) {
-	  Var.f <- FSC %*% Sigma.hat[[g]] %*% t(FSC)  # or S?
-	  Cov.f.eta <- FSC %*% LAMBDA.g %*% VETA.g
-	  Var.eta <- VETA.g
-	  # FS.determinacy <- diag( diag(1/sqrt(diag(Var.f))) %*%
-	  #                         Cov.f.eta %*%
-	  #                         diag(1/sqrt(diag(Var.eta)))
-	  #                       )
-	  FS.determinacy <- ( diag(Cov.f.eta) /
-	                      (sqrt(diag(Var.f)) * sqrt(diag(Var.eta))) )
-	  REL.g <- FS.determinacy*FS.determinacy
-	}
-
-    # compute factor scores
-    if (lavdata@missing %in% c("ml", "ml.x")) {
-      # missing patterns for this group
-      Mp <- MP[[g]]
-
-      # factor scores container
-      FS.g <- matrix(as.numeric(NA), nrow(Yc), ncol = length(EETA.g))
-
-      # if(fsm) {
-      #    FSM.g <- vector("list", length = Mp$npatterns)
-      # }
-
-      if (se == "standard") {
-        SE.g <- matrix(as.numeric(NA), nrow(Yc), ncol = length(EETA.g))
-      }
-
-      if (acov == "standard") {
-        ACOV.g <- vector("list", length = Mp$npatterns)
-      }
-
-      # compute FSC per pattern
-      for (p in seq_len(Mp$npatterns)) {
-        var.idx <- Mp$pat[p, ] # observed
-        na.idx <- which(!var.idx) # missing
-
-        # extract observed data for these (centered) cases
-        Oc <- Yc[Mp$case.idx[[p]], Mp$pat[p, ], drop = FALSE]
-
-        # invert Sigma (Sigma_22, observed part only) for this pattern
-        Sigma_22.inv <- try(lav_matrix_symmetric_inverse_update(
-          S.inv =
-            Sigma.inv.g, rm.idx = na.idx,
-          logdet = FALSE
-        ), silent = TRUE)
-        if (inherits(Sigma_22.inv, "try-error")) {
-          lav_msg_stop(gettext("Sigma_22.inv cannot be inverted"))
-        }
-
-        lambda <- LAMBDA.g[var.idx, , drop = FALSE]
-        FSC <- VETA.g %*% t(lambda) %*% Sigma_22.inv
-
-        # FSM?
-        # if(fsm) {
-        #    tmp <- matrix(as.numeric(NA), nrow = ncol(lambda),
-        #                  ncol = ncol(Yc))
-        #    tmp[,var.idx] <- FSC
-        #    FSM.g[[p]] <- tmp
-        # }
-
-        # factor score for this pattern
-        FS.g[Mp$case.idx[[p]], ] <- t(FSC %*% t(Oc) + EETA.g)
-
-        # SE?
-        if (se == "standard") {
-          tmp <- (VETA.g - VETA.g %*% t(lambda) %*%
-            Sigma_22.inv %*% lambda %*% VETA.g)
-          tmp.d <- diag(tmp)
-          tmp.d[tmp.d < 1e-05] <- as.numeric(NA)
-
-          # all cases in this pattern get the same SEs
-          SE.g[Mp$case.idx[[p]], ] <- matrix(sqrt(tmp.d),
-            nrow = length(Mp$case.idx[[p]]),
-            ncol = ncol(SE.g), byrow = TRUE
-          )
-        }
-
-        # ACOV?
-        if (acov == "standard") {
-          ACOV.g[[p]] <- tmp # for this pattern
-        }
-      } # p
-    } else {
-      # compute factor scores
-      FS.g <- t(FSC %*% t(Yc) + EETA.g)
-    }
-
-    # replace values in dummy lv's by their observed counterpart
-    if (length(lavmodel@ov.y.dummy.lv.idx[[g]]) > 0L && level == 1L) {
-      FS.g[, lavmodel@ov.y.dummy.lv.idx[[g]]] <-
-        data.obs.g[, lavmodel@ov.y.dummy.ov.idx[[g]], drop = FALSE]
-    }
-    if (length(lavmodel@ov.x.dummy.lv.idx[[g]]) > 0L && level == 1L) {
-      FS.g[, lavmodel@ov.x.dummy.lv.idx[[g]]] <-
-        data.obs.g[, lavmodel@ov.x.dummy.ov.idx[[g]], drop = FALSE]
-    }
-
-    FS[[g]] <- FS.g
-
-    # FSM
-    if (fsm) {
-      FSM[[g]] <- FSM.g
-    }
-
-	# REL
-	if (rel) {
-	  REL[[g]] <- REL.g
-	}
-
-    # standard error
-    if (se == "standard" && !transform) { # for now
       if (lavdata@missing %in% c("ml", "ml.x")) {
-        SE[[g]] <- SE.g
-        if (acov == "standard") {
-          ACOV[[g]] <- ACOV.g
-        }
-      } else { # complete data
-        tmp <- (VETA.g - VETA.g %*% t(LAMBDA.g) %*%
-          Sigma.inv.g %*% LAMBDA.g %*% VETA.g)
-        tmp.d <- diag(tmp)
-        tmp.d[tmp.d < 1e-05] <- as.numeric(NA)
-        SE[[g]] <- matrix(sqrt(tmp.d), nrow = 1L)
-
-        # return full sampling covariance matrix?
-        if (acov == "standard") {
-          ACOV[[g]] <- tmp
-        }
+        # missing data: use the posterior means from the E-step,
+        # conditioning on ALL the observed data (new in 0.7-1); the
+        # missing values are replaced by their posterior means, so
+        # that the (linear) factor score computation below yields the
+        # exact posterior means E(eta | all observed data)
+        mb_j <- lav_mvn_cl_mi_estep_ranef(
+          y1 = data_obs[[g]], y2 = y2_g,
+          lp = lp, mp = lavdata@Mp[[g]],
+          mu_w = implied_group$mean[[1]],
+          sigma_w = implied_group$cov[[1]],
+          mu_b = implied_group$mean[[2]],
+          sigma_b = implied_group$cov[[2]],
+          se = FALSE, impute = TRUE
+        )
+      } else {
+        out <- lav_mvn_cl_implied22l(
+          lp = lp,
+          implied = implied_group
+        )
+        mb_j <- lav_mvn_cl_em_estep_ranef(
+          ylp = list(list(), list(Y2 = y2_g)), lp = lp,
+          sigma_w = out$sigma.w, sigma_b = out$sigma.b,
+          sigma_zz = out$sigma.zz, sigma_yz = out$sigma.yz,
+          mu_z = out$mu.z, mu_w = out$mu.w, mu_b = out$mu.b,
+          se = FALSE
+        )
       }
-    } # se = "standard"
-  } # g
 
-  if (fsm) {
-    attr(FS, "fsm") <- FSM
-  }
-  if (rel) {
-    attr(FS, "rel") <- REL
-  }
-  if (se != "none") {
-    attr(FS, "se") <- SE
-    # return full sampling covariance matrix?
-    if (acov == "standard") {
-      attr(FS, "acov") <- ACOV
-    }
-  }
-
-  FS
-}
-
-# factor scores - normal case - Bartlett method
-# NOTES: 1) this is the classic 'Bartlett' method; for the linear/continuous
-#           case, this is equivalent to 'ML'
-#        2) the usual formula is:
-#               FSC = solve(lambda' theta.inv lambda) (lambda' theta.inv)
-#           BUT to deal with singular THETA (with zeroes on the diagonal),
-#           we use the 'GLS' version instead:
-#               FSC = solve(lambda' sigma.inv lambda) (lambda' sigma.inv)
-#           Reference: Bentler & Yuan (1997) 'Optimal Conditionally Unbiased
-#                      Equivariant Factor Score Estimators'
-#                      in Berkane (Ed) 'Latent variable modeling with
-#                      applications to causality' (Springer-Verlag)
-#        3) instead of solve(), we use MASS::ginv, for special settings where
-#           -by construction- (lambda' sigma.inv lambda) is singular
-#           note: this will destroy the conditionally unbiased property
-#                 of Bartlett scores!!
-lav_predict_eta_bartlett <- function(lavobject = NULL, # for convenience
-                                     # sub objects
-                                     lavmodel = NULL, lavdata = NULL,
-                                     lavsamplestats = NULL,
-                                     lavimplied = NULL,
-                                     # optional new data
-                                     data.obs = NULL, eXo = NULL,
-                                     se = "none", acov = "none", level = 1L,
-                                     fsm = FALSE, rel = FALSE,
-                                     transform = FALSE) {
-  # full object?
-  if (inherits(lavobject, "lavaan")) {
-    lavmodel <- lavobject@Model
-    lavdata <- lavobject@Data
-    lavsamplestats <- lavobject@SampleStats
-    lavimplied <- lavobject@implied
-  } else {
-    stopifnot(
-      !is.null(lavmodel), !is.null(lavdata),
-      !is.null(lavsamplestats), !is.null(lavimplied)
-    )
-  }
-
-  if (is.null(data.obs)) {
-    data.obs <- lavdata@X
-    newdata.flag <- FALSE
-  } else {
-    newdata.flag <- TRUE
-  }
-  # eXo not needed
-
-  # missings? and missing = "ml"?
-  if (lavdata@missing %in% c("ml", "ml.x")) {
-    if (newdata.flag) {
-      MP <- vector("list", lavdata@ngroups)
-      for (g in seq_len(lavdata@ngroups)) {
-        MP[[g]] <- lav_data_missing_patterns(data.obs[[g]])
-      }
-    } else {
-      MP <- lavdata@Mp
-    }
-  }
-
-  LAMBDA <- lav_model_lambda(lavmodel = lavmodel, remove.dummy.lv = FALSE)
-  Sigma.hat <- lavimplied$cov
-  Sigma.inv <- lapply(lavimplied$cov, MASS::ginv)
-  VETA <- lav_model_veta(lavmodel = lavmodel) # for se only
-  EETA <- lav_model_eeta(lavmodel = lavmodel, lavsamplestats = lavsamplestats)
-  EY <- lav_model_ey(lavmodel = lavmodel, lavsamplestats = lavsamplestats)
-
-  FS <- vector("list", length = lavdata@ngroups)
-  if (fsm) {
-    FSM <- vector("list", length = lavdata@ngroups)
-  }
-  if (rel) {
-    REL <- vector("list", length = lavdata@ngroups)
-  }
-  if (transform) {
-    TMAT <- lav_predict_tmat_det(lavmodel = lavmodel,
-                                 lavimplied = lavimplied)
-  }
-
-  if (acov != "none") se <- acov # ACOV implies SE
-  if (se != "none") {
-    SE <- vector("list", length = lavdata@ngroups)
-    # return full sampling covariance matrix?
-    if (acov != "none") {
-      ACOV <- vector("list", length = lavdata@ngroups)
-    }
-  }
-
-  for (g in 1:lavdata@ngroups) {
-    # determine block
-    if (lavdata@nlevels == 1L) {
-      b <- g
-    } else {
-      b <- (g - 1) * lavdata@nlevels + level
-    }
-
-    VETA.g <- VETA[[b]]
-    EETA.g <- EETA[[b]]
-    LAMBDA.g <- LAMBDA[[b]]
-    EY.g <- EY[[b]]
-    Sigma.inv.g <- Sigma.inv[[b]]
-
-    if (lavdata@nlevels > 1L) {
-      Lp <- lavdata@Lp[[g]]
-      YLp <- lavsamplestats@YLp[[g]]
-
-      # implied for this group
-      group.idx <- (g - 1) * lavdata@nlevels + seq_len(lavdata@nlevels)
-      implied.group <- lapply(lavimplied, function(x) x[group.idx])
-
-      # random effects (=random intercepts or cluster means)
-      # NOTE: is the 'ML' way not simply using the observed cluster
-      #       means?
-      out <- lav_mvnorm_cluster_implied22l(
-        Lp = Lp,
-        implied = implied.group
-      )
-      MB.j <- lav_mvnorm_cluster_em_estep_ranef(
-        YLp = YLp, Lp = Lp,
-        sigma.w = out$sigma.w, sigma.b = out$sigma.b,
-        sigma.zz = out$sigma.zz, sigma.yz = out$sigma.yz,
-        mu.z = out$mu.z, mu.w = out$mu.w, mu.b = out$mu.b,
-        se = FALSE
-      )
-
-      ov.idx <- Lp$ov.idx
+      ov_idx <- lp$ov.idx
 
       if (level == 1L) {
-        data.W <- data.obs[[g]][, ov.idx[[1]]]
-        data.B <- MB.j[Lp$cluster.idx[[2]], , drop = FALSE]
+        data_w <- data_obs[[g]][, ov_idx[[1]]]
+        # with missing = "ml": use the (posterior-mean) completed data
+        if (!is.null(attr(mb_j, "y1w.imputed"))) {
+          data_w <- attr(mb_j, "y1w.imputed")
+        }
+        data_b <- mb_j[lp$cluster.idx[[2]], , drop = FALSE]
 
         # center
-        data.obs.g <- data.W - data.B
+        data_obs_g <- data_w - data_b
       } else if (level == 2L) {
-        Data.B <- matrix(0,
-          nrow = nrow(MB.j),
-          ncol = ncol(data.obs[[g]])
+        data_b_1 <- matrix(0,
+          nrow = nrow(mb_j),
+          ncol = ncol(data_obs[[g]])
         )
-        Data.B[, ov.idx[[1]]] <- MB.j
-        between.idx <- Lp$between.idx[[2 * g]]
-        if (length(between.idx) > 0L) {
-          Data.B[, between.idx] <- data.obs[[g]][
-            !duplicated(Lp$cluster.idx[[2]]),
-            between.idx
+        data_b_1[, ov_idx[[1]]] <- mb_j
+        between_idx <- lp$between.idx[[2 * g]]
+        if (length(between_idx) > 0L) {
+          data_b_1[, between_idx] <- data_obs[[g]][
+            !duplicated(lp$cluster.idx[[2]]),
+            between_idx
           ]
+          # with missing = "ml": use the (posterior-mean) completed
+          # between-only variables
+          if (!is.null(attr(mb_j, "z.imputed"))) {
+            data_b_1[, between_idx] <- attr(mb_j, "z.imputed")
+          }
         }
-        data.obs.g <- Data.B[, ov.idx[[2]]]
+        data_obs_g <- data_b_1[, ov_idx[[2]]]
       } else {
         lav_msg_stop(gettext("only 2 levels are supported"))
       }
     } else {
-      data.obs.g <- data.obs[[b]]
+      data_obs_g <- data_obs[[b]]
     }
 
-    nfac <- ncol(VETA.g)
+    nfac <- ncol(veta_g)
     if (nfac == 0L) {
-      FS[[g]] <- matrix(0, lavdata@nobs[[g]], nfac)
+      fs[[g]] <- matrix(0, lavdata@nobs[[g]], nfac)
       next
     }
 
-    # center data
-    Yc <- t(t(data.obs.g) - EY.g)
-
-    # sampling weights? CHECKME: needed??
-    if (!is.null(lavdata@weights[[g]]) && level == 1L) {
-      # EY.g is already weighted
-      # use sampling.weights.normalization == "group"
-      WT <- lavdata@weights[[g]]
-      WT2 <- WT / sum(WT) * lavdata@nobs[[g]]
-      Yc <- Yc * sqrt(WT2)
+    # center data and set up the per-case latent means (eeta_case_g); under
+    # conditional.x both the observed centering means E(Y|x_i) and the latent
+    # means E(ETA|x_i) vary per case (as a function of x_i)
+    if (cond_x) {
+      exo_g <- exo[[g]]
+      # E(Y|x_i) = res.int + res.slopes %*% x_i
+      eyx_g <- matrix(res_int[[b]], nrow = nrow(data_obs_g),
+                      ncol = length(res_int[[b]]), byrow = TRUE)
+      if (!is.null(exo_g) && ncol(exo_g) > 0L) {
+        eyx_g <- eyx_g + exo_g %*% t(res_slopes[[b]])
+      }
+      yc <- data_obs_g - eyx_g
+      eeta_case_g <- eetax[[b]] # [nobs x nfac]
+    } else {
+      yc <- t(t(data_obs_g) - ey_g)
+      eeta_case_g <- matrix(eeta_g, nrow = nrow(data_obs_g),
+                            ncol = length(eeta_g), byrow = TRUE)
     }
 
+    # NOTE: do NOT scale yc by the sampling weights here. Factor scores are
+    # per-case predictions; a case's score must not depend on its own
+    # sampling weight. Weights already enter via the (weighted) parameter
+    # estimates and the weighted mean used for centering above.
+
     # global factor score coefficient matrix 'C'
-    FSC <- (MASS::ginv(t(LAMBDA.g) %*% Sigma.inv.g %*% LAMBDA.g)
-    %*% t(LAMBDA.g) %*% Sigma.inv.g)
+    fsc <- compute_fsc(lambda_g, sigma_inv_g, veta_g,
+      lambda_star = lambda_star_g, fixes = ho_fixes_g
+    )
 
     # transform?
     if (transform) {
-      FSC <- TMAT[[b]] %*% FSC
+      fsc <- tmat[[b]] %*% fsc
     }
 
     # store fsm?
     if (fsm) {
-      # store fsm?
-      FSM.g <- FSC
+      fsm_g <- fsc
     }
 
-	# reliability?
-	if (rel) {
-      Var.f <- FSC %*% Sigma.hat[[g]] %*% t(FSC)  # or S?
-      Cov.f.eta <- FSC %*% LAMBDA.g %*% VETA.g
-      Var.eta <- VETA.g
+    # reliability?
+    if (rel) {
+      var_f <- fsc %*% sigma_hat[[g]] %*% t(fsc)  # or S?
+      cov_f_eta <- fsc %*% lambda_g %*% veta_g
+      var_eta <- veta_g
       # FS.determinacy <- diag( diag(1/sqrt(diag(Var.f))) %*%
       #                         Cov.f.eta %*%
       #                         diag(1/sqrt(diag(Var.eta)))
       #                       )
-      FS.determinacy <- ( diag(Cov.f.eta) /
-                          (sqrt(diag(Var.f)) * sqrt(diag(Var.eta))) )
-      REL.g <- FS.determinacy*FS.determinacy
-	}
+      fs_determinacy <- (diag(cov_f_eta) /
+                          (sqrt(diag(var_f)) * sqrt(diag(var_eta))))
+      rel_g <- fs_determinacy * fs_determinacy
+    }
 
     # compute factor scores
-    if (lavdata@missing %in% c("ml", "ml.x")) {
+    # (for two-level models with missing = "ml", the data have been
+    # completed by their posterior means above, so the complete-data
+    # expressions apply)
+    if (lavdata@missing %in% c("ml", "ml.x") && lavdata@nlevels == 1L) {
       # missing patterns for this group
-      Mp <- MP[[g]]
+      mp <- mp_1[[g]]
 
       # factor scores container
-      FS.g <- matrix(as.numeric(NA), nrow(Yc), ncol = length(EETA.g))
-
-      # if(fsm) {
-      #    FSM.g <- vector("list", length = Mp$npatterns)
-      # }
+      fs_g <- matrix(as.numeric(NA), nrow(yc), ncol = nfac)
 
       if (se == "standard") {
-        SE.g <- matrix(as.numeric(NA), nrow(Yc), ncol = length(EETA.g))
+        se_g <- matrix(as.numeric(NA), nrow(yc), ncol = nfac)
       }
 
       if (acov == "standard") {
-        ACOV.g <- vector("list", length = Mp$npatterns)
+        acov_g <- vector("list", length = mp$npatterns)
       }
 
       # compute FSC per pattern
-      for (p in seq_len(Mp$npatterns)) {
-        var.idx <- Mp$pat[p, ] # observed
-        na.idx <- which(!var.idx) # missing
+      for (p in seq_len(mp$npatterns)) {
+        var_idx <- mp$pat[p, ] # observed
+        na_idx <- which(!var_idx) # missing
 
         # extract observed data for these (centered) cases
-        Oc <- Yc[Mp$case.idx[[p]], Mp$pat[p, ], drop = FALSE]
+        oc <- yc[mp$case.idx[[p]], mp$pat[p, ], drop = FALSE]
 
-        # invert Sigma (Sigma_22, observed part only) for this pattern
-        Sigma_22.inv <- try(lav_matrix_symmetric_inverse_update(
-          S.inv =
-            Sigma.inv.g, rm.idx = na.idx,
-          logdet = FALSE
+        # invert sigma (Sigma_22, observed part only) for this pattern
+        sigma_22_inv <- try(lav_mat_sym_inverse_update(
+          s_inv = sigma_inv_g, rm_idx = na_idx, logdet = FALSE
         ), silent = TRUE)
-        if (inherits(Sigma_22.inv, "try-error")) {
+        if (inherits(sigma_22_inv, "try-error")) {
           lav_msg_stop(gettext("Sigma_22.inv cannot be inverted"))
         }
 
-        lambda <- LAMBDA.g[var.idx, , drop = FALSE]
-        FSC <- (MASS::ginv(t(lambda) %*% Sigma_22.inv %*% lambda)
-        %*% t(lambda) %*% Sigma_22.inv)
+        lambda <- lambda_g[var_idx, , drop = FALSE]
+        lambda_star_p <- NULL
+        if (!is.null(lambda_star_g)) {
+          lambda_star_p <- lambda_star_g[var_idx, , drop = FALSE]
+        }
+        fsc <- compute_fsc(lambda, sigma_22_inv, veta_g,
+          lambda_star = lambda_star_p, fixes = ho_fixes_g
+        )
 
         # if FSC contains rows that are all-zero, replace by NA
         #
@@ -1346,120 +1379,142 @@ lav_predict_eta_bartlett <- function(lavobject = NULL, # for convenience
         #
         # (Note that this is not needed for the 'regression' method,
         #  only for Bartlett)
-        #
-        zero.idx <- which(apply(FSC, 1L, function(x) all(x == 0)))
-        if (length(zero.idx) > 0L) {
-          FSC[zero.idx, ] <- NA
+        if (bartlett) {
+          fsc_nona <- fsc # keep a NA-free copy for the SEs below
+          zero_idx <- which(apply(fsc, 1L, function(x) all(x == 0)))
+          if (length(zero_idx) > 0L) {
+            fsc[zero_idx, ] <- NA
+          }
         }
 
-        # FSM?
-        # if(fsm) {
-        #    tmp <- matrix(as.numeric(NA), nrow = ncol(lambda),
-        #                  ncol = ncol(Yc))
-        #    tmp[,var.idx] <- FSC
-        #    FSM.g[[p]] <- tmp
-        # }
-
         # factor scores for this pattern
-        FS.g[Mp$case.idx[[p]], ] <- t(FSC %*% t(Oc) + EETA.g)
+        fs_g[mp$case.idx[[p]], ] <- t(fsc %*% t(oc)) +
+          eeta_case_g[mp$case.idx[[p]], , drop = FALSE]
 
         # SE?
         if (se == "standard") {
-          tmp <- (MASS::ginv(t(lambda) %*% Sigma_22.inv %*% lambda)
-          - VETA.g)
-          tmp.d <- diag(tmp)
-          tmp.d[tmp.d < 1e-05] <- as.numeric(NA)
+          if (is.null(lambda_star_p)) {
+            tmp <- compute_fscov(lambda, sigma_22_inv, veta_g)
+          } else {
+            tmp <- compute_fscov(lambda, sigma_22_inv, veta_g,
+              fsc = fsc_nona, sigma = sigma_hat[[b]][var_idx, var_idx,
+                                                     drop = FALSE]
+            )
+          }
+          tmp_d <- diag(tmp)
+          tmp_d[tmp_d < 1e-05] <- as.numeric(NA)
 
           # all cases in this pattern get the same SEs
-          SE.g[Mp$case.idx[[p]], ] <- matrix(sqrt(tmp.d),
-            nrow = length(Mp$case.idx[[p]]),
-            ncol = ncol(SE.g), byrow = TRUE
+          se_g[mp$case.idx[[p]], ] <- matrix(sqrt(tmp_d),
+            nrow = length(mp$case.idx[[p]]),
+            ncol = ncol(se_g), byrow = TRUE
           )
         }
 
-        # ACOV?
+        # acov?
         if (acov == "standard") {
-          ACOV.g[[p]] <- tmp # for this pattern
+          acov_g[[p]] <- tmp # for this pattern
         }
-      }
-
-      # what about FSM? There is no single one, but as many as patterns
-      # if(fsm) {
-      #    # use 'global' version (just like in complete case)
-      #    FSM[[g]] <- ( MASS::ginv(t(LAMBDA.g) %*% Sigma.inv.g %*%
-      #                    LAMBDA.g) %*% t(LAMBDA.g) %*% Sigma.inv.g )
-      # }
+      } # p
     } else {
       # compute factor scores
-      FS.g <- t(FSC %*% t(Yc) + EETA.g)
+      fs_g <- t(fsc %*% t(yc)) + eeta_case_g
     }
 
     # replace values in dummy lv's by their observed counterpart
     if (length(lavmodel@ov.y.dummy.lv.idx[[g]]) > 0L && level == 1L) {
-      FS.g[, lavmodel@ov.y.dummy.lv.idx[[g]]] <-
-        data.obs[[g]][, lavmodel@ov.y.dummy.ov.idx[[g]], drop = FALSE]
+      fs_g[, lavmodel@ov.y.dummy.lv.idx[[g]]] <-
+        data_obs_g[, lavmodel@ov.y.dummy.ov.idx[[g]], drop = FALSE]
     }
     if (length(lavmodel@ov.x.dummy.lv.idx[[g]]) > 0L && level == 1L) {
-      FS.g[, lavmodel@ov.x.dummy.lv.idx[[g]]] <-
-        data.obs[[g]][, lavmodel@ov.x.dummy.ov.idx[[g]], drop = FALSE]
+      fs_g[, lavmodel@ov.x.dummy.lv.idx[[g]]] <-
+        data_obs_g[, lavmodel@ov.x.dummy.ov.idx[[g]], drop = FALSE]
     }
 
-    FS[[g]] <- FS.g
+    fs[[g]] <- fs_g
 
     # FSM
     if (fsm) {
-      FSM[[g]] <- FSM.g
+      fsm_1[[g]] <- fsm_g
     }
 
-	# REL
-	if (rel) {
-	  REL[[g]] <- REL.g
-	}
+    # REL
+    if (rel) {
+      rel_1[[g]] <- rel_g
+    }
 
     # standard error
-    if (se == "standard" && !transform) {
-      if (lavdata@missing %in% c("ml", "ml.x")) {
-        SE[[g]] <- SE.g
+    if (se == "standard" && !transform) { # for now
+      if (lavdata@missing %in% c("ml", "ml.x") && lavdata@nlevels == 1L) {
+        se_1[[g]] <- se_g
         if (acov == "standard") {
-          ACOV[[g]] <- ACOV.g
+          acov_1[[g]] <- acov_g
         }
       } else { # complete data
-
-        # the traditional formula is:
-        #     solve(t(lambda) %*% solve(theta) %*% lambda)
-        # but we replace it by
-        #     solve( t(lambda) %*% solve(sigma) %*% lambda ) - psi
-        # to handle negative variances
-        # in addition, we use ginv
-        tmp <- (MASS::ginv(t(LAMBDA.g) %*% Sigma.inv.g %*% LAMBDA.g)
-        - VETA.g)
-        tmp.d <- diag(tmp)
-        tmp.d[tmp.d < 1e-05] <- as.numeric(NA)
-        SE[[g]] <- matrix(sqrt(tmp.d), nrow = 1L)
+        if (is.null(lambda_star_g)) {
+          tmp <- compute_fscov(lambda_g, sigma_inv_g, veta_g)
+        } else {
+          tmp <- compute_fscov(lambda_g, sigma_inv_g, veta_g,
+            fsc = fsc, sigma = sigma_hat[[b]]
+          )
+        }
+        tmp_d <- diag(tmp)
+        tmp_d[tmp_d < 1e-05] <- as.numeric(NA)
+        se_1[[g]] <- matrix(sqrt(tmp_d), nrow = 1L)
 
         # return full sampling covariance matrix?
         if (acov == "standard") {
-          ACOV[[g]] <- tmp
+          acov_1[[g]] <- tmp
         }
       }
-    } # se
+    } # se = "standard"
   } # g
 
   if (fsm) {
-    attr(FS, "fsm") <- FSM
+    attr(fs, "fsm") <- fsm_1
   }
   if (rel) {
-    attr(FS, "rel") <- REL
+    attr(fs, "rel") <- rel_1
   }
   if (se != "none") {
-    attr(FS, "se") <- SE
+    attr(fs, "se") <- se_1
     # return full sampling covariance matrix?
     if (acov == "standard") {
-      attr(FS, "acov") <- ACOV
+      attr(fs, "acov") <- acov_1
     }
   }
 
-  FS
+  fs
+}
+
+# decide whether (and how) to parallelise the per-case factor-score
+# optimisation for a given number of independent tasks 'n_tasks'.
+#  - "no"        : always serial
+#  - "multicore" : fork-based (unix only), as requested by the user
+#  - "snow"      : PSOCK cluster, as requested by the user
+#  - "auto"      : fork-based, but only when it is clearly worthwhile, i.e.
+#                  enough independent optimisations to amortise the overhead
+#                  (the dedup step often leaves only a handful of unique cases)
+# returns one of "no", "multicore", "snow".
+lav_predict_parallel_mode <- function(parallel = "no", ncpus = NULL,
+                                      n_tasks = 1L) {
+  # number of unique optimisations above which "auto" switches on forking
+  auto_threshold <- 1000L
+
+  if (is.null(ncpus) || ncpus < 2L || n_tasks < 2L || parallel == "no") {
+    return("no")
+  }
+  unix <- .Platform$OS.type != "windows"
+  if (parallel == "multicore") {
+    if (unix) "multicore" else "no"
+  } else if (parallel == "snow") {
+    "snow"
+  } else if (parallel == "auto") {
+    # auto only uses fork, and only when there is enough work to gain from it
+    if (unix && n_tasks >= auto_threshold) "multicore" else "no"
+  } else {
+    "no"
+  }
 }
 
 # factor scores - EBM or ML
@@ -1468,13 +1523,28 @@ lav_predict_eta_ebm_ml <- function(lavobject = NULL, # for convenience
                                    lavmodel = NULL, lavdata = NULL,
                                    lavsamplestats = NULL,
                                    # optional new data
-                                   data.obs = NULL, eXo = NULL,
+                                   data_obs = NULL, exo = NULL,
                                    se = "none", acov = "none", level = 1L,
-                                   ML = FALSE,
-                                   optim.method = "bfgs") {
-  optim.method <- tolower(optim.method)
+                                   ml = FALSE,
+                                   optim_method = "bfgs",
+                                   parallel = "no", ncpus = NULL, cl = NULL) {
+  optim_method <- tolower(optim_method)
 
-  stopifnot(optim.method %in% c("nlminb", "bfgs"))
+  stopifnot(optim_method %in% c("nlminb", "bfgs"))
+
+  # parallelisation: the per-case optimisation below is embarrassingly parallel
+  # and fully deterministic (no RNG handling needed). Resolve the number of
+  # cores now; the actual serial/parallel decision is made per group, once the
+  # number of unique cases to optimise is known (see lav_predict_parallel_mode).
+  parallel <- parallel[1L]
+  if (parallel != "no" && is.null(ncpus)) {
+    # CRAN policy: never use more than 2 cores by default; users may request
+    # more explicitly via ncpus=.
+    ncpus <- min(2L, max(1L, parallel::detectCores() - 2L, na.rm = TRUE))
+  }
+  if (parallel != "no") {
+    loadNamespace("parallel")
+  }
 
   ### FIXME: if all indicators of a factor are normal, can we not
   ###        just use the `classic' regression method??
@@ -1493,116 +1563,140 @@ lav_predict_eta_ebm_ml <- function(lavobject = NULL, # for convenience
   }
 
   # new data?
-  if (is.null(data.obs)) {
-    data.obs <- lavdata@X
+  if (is.null(data_obs)) {
+    data_obs <- lavdata@X
   }
-  if (is.null(eXo)) {
-    eXo <- lavdata@eXo
+  if (is.null(exo)) {
+    exo <- lavdata@eXo
   }
 
   # se?
   if (acov != "none") {
-    se <- acov # ACOV implies SE
+    se <- acov # acov implies SE
   }
-  # if(se != "none") {
-  #    warning("lavaan WARNING: standard errors are not available (yet) for the non-normal case")
-  # }
-
-  VETAx <- lav_model_vetax(lavmodel = lavmodel)
-  VETAx.inv <- VETAx
-  for (g in seq_len(lavdata@ngroups)) {
-    if (nrow(VETAx[[g]]) > 0L) {
-      VETAx.inv[[g]] <- solve(VETAx[[g]])
+  # For categorical data the factor scores are posterior-mode (EBM) or ML
+  # estimates obtained by numerical optimisation. Their standard errors are
+  # based on the curvature of the objective at the optimum: the (co)variance
+  # matrix is the inverse of the Hessian of the negative log-posterior (EBM) or
+  # negative log-likelihood (ML), i.e. a Laplace/observed-information
+  # approximation. Unlike the linear-Gaussian case, this curvature depends on
+  # the response pattern, so the standard errors differ from one (pattern of)
+  # observation(s) to the next.
+  se_flag <- (se != "none")
+  acov_flag <- (acov != "none")
+  if (se_flag) {
+    se_1 <- vector("list", length = lavdata@ngroups)
+    if (acov_flag) {
+      acov_1 <- vector("list", length = lavdata@ngroups)
     }
   }
-  EETAx <- lav_model_eetax(
+
+  vetax <- lav_model_vetax(lavmodel = lavmodel)
+  vetax_inv <- vetax
+  for (g in seq_len(lavdata@ngroups)) {
+    if (nrow(vetax[[g]]) > 0L) {
+      vetax_inv[[g]] <- solve(vetax[[g]])
+    }
+  }
+  eetax <- lav_model_eetax(
     lavmodel = lavmodel, lavsamplestats = lavsamplestats,
-    eXo = eXo, nobs = lapply(data.obs, NROW),
-    remove.dummy.lv = TRUE
+    exo = exo, nobs = lapply(data_obs, NROW),
+    remove_dummy_lv = TRUE
   ) ## FIXME?
-  TH <- lav_model_th(lavmodel = lavmodel, delta = FALSE)
-  THETA <- lav_model_theta(lavmodel = lavmodel)
+  th_1 <- lav_model_th(lavmodel = lavmodel, delta = FALSE)
+  mm_theta <- lav_model_theta(lavmodel = lavmodel)
 
   # check for zero entries in THETA (new in 0.6-4)
   for (g in seq_len(lavdata@ngroups)) {
-    if (any(diag(THETA[[g]]) == 0)) {
+    if (any(diag(mm_theta[[g]]) == 0)) {
       lav_msg_stop(gettext(
         "(residual) variance matrix THETA contains zero elements
         on the diagonal."))
     }
   }
 
-  # local objective function: x = lv values
-  f.eta.i <- function(x, y.i, x.i, mu.i) {
+  # Model matrices per group, used by the conditional-density evaluation. They
+  # are loop-invariant within a group, so we extract them once here instead of
+  # rebuilding them on every objective evaluation (the objective is called many
+  # times per case by the optimiser).
+  fy_mlist_g <- lapply(seq_len(lavdata@ngroups), function(gg) {
+    mm_idx <- 1:lavmodel@nmat[gg] + cumsum(c(0, lavmodel@nmat))[gg]
+    lavmodel@GLIST[mm_idx]
+  })
+
+  # local objective function: x = lv values. The per-case dummy ov.y values are
+  # passed in (rather than read via a case index 'i') so the objective does not
+  # depend on the enclosing loop variable -- this lets us evaluate cases via
+  # lapply()/mclapply() instead of a for() loop.
+  f_eta_i <- function(x, y_i, x_i, mu_i, dummy_y) {
     # add 'dummy' values (if any) for ov.y
     if (length(lavmodel@ov.y.dummy.lv.idx[[g]]) > 0L) {
-      x2 <- c(x - mu.i, data.obs[[g]][i,
-        lavmodel@ov.y.dummy.ov.idx[[g]],
-        drop = FALSE
-      ])
+      x2 <- c(x - mu_i, dummy_y)
     } else {
-      x2 <- x - mu.i
+      x2 <- x - mu_i
     }
 
     # conditional density of y, given eta.i(=x)
-    log.fy <- lav_predict_fy_eta.i(
+    log_fy <- lav_predict_fy_eta_i(
       lavmodel = lavmodel,
       lavdata = lavdata,
       lavsamplestats = lavsamplestats,
-      y.i = y.i,
-      x.i = x.i,
-      eta.i = matrix(x2, nrow = 1L), # <---- eta!
-      theta.sd = theta.sd,
+      y_i = y_i,
+      x_i = x_i,
+      eta_i = matrix(x2, nrow = 1L), # <---- eta!
+      theta_sd = theta_sd,
       th = th,
-      th.idx = th.idx,
-      log = TRUE
+      th_idx = th_idx,
+      g = g,
+      log = TRUE,
+      mlist = fy_mlist_g[[g]]
     )
 
-    if (ML) {
+    if (ml) {
       # NOTE: 'true' ML is simply  -1*sum(log.fy)
       #  - but there is no upper/lower bound for the extrema:
       #    a pattern of all (in)correct drives the 'theta' parameter
       #    towards +/- Inf
       # - therefore, we add a vague prior, just to stabilize
       #
-      diff <- t(x) - mu.i
-      V <- diag(length(x)) * 1e-05
-      tmp <- as.numeric(0.5 * diff %*% V %*% t(diff))
-      out <- 1 + tmp - sum(log.fy, na.rm = TRUE)
+      diff <- t(x) - mu_i
+      v <- diag(length(x)) * 1e-05
+      tmp <- as.numeric(0.5 * diff %*% v %*% t(diff))
+      out <- 1 + tmp - sum(log_fy, na.rm = TRUE)
     } else {
-      diff <- t(x) - mu.i
-      V <- VETAx.inv[[g]]
-      tmp <- as.numeric(0.5 * diff %*% V %*% t(diff))
-      out <- tmp - sum(log.fy, na.rm = TRUE)
+      diff <- t(x) - mu_i
+      v <- vetax_inv[[g]]
+      tmp <- as.numeric(0.5 * diff %*% v %*% t(diff))
+      out <- tmp - sum(log_fy, na.rm = TRUE)
     }
     out
   }
 
-  FS <- vector("list", length = lavdata@ngroups)
+  fs <- vector("list", length = lavdata@ngroups)
   for (g in seq_len(lavdata@ngroups)) {
-    nfac <- ncol(VETAx[[g]])
+    nfac <- ncol(vetax[[g]])
     nfac2 <- nfac
     if (length(lavmodel@ov.y.dummy.lv.idx[[g]]) > 0L) {
       nfac2 <- nfac2 + length(lavmodel@ov.y.dummy.lv.idx[[g]])
     }
-    FS[[g]] <- matrix(as.numeric(NA), nrow(data.obs[[g]]), nfac2)
+    fs[[g]] <- matrix(as.numeric(NA), nrow(data_obs[[g]]), nfac2)
 
     # special case: no regular lv's
     if (nfac == 0) {
       # impute dummy ov.y (if any)
-      FS[[g]][, lavmodel@ov.y.dummy.ov.idx[[g]]] <-
-        data.obs[[g]][, lavmodel@ov.y.dummy.ov.idx[[g]], drop = FALSE]
+      fs[[g]][, lavmodel@ov.y.dummy.ov.idx[[g]]] <-
+        data_obs[[g]][, lavmodel@ov.y.dummy.ov.idx[[g]], drop = FALSE]
       next
     }
 
     ## FIXME: factor scores not identical (but close) to Mplus
     #         if delta elements not equal to 1??
-    mm.in.group <- 1:lavmodel@nmat[g] + cumsum(c(0, lavmodel@nmat))[g]
-    MLIST <- lavmodel@GLIST[mm.in.group]
+    # mm_in_group <- 1:lavmodel@nmat[g] + cumsum(c(0, lavmodel@nmat))[g]
+    # mlist <- lavmodel@GLIST[mm_in_group]
 
     # check for negative values
-    neg.var.idx <- which(diag(THETA[[g]]) < 0)
-    if (length(neg.var.idx) > 0) {
+    neg_var_idx <- which(diag(mm_theta[[g]]) < 0)
+    if (length(neg_var_idx) > 0) {
       lav_msg_warn(
         gettext("factor scores could not be computed due to at least
                 one negative (residual) variance"))
@@ -1610,67 +1704,174 @@ lav_predict_eta_ebm_ml <- function(lavobject = NULL, # for convenience
     }
 
     # common values
-    theta.sd <- sqrt(diag(THETA[[g]]))
-    th <- TH[[g]]
-    th.idx <- lavmodel@th.idx[[g]]
+    theta_sd <- sqrt(diag(mm_theta[[g]]))
+    th <- th_1[[g]]
+    th_idx <- lavmodel@th.idx[[g]]
 
-    # casewise for now
-    N <- nrow(data.obs[[g]])
-    for (i in 1:N) {
+    # Casewise optimisation. Two cases that share the same inputs -- the data
+    # row y_i, the exogenous covariates x_i, and the conditional mean mu_i --
+    # define exactly the same objective function and starting value; since the
+    # optimiser is deterministic, they yield identical factor scores. We
+    # therefore optimise once per unique combination and copy the result to all
+    # matching cases. For categorical data many cases share the same response
+    # pattern, so this can reduce the number of optimisations by an order of
+    # magnitude.
+    n <- nrow(data_obs[[g]])
+
+    # key each case by everything the objective depends on, using the exact
+    # (round-tripping) hexadecimal representation so that only bitwise-identical
+    # rows are ever merged
+    key_cols <- list(data_obs[[g]], eetax[[g]])
+    if (!is.null(exo[[g]])) {
+      key_cols <- c(key_cols, list(exo[[g]]))
+    }
+    key_mat <- do.call(cbind, key_cols)
+    case_key <- do.call(paste, c(
+      lapply(seq_len(ncol(key_mat)), function(j) sprintf("%a", key_mat[, j])),
+      sep = "\r"
+    ))
+    rep_idx <- which(!duplicated(case_key)) # one representative case / pattern
+    case_map <- rep_idx[match(case_key, case_key[rep_idx])] # case -> rep row
+
+    # optimise the latent scores for a single (representative) case 'i'.
+    # Returns a list with the score 'eta' (incl. any dummy ov.y values) and,
+    # when requested, the standard errors 'se' and sampling covariance 'acov'
+    # of the (regular) latent scores.
+    solve_i <- function(i) {
       # eXo?
-      if (!is.null(eXo[[g]])) {
-        x.i <- eXo[[g]][i, , drop = FALSE]
+      if (!is.null(exo[[g]])) {
+        x_i <- exo[[g]][i, , drop = FALSE]
       } else {
-        x.i <- NULL
+        x_i <- NULL
       }
-      mu.i <- EETAx[[g]][i, , drop = FALSE]
-      y.i <- data.obs[[g]][i, , drop = FALSE]
+      mu_i <- eetax[[g]][i, , drop = FALSE]
+      y_i <- data_obs[[g]][i, , drop = FALSE]
 
-      ### DEBUG ONLY:
-      # cat("i = ", i, "mu.i = ", mu.i, "\n")
+      # dummy ov.y values for this case (passed to the objective and appended
+      # to the score below)
+      if (length(lavmodel@ov.y.dummy.lv.idx[[g]]) > 0L) {
+        dummy_y <- data_obs[[g]][i, lavmodel@ov.y.dummy.ov.idx[[g]],
+          drop = FALSE
+        ]
+      } else {
+        dummy_y <- NULL
+      }
 
-      START <- numeric(nfac) # initial values for eta
+      start_1 <- numeric(nfac) # initial values for eta
+      se_i <- rep(as.numeric(NA), nfac)
+      acov_i <- matrix(as.numeric(NA), nfac, nfac)
 
-      if (!all(is.na(y.i))) {
+      if (!all(is.na(y_i))) {
         # find best values for eta.i
-        if (optim.method == "nlminb") {
+        if (optim_method == "nlminb") {
           out <- nlminb(
-            start = START, objective = f.eta.i,
+            start = start_1, objective = f_eta_i,
             gradient = NULL, # for now
             control = list(rel.tol = 1e-8),
-            y.i = y.i, x.i = x.i, mu.i = mu.i
+            y_i = y_i, x_i = x_i, mu_i = mu_i, dummy_y = dummy_y
           )
-        } else if (optim.method == "bfgs") {
+        } else if (optim_method == "bfgs") {
           out <- optim(
-            par = START, fn = f.eta.i,
+            par = start_1, fn = f_eta_i,
             gr = NULL,
             control = list(reltol = 1e-8, fnscale = 1.1),
             method = "BFGS",
-            y.i = y.i, x.i = x.i, mu.i = mu.i
+            y_i = y_i, x_i = x_i, mu_i = mu_i, dummy_y = dummy_y
           )
         }
         if (out$convergence == 0L) {
-          eta.i <- out$par
+          eta_reg <- out$par
+
+          # standard errors from the curvature of the objective at the
+          # optimum: f_eta_i is the negative log-posterior (EBM) or negative
+          # log-likelihood (ML), so its Hessian at the mode is the inverse of
+          # the (Laplace) sampling covariance of the latent scores.
+          if (se_flag) {
+            hess <- try(stats::optimHess(eta_reg, f_eta_i,
+              y_i = y_i, x_i = x_i, mu_i = mu_i, dummy_y = dummy_y
+            ), silent = TRUE)
+            if (!inherits(hess, "try-error")) {
+              tmp_acov <- try(solve(hess), silent = TRUE)
+              if (!inherits(tmp_acov, "try-error")) {
+                acov_i <- tmp_acov
+                tmp_d <- diag(tmp_acov)
+                tmp_d[tmp_d < 0] <- as.numeric(NA) # catch non-pd Hessians
+                se_i <- sqrt(tmp_d)
+              }
+            }
+          }
         } else {
-          eta.i <- rep(as.numeric(NA), nfac)
+          eta_reg <- rep(as.numeric(NA), nfac)
         }
       } else {
-        eta.i <- rep(as.numeric(NA), nfac)
+        eta_reg <- rep(as.numeric(NA), nfac)
       }
 
       # add dummy ov.y lv values
+      eta_i <- eta_reg
       if (length(lavmodel@ov.y.dummy.lv.idx[[g]]) > 0L) {
-        eta.i <- c(eta.i, data.obs[[g]][i,
-          lavmodel@ov.y.dummy.ov.idx[[g]],
-          drop = FALSE
-        ])
+        eta_i <- c(eta_i, dummy_y)
       }
 
-      FS[[g]][i, ] <- eta.i
+      list(eta = eta_i, se = se_i, acov = acov_i)
+    }
+
+    # optimise once per unique case, serially or in parallel
+    run_mode <- lav_predict_parallel_mode(parallel, ncpus, length(rep_idx))
+    if (run_mode == "multicore") {
+      res_list <- parallel::mclapply(rep_idx, solve_i,
+        mc.cores = min(ncpus, length(rep_idx))
+      )
+    } else if (run_mode == "snow") {
+      if (is.null(cl)) {
+        cl0 <- parallel::makePSOCKcluster(
+          rep("localhost", min(ncpus, length(rep_idx)))
+        )
+        on.exit(parallel::stopCluster(cl0), add = TRUE)
+        res_list <- parallel::parLapply(cl0, rep_idx, solve_i)
+      } else {
+        res_list <- parallel::parLapply(cl, rep_idx, solve_i)
+      }
+    } else {
+      res_list <- lapply(rep_idx, solve_i)
+    }
+    for (u in seq_along(rep_idx)) {
+      fs[[g]][rep_idx[u], ] <- res_list[[u]]$eta
+    }
+
+    # copy each representative's factor scores to all cases in its pattern
+    fs[[g]] <- fs[[g]][case_map, , drop = FALSE]
+
+    # expand the (per-pattern) standard errors / sampling covariances to all
+    # cases. The se/acov refer to the nfac regular factors; they are placed in
+    # the leading columns of an nfac2-wide structure (dummy ov.y columns left
+    # as NA) so that the dummy-lv handling in lav_predict_internal() applies
+    # identically to the scores and to their standard errors.
+    if (se_flag) {
+      u_of_case <- match(case_key, case_key[rep_idx]) # case -> unique index
+      se_rep <- do.call(rbind, lapply(res_list, "[[", "se")) # n_unique x nfac
+      se_g <- matrix(as.numeric(NA), n, nfac2)
+      se_g[, seq_len(nfac)] <- se_rep[u_of_case, , drop = FALSE]
+      se_1[[g]] <- se_g
+      if (acov_flag) {
+        acov_rep <- lapply(res_list, "[[", "acov") # list: nfac x nfac
+        acov_1[[g]] <- lapply(u_of_case, function(u) {
+          m <- matrix(as.numeric(NA), nfac2, nfac2)
+          m[seq_len(nfac), seq_len(nfac)] <- acov_rep[[u]]
+          m
+        })
+      }
     }
   }
 
-  FS
+  if (se_flag) {
+    attr(fs, "se") <- se_1
+    if (acov_flag) {
+      attr(fs, "acov") <- acov_1
+    }
+  }
+
+  fs
 }
 
 # predicted value for response y*_i, conditional on the predicted latent
@@ -1680,8 +1881,8 @@ lav_predict_eta_ebm_ml <- function(lavobject = NULL, # for convenience
 #
 #    where eta_i = latent variable value for i (either given or from predict)
 #
-# Two types: 1) nrow(ETA) = nrow(X) (factor scores)
-#            2) nrow(ETA) = 1L (given values)
+# Two types: 1) nrow(eta) = nrow(X) (factor scores)
+#            2) nrow(eta) = 1L (given values)
 #
 # in both cases, we return [nobs x nvar] matrix per group
 lav_predict_yhat <- function(lavobject = NULL, # for convience
@@ -1690,15 +1891,15 @@ lav_predict_yhat <- function(lavobject = NULL, # for convience
                              lavsamplestats = NULL,
                              lavimplied = NULL,
                              # new data
-                             data.obs = NULL, eXo = NULL,
-                             # ETA values
-                             ETA = NULL,
+                             data_obs = NULL, exo = NULL,
+                             # eta values
+                             eta = NULL,
                              # options
                              method = "EBM",
                              duplicate = FALSE,
-                             optim.method = "bfgs",
+                             optim_method = "bfgs",
                              fsm = FALSE,
-                             resid.flag = FALSE) {
+                             resid_flag = FALSE) {
   # full object?
   if (inherits(lavobject, "lavaan")) {
     lavmodel <- lavobject@Model
@@ -1713,77 +1914,77 @@ lav_predict_yhat <- function(lavobject = NULL, # for convience
   }
 
   # new data?
-  if (is.null(data.obs)) {
-    data.obs <- lavdata@X
+  if (is.null(data_obs)) {
+    data_obs <- lavdata@X
   }
-  if (is.null(eXo)) {
-    eXo <- lavdata@eXo
+  if (is.null(exo)) {
+    exo <- lavdata@eXo
   }
 
-  # do we get values for ETA? If not, use `predict' to get plausible values
-  if (is.null(ETA)) {
-    ETA <- lav_predict_eta(
+  # do we get values for eta? If not, use `predict' to get plausible values
+  if (is.null(eta)) {
+    eta <- lav_predict_eta(
       lavobject = NULL, lavmodel = lavmodel,
       lavdata = lavdata, lavsamplestats = lavsamplestats,
       lavimplied = lavimplied,
-      data.obs = data.obs, eXo = eXo, method = method,
-      optim.method = optim.method, fsm = fsm
+      data_obs = data_obs, exo = exo, method = method,
+      optim_method = optim_method, fsm = fsm
     )
-    FSM <- attr(ETA, "fsm")
+    fsm_1 <- attr(eta, "fsm")
   } else {
     # matrix
-    if (is.matrix(ETA)) { # user-specified?
-      if (nrow(ETA) == 1L) {
-        tmp <- matrix(ETA, lavsamplestats@ntotal, length(ETA),
+    if (is.matrix(eta)) { # user-specified?
+      if (nrow(eta) == 1L) {
+        tmp <- matrix(eta, lavsamplestats@ntotal, length(eta),
           byrow = TRUE
         )
-      } else if (nrow(ETA) != lavsamplestats@ntotal) {
-        lav_msg_stop(gettext("nrow(ETA) != lavsamplestats@ntotal"))
+      } else if (nrow(eta) != lavsamplestats@ntotal) {
+        lav_msg_stop(gettext("nrow(eta) != lavsamplestats@ntotal"))
       } else {
-        tmp <- ETA
+        tmp <- eta
       }
-      ETA <- lapply(1:lavdata@ngroups, function(i) tmp[lavdata@case.idx[[i]], ])
+      eta <- lapply(1:lavdata@ngroups, function(i) tmp[lavdata@case.idx[[i]], ])
       # vector: just 1 row of factor-scores
-    } else if (is.numeric(ETA)) {
+    } else if (is.numeric(eta)) {
       # convert to matrix
-      tmp <- matrix(ETA, lavsamplestats@ntotal, length(ETA), byrow = TRUE)
-      ETA <- lapply(1:lavdata@ngroups, function(i) tmp[lavdata@case.idx[[i]], ])
-    } else if (is.list(ETA)) {
-      stopifnot(lavdata@ngroups == length(ETA))
+      tmp <- matrix(eta, lavsamplestats@ntotal, length(eta), byrow = TRUE)
+      eta <- lapply(1:lavdata@ngroups, function(i) tmp[lavdata@case.idx[[i]], ])
+    } else if (is.list(eta)) {
+      stopifnot(lavdata@ngroups == length(eta))
     }
   }
 
-  YHAT <- lav_model_yhat(
-    lavmodel = lavmodel, GLIST = NULL,
-    lavsamplestats = lavsamplestats, eXo = eXo,
-    nobs = lapply(data.obs, NROW),
-    ETA = ETA, duplicate = duplicate
+  yhat <- lav_model_yhat(
+    lavmodel = lavmodel, glist = NULL,
+    lavsamplestats = lavsamplestats, exo = exo,
+    nobs = lapply(data_obs, NROW),
+    eta = eta, duplicate = duplicate
   )
 
-  # if conditional.x, paste eXo
-  if (lavmodel@categorical && !is.null(eXo)) {
-    YHAT <- lapply(seq_len(lavdata@ngroups), function(g) {
-      ret <- cbind(YHAT[[g]], eXo[[g]])
+  # if conditional.x, paste exo
+  if (lavmodel@categorical && !is.null(exo)) {
+    yhat <- lapply(seq_len(lavdata@ngroups), function(g) {
+      ret <- cbind(yhat[[g]], exo[[g]])
       ret
     })
   }
 
   # residuals? compute y - yhat
-  if (resid.flag) {
-    RES <- lapply(seq_len(lavdata@ngroups), function(g) {
-      ret <- data.obs[[g]] - YHAT[[g]]
+  if (resid_flag) {
+    res <- lapply(seq_len(lavdata@ngroups), function(g) {
+      ret <- data_obs[[g]] - yhat[[g]]
       ret
     })
   } else {
-    RES <- YHAT
+    res <- yhat
   }
 
   # fsm?
   if (fsm) {
-    attr(RES, "fsm") <- FSM
+    attr(res, "fsm") <- fsm_1
   }
 
-  RES
+  res
 }
 
 # conditional density y -- assuming independence!!
@@ -1795,13 +1996,13 @@ lav_predict_fy <- function(lavobject = NULL, # for convience
                            lavsamplestats = NULL,
                            lavimplied = NULL,
                            # new data
-                           data.obs = NULL, eXo = NULL,
-                           # ETA values
-                           ETA = NULL,
+                           data_obs = NULL, exo = NULL,
+                           # eta values
+                           eta = NULL,
                            # options
                            method = "EBM",
-                           log. = FALSE,
-                           optim.method = "bfgs") {
+                           log_1 = FALSE,
+                           optim_method = "bfgs") {
   # full object?
   if (inherits(lavobject, "lavaan")) {
     lavmodel <- lavobject@Model
@@ -1816,54 +2017,54 @@ lav_predict_fy <- function(lavobject = NULL, # for convience
   }
 
   # new data?
-  if (is.null(data.obs)) {
-    data.obs <- lavdata@X
+  if (is.null(data_obs)) {
+    data_obs <- lavdata@X
   }
-  if (is.null(eXo)) {
-    eXo <- lavdata@eXo
+  if (is.null(exo)) {
+    exo <- lavdata@eXo
   }
 
   # we need the YHATs (per group)
-  YHAT <- lav_predict_yhat(
+  yhat <- lav_predict_yhat(
     lavobject = NULL, lavmodel = lavmodel,
     lavdata = lavdata, lavsamplestats = lavsamplestats,
     lavimplied = lavimplied,
-    data.obs = data.obs, eXo = eXo, ETA = ETA, method = method,
-    duplicate = FALSE, optim.method = optim.method
+    data_obs = data_obs, exo = exo, eta = eta, method = method,
+    duplicate = FALSE, optim_method = optim_method
   )
 
-  THETA <- lav_model_theta(lavmodel = lavmodel)
-  TH <- lav_model_th(lavmodel = lavmodel, delta = FALSE)
+  mm_theta <- lav_model_theta(lavmodel = lavmodel)
+  th <- lav_model_th(lavmodel = lavmodel, delta = FALSE)
 
-  FY <- vector("list", length = lavdata@ngroups)
+  fy <- vector("list", length = lavdata@ngroups)
   for (g in seq_len(lavdata@ngroups)) {
-    FY[[g]] <- lav_predict_fy_internal(
-      X = data.obs[[g]], yhat = YHAT[[g]],
-      TH = TH[[g]], THETA = THETA[[g]],
-      num.idx = lavmodel@num.idx[[g]],
-      th.idx = lavmodel@th.idx[[g]],
-      link = lavmodel@link, log. = log.
+    fy[[g]] <- lav_predict_fy_internal(
+      x = data_obs[[g]], yhat = yhat[[g]],
+      th = th[[g]], mm_theta = mm_theta[[g]],
+      num_idx = lavmodel@num.idx[[g]],
+      th_idx = lavmodel@th.idx[[g]],
+      link = lavmodel@link, log_1 = log_1
     )
   }
 
-  FY
+  fy
 }
 
 
 # single group, internal function
-lav_predict_fy_internal <- function(X = NULL, yhat = NULL,
-                                    TH = NULL, THETA = NULL,
-                                    num.idx = NULL, th.idx = NULL,
-                                    link = NULL, log. = FALSE) {
+lav_predict_fy_internal <- function(x = NULL, yhat = NULL,
+                                    th = NULL, mm_theta = NULL,
+                                    num_idx = NULL, th_idx = NULL,
+                                    link = NULL, log_1 = FALSE) {
   # shortcuts
-  theta.var <- diag(THETA)
+  theta_var <- diag(mm_theta)
 
-  # check size YHAT (either 1L or Nobs rows)
-  if (!(nrow(yhat) == 1L || nrow(yhat) == nrow(X))) {
-    lav_msg_stop(gettext("nrow(YHAT[[g]]) not 1L and not nrow(X))"))
+  # check size yhat (either 1L or Nobs rows)
+  if (!(nrow(yhat) == 1L || nrow(yhat) == nrow(x))) {
+    lav_msg_stop(gettext("nrow(yhat[[g]]) not 1L and not nrow(X))"))
   }
 
-  FY.group <- matrix(0, nrow(X), ncol(X))
+  fy_group <- matrix(0, nrow(x), ncol(x))
   # if(NORMAL) {
   #    if(nrow(yhat) == nrow(X)) {
   #        tmp <- (X - yhat)^2
@@ -1881,40 +2082,40 @@ lav_predict_fy_internal <- function(X = NULL, yhat = NULL,
   # } else {
   # mixed items
 
-  ord.idx <- unique(th.idx[th.idx > 0L])
+  ord_idx <- unique(th_idx[th_idx > 0L])
 
   # first, NUMERIC variables
-  if (length(num.idx) > 0L) {
-    for (v in num.idx) {
-      FY.group[, v] <- dnorm(X[, v],
-        # YHAT may change or not per case
+  if (length(num_idx) > 0L) {
+    for (v in num_idx) {
+      fy_group[, v] <- dnorm(x[, v],
+        # yhat may change or not per case
         mean = yhat[, v],
-        sd   = sqrt(theta.var[v]),
-        log  = log.
+        sd   = sqrt(theta_var[v]),
+        log  = log_1
       )
     }
   }
 
   # second, ORDERED variables
-  for (v in ord.idx) {
-    th.y <- TH[th.idx == v]
-    TH.Y <- c(-Inf, th.y, Inf)
-    ncat <- length(th.y) + 1L
+  for (v in ord_idx) {
+    th_y <- th[th_idx == v]
+    th_y_1 <- c(-Inf, th_y, Inf)
+    ncat <- length(th_y) + 1L
     fy <- numeric(ncat)
-    theta.v <- sqrt(theta.var[v])
-    yhat.v <- yhat[, v]
+    theta_v <- sqrt(theta_var[v])
+    yhat_v <- yhat[, v]
 
     # two cases: yhat.v is a scalar, or has length = nobs
-    fy <- matrix(0, nrow = length(yhat.v), ncol = ncat)
+    fy <- matrix(0, nrow = length(yhat_v), ncol = ncat)
 
     # for each category
     for (k in seq_len(ncat)) {
       if (link == "probit") {
-        fy[, k] <- pnorm((TH.Y[k + 1] - yhat.v) / theta.v) -
-          pnorm((TH.Y[k] - yhat.v) / theta.v)
+        fy[, k] <- pnorm((th_y_1[k + 1] - yhat_v) / theta_v) -
+          pnorm((th_y_1[k] - yhat_v) / theta_v)
       } else if (link == "logit") {
-        fy[, k] <- plogis((TH.Y[k + 1] - yhat.v) / theta.v) -
-          plogis((TH.Y[k] - yhat.v) / theta.v)
+        fy[, k] <- plogis((th_y_1[k + 1] - yhat_v) / theta_v) -
+          plogis((th_y_1[k] - yhat_v) / theta_v)
       } else {
         lav_msg_stop(gettext("link must be probit or logit"))
       }
@@ -1927,21 +2128,21 @@ lav_predict_fy_internal <- function(X = NULL, yhat = NULL,
     }
 
     # log?
-    if (log.) {
+    if (log_1) {
       fy <- log(fy)
     }
 
     # case-wise expansion/selection
-    if (length(yhat.v) == 1L) {
+    if (length(yhat_v) == 1L) {
       # expand category probabilities for all observations
-      FY.group[, v] <- fy[1L, X[, v]]
+      fy_group[, v] <- fy[1L, x[, v]]
     } else {
       # select correct category probability per observation
-      FY.group[, v] <- fy[cbind(seq_len(nrow(fy)), X[, v])]
+      fy_group[, v] <- fy[cbind(seq_len(nrow(fy)), x[, v])]
     }
   } # ord
 
-  FY.group
+  fy_group
 }
 
 
@@ -1951,159 +2152,169 @@ lav_predict_fy_internal <- function(X = NULL, yhat = NULL,
 #
 # but for a SINGLE observation y_i (and x_i), for given values of eta_i
 #
-lav_predict_fy_eta.i <- function(lavmodel = NULL, lavdata = NULL,
+lav_predict_fy_eta_i <- function(lavmodel = NULL, lavdata = NULL,
                                  lavsamplestats = NULL,
-                                 y.i = NULL, x.i = NULL,
-                                 eta.i = NULL, theta.sd = NULL, g = 1L,
-                                 th = NULL, th.idx = NULL, log = TRUE) {
-  mm.in.group <- 1:lavmodel@nmat[g] + cumsum(c(0, lavmodel@nmat))[g]
-  MLIST <- lavmodel@GLIST[mm.in.group]
+                                 y_i = NULL, x_i = NULL,
+                                 eta_i = NULL, theta_sd = NULL, g = 1L,
+                                 th = NULL, th_idx = NULL, log = TRUE,
+                                 mlist = NULL) {
+  # model matrices for this group; loop-invariant, so callers in a tight loop
+  # may pass a precomputed 'mlist' to avoid rebuilding it on every call
+  if (is.null(mlist)) {
+    mm_in_group <- 1:lavmodel@nmat[g] + cumsum(c(0, lavmodel@nmat))[g]
+    mlist <- lavmodel@GLIST[mm_in_group]
+  }
 
   # linear predictor for all items
-  YHAT <-
+  yhat <-
     lav_lisrel_eyetax(
-      MLIST = MLIST,
-      eXo = x.i,
-      ETA = eta.i,
-      sample.mean = lavsamplestats@mean[[g]],
-      ov.y.dummy.ov.idx = lavmodel@ov.y.dummy.ov.idx[[g]],
-      ov.x.dummy.ov.idx = lavmodel@ov.x.dummy.ov.idx[[g]],
-      ov.y.dummy.lv.idx = lavmodel@ov.y.dummy.lv.idx[[g]],
-      ov.x.dummy.lv.idx = lavmodel@ov.x.dummy.lv.idx[[g]],
+      mlist = mlist,
+      exo = x_i,
+      eta = eta_i,
+      sample_mean = lavsamplestats@mean[[g]],
+      ov_y_dummy_ov_idx = lavmodel@ov.y.dummy.ov.idx[[g]],
+      ov_x_dummy_ov_idx = lavmodel@ov.x.dummy.ov.idx[[g]],
+      ov_y_dummy_lv_idx = lavmodel@ov.y.dummy.lv.idx[[g]],
+      ov_x_dummy_lv_idx = lavmodel@ov.x.dummy.lv.idx[[g]],
       delta = FALSE
     )
 
   # P(y_i | eta_i, x_i) for all items
   if (all(lavdata@ov$type == "numeric")) {
     # NORMAL case
-    FY <- dnorm(y.i, mean = YHAT, sd = theta.sd, log = log)
+    fy <- dnorm(y_i, mean = yhat, sd = theta_sd, log = log)
   } else {
-    FY <- numeric(lavmodel@nvar[g])
-    for (v in seq_len(lavmodel@nvar[g])) {
-      if (lavdata@ov$type[v] == "numeric") {
-        ### FIXME!!! we can do all numeric vars at once!!
-        FY[v] <- dnorm(y.i[v],
-          mean = YHAT[v], sd = theta.sd[v],
-          log = log
-        )
-      } else if (lavdata@ov$type[v] == "ordered") {
-        # handle missing value
-        if (is.na(y.i[v])) {
-          FY[v] <- as.numeric(NA)
-        } else {
-          th.y <- th[th.idx == v]
-          TH.Y <- c(-Inf, th.y, Inf)
-          k <- y.i[v]
-          p1 <- pnorm((TH.Y[k + 1] - YHAT[v]) / theta.sd[v])
-          p2 <- pnorm((TH.Y[k] - YHAT[v]) / theta.sd[v])
-          prob <- (p1 - p2)
-          if (prob < .Machine$double.eps) {
-            prob <- .Machine$double.eps
-          }
-          if (log) {
-            FY[v] <- log(prob)
-          } else {
-            FY[v] <- prob
-          }
-        }
-      } else {
-        lav_msg_stop(gettextf("unknown type: `%1$s' for variable: %2$s",
-          lavdata@ov$type[v], lavdata@ov$name[v])
-        )
+    nvar_g <- lavmodel@nvar[g]
+    var_type <- lavdata@ov$type[seq_len(nvar_g)]
+    fy <- numeric(nvar_g)
+
+    # numeric variables: vectorised normal density
+    num_idx <- which(var_type == "numeric")
+    if (length(num_idx) > 0L) {
+      fy[num_idx] <- dnorm(y_i[num_idx],
+        mean = yhat[num_idx], sd = theta_sd[num_idx], log = log
+      )
+    }
+
+    # ordered variables: P(y = k) = Phi((tau_k - yhat)/sd) -
+    # Phi((tau_{k-1} - yhat)/sd), with tau_0 = -Inf and tau_{ncat} = +Inf.
+    # Computed for all ordered items at once (two vectorised pnorm calls
+    # instead of a per-item loop with two scalar pnorm calls each).
+    ord_idx <- which(var_type == "ordered")
+    if (length(ord_idx) > 0L) {
+      # missing responses -> NA density
+      na_mask <- is.na(y_i[ord_idx])
+      if (any(na_mask)) {
+        fy[ord_idx[na_mask]] <- as.numeric(NA)
       }
+      obs <- ord_idx[!na_mask]
+      if (length(obs) > 0L) {
+        k <- y_i[obs] # observed category (1-based)
+        # number of categories per variable, and the 0-based offset of each
+        # variable's thresholds within 'th' (match() locates the first
+        # threshold, which is robust to placeholder entries for the
+        # numeric variables, i.e. th.idx == 0)
+        ncat <- tabulate(th_idx, nbins = nvar_g)[obs] + 1L
+        th_off <- match(obs, th_idx) - 1L
+
+        # upper threshold tau_k (Inf for the top category)
+        upper <- th[th_off + k]
+        upper[k == ncat] <- Inf
+        # lower threshold tau_{k-1} (-Inf for the first category)
+        lower <- rep(-Inf, length(obs))
+        nz <- k > 1L
+        lower[nz] <- th[th_off[nz] + k[nz] - 1L]
+
+        sd_obs <- theta_sd[obs]
+        yhat_obs <- yhat[obs]
+        prob <- pnorm((upper - yhat_obs) / sd_obs) -
+          pnorm((lower - yhat_obs) / sd_obs)
+        prob[prob < .Machine$double.eps] <- .Machine$double.eps
+        fy[obs] <- if (log) log(prob) else prob
+      }
+    }
+
+    # guard against unexpected variable types
+    bad_idx <- which(!var_type %in% c("numeric", "ordered"))
+    if (length(bad_idx) > 0L) {
+      v <- bad_idx[1L]
+      lav_msg_stop(gettextf("unknown type: `%1$s' for variable: %2$s",
+        lavdata@ov$type[v], lavdata@ov$name[v])
+      )
     }
   }
 
-  FY
+  fy
+}
+
+# gather the (unconditional) per-block ingredients shared by both
+# correlation-preserving transformations: model-implied Sigma, latent
+# covariance Psi (veta) and factor loadings Lambda
+lav_predict_tmat_blocks <- function(lavobject = NULL,
+                                    lavmodel = NULL, lavimplied = NULL) {
+  if (!is.null(lavobject)) {
+    lavmodel <- lavobject@Model
+    lavimplied <- lavobject@implied
+  }
+
+  if (is.null(lavimplied) || length(lavimplied) == 0L) {
+    lavimplied <- lav_model_implied(lavmodel)
+  }
+  if (lavmodel@conditional.x) {
+    lavimplied <- lav_model_implied_cond2uncond(lavimplied)
+  }
+
+  list(
+    sigma = lavimplied$cov,
+    veta = lav_model_veta(lavmodel = lavmodel, remove_dummy_lv = FALSE),
+    lambda = lav_model_lambda(lavmodel, remove_dummy_lv = FALSE,
+                              use_wmat = TRUE),
+    nblocks = lavmodel@nblocks
+  )
 }
 
 # compute `transformation' matrix to convert regression factor scores
 # to (Green's) correlation-preserving factor scores
 lav_predict_tmat_green <- function(lavobject = NULL,
                                    lavmodel = NULL, lavimplied = NULL) {
+  mm <- lav_predict_tmat_blocks(lavobject, lavmodel, lavimplied)
 
-  if (!is.null(lavobject)) {
-    lavmodel <- lavobject@Model
-    lavimplied <- lavobject@implied
-  }
-
-  if (is.null(lavimplied) || length(lavimplied) == 0L) {
-    lavimplied <- lav_model_implied(lavmodel)
-  }
-  if (lavmodel@conditional.x) {
-    lavimplied <- lav_model_implied_cond2uncond(lavimplied)
-  }
-  Sigma <- lavimplied$cov
-  VETA <- lav_model_veta(lavmodel = lavmodel, remove.dummy.lv = FALSE)
-  LAMBDA <- lav_model_lambda(lavmodel, remove.dummy.lv = FALSE)
-
-  nblocks <- lavmodel@nblocks
-  tmat <- vector("list", length = nblocks)
-
-  # compute tmat per block
-  for(b in seq_len(nblocks)) {
-    Sigma.b <- Sigma[[b]]
-    Sigma.b.inv <- solve(Sigma.b)
-    Veta <- VETA[[b]]
-    Veta.sqrt <- lav_matrix_symmetric_sqrt(Veta)
-    Veta32 <- Veta %*% Veta.sqrt
-    Lambda <- LAMBDA[[b]]
-    tmp <- Veta32 %*% t(Lambda) %*% Sigma.b.inv %*% Lambda %*% Veta32
-    tmp.inv.sqrt <- lav_matrix_symmetric_sqrt(solve(tmp))
-    tmat[[b]] <- Veta.sqrt %*% tmp.inv.sqrt %*% Veta.sqrt
-  }
-
-  tmat
+  lapply(seq_len(mm$nblocks), function(b) {
+    lav_predict_tmat_green_internal(mm$sigma[[b]], mm$veta[[b]], mm$lambda[[b]])
+  })
 }
 
 # compute `transformation' matrix to convert Bartlett factor scores
 # to (Krijnen/McDonald) correlation-preserving factor scores
 lav_predict_tmat_det <- function(lavobject = NULL,
                                  lavmodel = NULL, lavimplied = NULL) {
+  mm <- lav_predict_tmat_blocks(lavobject, lavmodel, lavimplied)
 
-  if (!is.null(lavobject)) {
-    lavmodel <- lavobject@Model
-    lavimplied <- lavobject@implied
-  }
-
-  if (is.null(lavimplied) || length(lavimplied) == 0L) {
-    lavimplied <- lav_model_implied(lavmodel)
-  }
-  if (lavmodel@conditional.x) {
-    lavimplied <- lav_model_implied_cond2uncond(lavimplied)
-  }
-  Sigma <- lavimplied$cov
-  VETA <- lav_model_veta(lavmodel = lavmodel, remove.dummy.lv = FALSE)
-  LAMBDA <- lav_model_lambda(lavmodel, remove.dummy.lv = FALSE)
-
-  nblocks <- lavmodel@nblocks
-  tmat <- vector("list", length = nblocks)
-
-  # compute tmat per block
-  for(b in seq_len(nblocks)) {
-    Sigma.b <- Sigma[[b]]
-    Sigma.b.inv <- solve(Sigma.b)
-    Veta <- VETA[[b]]
-    Veta.sqrt <- lav_matrix_symmetric_sqrt(Veta)
-    Veta.inv.sqrt <- lav_matrix_symmetric_sqrt(solve(Veta))
-    Lambda <- LAMBDA[[b]]
-    tmp <- Veta.sqrt %*% t(Lambda) %*% Sigma.b.inv %*% Lambda %*% Veta.sqrt
-    tmp.sqrt <- lav_matrix_symmetric_sqrt(tmp)
-    tmat[[b]] <- Veta.sqrt %*% tmp.sqrt %*% Veta.inv.sqrt
-  }
-
-  tmat
+  lapply(seq_len(mm$nblocks), function(b) {
+    lav_predict_tmat_det_internal(mm$sigma[[b]], mm$veta[[b]], mm$lambda[[b]])
+  })
 }
 
-# single block only, for internal use in lav_sam_step1_local()
-lav_predict_tmat_det_internal <- function(Sigma = NULL, Veta = NULL,
-                                          Lambda = NULL) {
-    Sigma.inv <- solve(Sigma)
-    Veta.sqrt <- lav_matrix_symmetric_sqrt(Veta)
-    Veta.inv.sqrt <- lav_matrix_symmetric_sqrt(solve(Veta))
-    tmp <- Veta.sqrt %*% t(Lambda) %*% Sigma.inv %*% Lambda %*% Veta.sqrt
-    tmp.sqrt <- lav_matrix_symmetric_sqrt(tmp)
-    tmat <- Veta.sqrt %*% tmp.sqrt %*% Veta.inv.sqrt
+# single block only (Green/regression)
+lav_predict_tmat_green_internal <- function(sigma_1 = NULL, veta = NULL,
+                                            lambda = NULL) {
+  sigma_inv <- solve(sigma_1)
+  veta_sqrt <- lav_mat_sym_sqrt(veta)
+  veta32 <- veta %*% veta_sqrt
+  tmp <- veta32 %*% t(lambda) %*% sigma_inv %*% lambda %*% veta32
+  tmp_inv_sqrt <- lav_mat_sym_sqrt(solve(tmp))
+  veta_sqrt %*% tmp_inv_sqrt %*% veta_sqrt
+}
+
+# single block only (Bartlett/determinacy), for internal use in
+# lav_sam_step1_local()
+lav_predict_tmat_det_internal <- function(sigma_1 = NULL, veta = NULL,
+                                          lambda = NULL) {
+    sigma_inv <- solve(sigma_1)
+    veta_sqrt <- lav_mat_sym_sqrt(veta)
+    veta_inv_sqrt <- lav_mat_sym_sqrt(solve(veta))
+    tmp <- veta_sqrt %*% t(lambda) %*% sigma_inv %*% lambda %*% veta_sqrt
+    tmp_sqrt <- lav_mat_sym_sqrt(tmp)
+    tmat <- veta_sqrt %*% tmp_sqrt %*% veta_inv_sqrt
     tmat
 }
-

@@ -7,7 +7,7 @@ library(lavaan)
 model <- 'f =~ x1 + a*x2 + 3*x3'
 
 # parsing the syntax
-lavParseModelString(model, as.data.frame. = TRUE)
+lavParseModelString(model, as_data_frame = TRUE)
 # creates a 'FLAT' initial parameter table
 FLAT <- lavParseModelString(model)
 lavNames(FLAT)
@@ -29,11 +29,11 @@ lavParTable(model, auto = TRUE)
 
 # alternative for 'simple' equality constraints
 # (will become the default soon)
-lavParTable(model, auto = TRUE, ceq.simple = TRUE)
+lavParTable(model, auto = TRUE, ceq_simple = TRUE)
 
 # explicit equality constraints
 model <- 'f =~ x1 + a*x2 + b*x3; a == b'
-lavParTable(model, auto = TRUE, ceq.simple = TRUE)
+lavParTable(model, auto = TRUE, ceq_simple = TRUE)
 
 # multiple groups/blocks
 model <- 'f =~ x1 + c(a1,a2)*x2 + c(b1, b2)*x3'
@@ -41,7 +41,7 @@ lavParTable(model, auto = TRUE, ngroups = 2)
 
 # matrix representation: LISREL-all-y
 model <- 'f =~ x1 + x2 + x3'
-PT <- lavParTable(model, auto = TRUE, as.data.frame. = TRUE)
+PT <- lavParTable(model, auto = TRUE, as_data_frame = TRUE)
 PT
 # map every parameter to a matrix element
 MAT <- as.data.frame(lavaan:::lav_lisrel(PT))
@@ -86,7 +86,7 @@ lavaan:::lav_lisrel_sigma(MLIST)
 # 3. check the (raw) data, or the sample statistics
 #   lav_lavdata()
 lavdata <- lavaan:::lav_lavdata(data = HolzingerSwineford1939,
-                            ov.names = c("x1", "x2", "x3"))
+                            ov_names = c("x1", "x2", "x3"))
 slotNames(lavdata)
 lavdata@ov.names
 lavdata@ngroups
@@ -97,12 +97,12 @@ lavdata@X[[1]] # the raw data in group/block 1
 lavpartable <- lavParTable(model = FLAT, auto = TRUE)
 
 # 4b. compute and store partable attributes (ov.names, ov.names.x, ...)
-lavpta <- lav_partable_attributes(lavpartable)
+lavpta <- lav_pt_attributes(lavpartable)
 lavpta$vnames$ov
 
 # 5. lavsamplestats
 # compute sample statistics (cov, mean, Gamma, ...)
-lavsamplestats <- lavaan:::lav_samplestats_from_data(lavdata,
+lavsamplestats <- lavaan:::lav_samp_from_data(lavdata,
                                                      lavoptions = lavoptions)
 slotNames(lavsamplestats)
 lavsamplestats@cov[[1]] # observed covariance matrix first group/block
@@ -124,7 +124,7 @@ lavoptions$bounds <- "standard"
 lavoptions$optim.bounds <- list(lower = c("ov.var", "loadings"),
                                 upper = c("ov.var", "loadings"),
                                 min.reliability.marker = 0.1)
-lavpartable <- lavaan:::lav_partable_add_bounds(partable = lavpartable,
+lavpartable <- lavaan:::lav_pt_add_bounds(partable = lavpartable,
                 lavh1 = lavh1, lavdata = lavdata, lavsamplestats = lavsamplestats,
                 lavoptions = lavoptions)
 # remove bounds again to save space
@@ -132,7 +132,7 @@ lavpartable$lower <- NULL
 lavpartable$upper <- NULL
 
 # 8. compute starting values
-lavpartable$start <- lavaan:::lav_start(start.method = lavoptions$start,
+lavpartable$start <- lavaan:::lav_start(start_method = lavoptions$start,
                                lavpartable     = lavpartable,
                                lavsamplestats  = lavsamplestats)
 lavpartable
@@ -147,12 +147,12 @@ lavmodel@GLIST
 lavcache <- list()
 
 # 11. estimation
-# - default: lav_model_estimate() + nlminb() (quasi-Newton optimization)
+# - default: lav_model_est() + nlminb() (quasi-Newton optimization)
 # - lav_optim_gn(): Gauss-Newton optimization
 # - lav_optim_noniter(): non-iterative procedures
-# - lav_mvnorm_cluster_em_h0: EM for multilevel models
+# - lav_mvn_cl_em_h0: EM for multilevel models
 lavaan:::lav_verbose(TRUE) # be verbose
-x <- try(lavaan:::lav_model_estimate(lavmodel        = lavmodel,
+x <- try(lavaan:::lav_model_est(lavmodel        = lavmodel,
                             lavpartable     = lavpartable,
                             lavsamplestats  = lavsamplestats,
                             lavdata         = lavdata,
@@ -195,9 +195,9 @@ lavvcov <- list(se = lavoptions$se, information = lavoptions$information,
                 vcov = VCOV)
 
 # store standard errors in parameter table
-lavpartable$se <- lavaan:::lav_model_vcov_se(lavmodel = lavmodel,
+lavpartable$se <- lavaan::lav_model_vcov_se(lavmodel = lavmodel,
                                     lavpartable = lavpartable,
-                                    VCOV = VCOV)
+                                    vcov = VCOV)
 
 # 14. compute global test statistic (chi-square)
 # trivial for standard test (=N * F_ML)
@@ -209,7 +209,7 @@ TEST <- lavaan:::lav_model_test(lavmodel            = lavmodel,
                        lavh1               = lavh1,
                        lavoptions          = lavoptions,
                        x                   = x,
-                       VCOV                = VCOV,
+                       vcov_1              = VCOV,
                        lavdata             = lavdata,
                        lavcache            = lavcache,
                        lavloglik           = lavloglik)
@@ -319,7 +319,7 @@ fit@version
 fit@call
 
 # 3. timings of several substeps
-unlist(fit@timing)
+# unlist(fit@timing)
 
 # 4. options used for this object
 unlist(fit@Options)
@@ -360,7 +360,7 @@ fit@Model@m.free.idx # parameter index in model matrix
 # 12. boot (list)
 # only used if bootstrapping was used
 fitb <- sem(model = 'f =~ x1 + x2 + x3 + x4', data = HolzingerSwineford1939,
-            se = "bootstrap", bootstrap = 100L, verbose = TRUE)
+            se = "bootstrap", bootstrap = 100L, iseed = 1234, verbose = TRUE)
 head(fitb@boot$coef)
 
 # 13. optim -- info about (iterative) optimization process
@@ -474,7 +474,7 @@ fit@baseline$test$standard
         GLIST <- lav_model_x2glist(lavmodel, x = x)
 
         fx <- lav_model_objective(lavmodel       = lavmodel,
-                                  GLIST          = GLIST,
+                                  glist          = GLIST,
                                   lavsamplestats = lavsamplestats,
                                   lavdata        = lavdata,
                                   lavcache       = lavcache,
@@ -515,14 +515,3 @@ fit@baseline$test$standard
 #    eg lav_model_objective_gls() or lav_model_objective_ml() # see lav_objective.R
 # 3) if multiple groups, combine the values using group weights
 # 4) return value (fx)
-
-
-
-
-
-
-
-
-
-
-

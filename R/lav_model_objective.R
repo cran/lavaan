@@ -1,12 +1,12 @@
 # model objective
 
 lav_model_objective <- function(lavmodel = NULL,
-                                GLIST = NULL,
+                                glist = NULL,
                                 lavsamplestats = NULL,
                                 lavdata = NULL,
                                 lavcache = NULL) {
   # state or final?
-  if (is.null(GLIST)) GLIST <- lavmodel@GLIST
+  if (is.null(glist)) glist <- lavmodel@GLIST
 
   # shortcut for data.type == "none" or estimator == "none"
   if (lavmodel@estimator == "none" || length(lavsamplestats@cov) == 0L) {
@@ -15,55 +15,81 @@ lav_model_objective <- function(lavmodel = NULL,
     return(fx)
   }
 
+  # random slopes: if the rs cache is missing (unusual call path),
+  # rebuild it from the raw data
+  if ((length(lavmodel@rv.ov) > 0L || length(lavmodel@rv.lv) > 0L) &&
+      (is.null(lavcache) || is.null(lavcache[[1]]$rs))) {
+    if (is.null(lavcache)) {
+      lavcache <- vector("list", length = lavdata@ngroups)
+    }
+    for (g in seq_len(lavdata@ngroups)) {
+      rs_info <- lav_mvn_cl_rs_info(lavmodel = lavmodel,
+                                    lavdata = lavdata)
+      rs_stats <- lav_mvn_cl_rs_stats(
+        y1 = lavdata@X[[g]], lp = lavdata@Lp[[g]], rs_info = rs_info
+      )
+      lavcache[[g]]$rs <- list(info = rs_info, stats = rs_stats)
+    }
+  }
+
   meanstructure <- lavmodel@meanstructure
   estimator <- lavmodel@estimator
   categorical <- lavmodel@categorical
   correlation <- lavmodel@correlation
-  group.w.free <- lavmodel@group.w.free
+  group_w_free <- lavmodel@group.w.free
   # fixed.x <- lavmodel@fixed.x
-  conditional.x <- lavmodel@conditional.x
-  num.idx <- lavmodel@num.idx
-  th.idx <- lavmodel@th.idx
-  estimator.args <- lavmodel@estimator.args
+  conditional_x <- lavmodel@conditional.x
+  num_idx <- lavmodel@num.idx
+  th_idx <- lavmodel@th.idx
+  estimator_args <- lavmodel@estimator.args
+
+  # partial correlation structure (GLS): a subset of the observed variables
+  # is standardized to unit variance. The objective is then the canonical
+  # GLS quadratic form in the partial moment space (consistent with the
+  # analytic gradient), not the closed-form Bentler-Savalei expression.
+  partial_cor <- correlation && any(lengths(num_idx) > 0L)
 
   # do we need WLS.est?
-  if (estimator %in% c("ULS", "WLS", "DWLS", "NTRLS", "DLS")) {
-    lavimplied <- lav_model_implied(lavmodel, GLIST = GLIST)
+  if (estimator %in% c("ULS", "WLS", "DWLS", "NTRLS", "DLS") ||
+      (estimator == "GLS" &&
+        (partial_cor || conditional_x || group_w_free))) {
+    lavimplied <- lav_model_implied(lavmodel, glist = glist)
     # check for COV with negative diagonal elements?
-    for (g in 1:lavsamplestats@ngroups) {
-      COV <- if (lavmodel@conditional.x) {
+    # (note: all blocks, not groups -- multilevel has 2 blocks per group)
+    for (g in seq_len(lavmodel@nblocks)) {
+      cov_1 <- if (lavmodel@conditional.x) {
         lavimplied$res.cov[[g]]
       } else {
         lavimplied$cov[[g]]
       }
-      dCOV <- diag(COV)
-      if (anyNA(COV) || any(dCOV < 0)) {
+      d_cov <- diag(cov_1)
+      if (anyNA(cov_1) || any(d_cov < 0)) {
         # return NA
         fx <- as.numeric(NA)
         attr(fx, "fx.group") <- rep(as.numeric(NA), lavsamplestats@ngroups)
         return(fx)
       }
     }
-    WLS.est <- lav_model_wls_est(
-      lavmodel = lavmodel, GLIST = GLIST,
+    wls_est <- lav_model_wls_est(
+      lavmodel = lavmodel, glist = glist,
       lavimplied = lavimplied
     ) # ,
     # cov.x = lavsamplestats@cov.x)
     if (estimator == "NTRLS") {
-      Sigma.hat <- lav_model_sigma(
-        lavmodel = lavmodel, GLIST = GLIST,
+      sigma_hat <- lav_model_sigma(
+        lavmodel = lavmodel, glist = glist,
         extra = TRUE
       )
-      Mu.hat <- lav_model_mu(lavmodel = lavmodel, GLIST = GLIST)
+      mu_hat <- lav_model_mu(lavmodel = lavmodel, glist = glist)
     }
-    if (estimator == "DLS" && estimator.args$dls.GammaNT == "model") {
-      Sigma.hat <- lav_model_sigma(
-        lavmodel = lavmodel, GLIST = GLIST,
+    if (estimator == "DLS" && estimator_args$dls.GammaNT == "model") {
+      sigma_hat <- lav_model_sigma(
+        lavmodel = lavmodel, glist = glist,
         extra = FALSE
       )
-      Mu.hat <- lav_model_mu(lavmodel = lavmodel, GLIST = GLIST)
+      mu_hat <- lav_model_mu(lavmodel = lavmodel, glist = glist)
     }
-    if (lav_debug()) print(WLS.est)
+    if (lav_debug()) print(wls_est)
   } else if (estimator %in% c("ML", "GLS", "PML", "FML", "REML", "catML") &&
     lavdata@nlevels == 1L) {
     # compute moments for all groups
@@ -72,8 +98,8 @@ lav_model_objective <- function(lavmodel = NULL,
     #                     GLIST = GLIST, lavsamplestats = lavsamplestats,
     #                     extra = (estimator %in% c("ML", "REML","NTRLS")))
     # } else {
-    Sigma.hat <- lav_model_sigma(
-      lavmodel = lavmodel, GLIST = GLIST,
+    sigma_hat <- lav_model_sigma(
+      lavmodel = lavmodel, glist = glist,
       extra = (estimator %in% c(
         "ML", "REML",
         "NTRLS", "catML"
@@ -88,78 +114,89 @@ lav_model_objective <- function(lavmodel = NULL,
     # ridge?
     if (lavsamplestats@ridge > 0.0) {
       for (g in 1:lavsamplestats@ngroups) {
-        diag(Sigma.hat[[g]]) <- diag(Sigma.hat[[g]]) +
+        diag(sigma_hat[[g]]) <- diag(sigma_hat[[g]]) +
           lavsamplestats@ridge
       }
     }
-    if (lav_debug()) print(Sigma.hat)
+    if (lav_debug()) print(sigma_hat)
 
     if (meanstructure) {
       # if(conditional.x) {
       #    Mu.hat <- lav_model_cond2joint_mu(lavmodel = lavmodel, GLIST = GLIST,
       #                           lavsamplestats = lavsamplestats)
       # } else {
-      Mu.hat <- lav_model_mu(lavmodel = lavmodel, GLIST = GLIST)
+      mu_hat <- lav_model_mu(lavmodel = lavmodel, glist = glist)
       # }
     }
 
     if (categorical) {
-      TH <- lav_model_th(lavmodel = lavmodel, GLIST = GLIST)
+      th <- lav_model_th(lavmodel = lavmodel, glist = glist)
     }
 
-    if (conditional.x) {
-      PI <- lav_model_pi(lavmodel = lavmodel, GLIST = GLIST)
+    if (conditional_x) {
+      pi0 <- lav_model_pi(lavmodel = lavmodel, glist = glist)
     }
 
-    if (group.w.free) {
-      GW <- lav_model_gw(lavmodel = lavmodel, GLIST = GLIST)
+    if (group_w_free) {
+      gw <- lav_model_gw(lavmodel = lavmodel, glist = glist)
     }
   } else if (estimator == "MML") {
-    TH <- lav_model_th(lavmodel = lavmodel, GLIST = GLIST)
-    THETA <- lav_model_theta(lavmodel = lavmodel, GLIST = GLIST)
-    GW <- lav_model_gw(lavmodel = lavmodel, GLIST = GLIST)
+    th <- lav_model_th(lavmodel = lavmodel, glist = glist)
+    mm_theta <- lav_model_theta(lavmodel = lavmodel, glist = glist)
+    gw <- lav_model_gw(lavmodel = lavmodel, glist = glist)
   }
 
   fx <- 0.0
-  fx.group <- numeric(lavsamplestats@ngroups)
-  logl.group <- rep(as.numeric(NA), lavsamplestats@ngroups)
+  fx_group <- numeric(lavsamplestats@ngroups)
+  logl_group <- rep(as.numeric(NA), lavsamplestats@ngroups)
 
   for (g in 1:lavsamplestats@ngroups) {
     # incomplete data and fiml?
     if (lavsamplestats@missing.flag && estimator != "Bayes") {
       if (estimator == "ML" && lavdata@nlevels == 1L) {
         # FIML
-        if (!attr(Sigma.hat[[g]], "po")) {
+        if (!attr(sigma_hat[[g]], "po")) {
           fx <- as.numeric(Inf)
           attr(fx, "fx.group") <- rep(as.numeric(Inf), lavsamplestats@ngroups)
           return(fx)
         }
         # check if h1 is defined (eg zero coverage)
         if (is.null(lavsamplestats@missing.h1[[g]]$h1)) {
-          #this.h1 <- lav_mvnorm_missing_loglik_samplestats(
+          #this.h1 <- lav_mvn_mi_loglik_samp(
           #  Yp = lavsamplestats@missing[[g]],
           #  Mu = Mu.hat[[g]], Sigma = Sigma.hat[[g]],
           #  log2pi = FALSE, minus.two = TRUE) / lavsamplestats@nobs[[g]]
           #this.h1 <- this.h1 * 0.9999999 # avoid perfect fit
-          this.h1 <- NULL #for now
+          this_h1 <- NULL #for now
         } else {
-          this.h1 <- lavsamplestats@missing.h1[[g]]$h1
+          this_h1 <- lavsamplestats@missing.h1[[g]]$h1
         }
-        group.fx <- lav_model_objective_fiml(
-          Sigma.hat = Sigma.hat[[g]],
-          Mu.hat = Mu.hat[[g]],
-          Yp = lavsamplestats@missing[[g]],
-          h1 = this.h1, N = lavsamplestats@nobs[[g]]
-        )
+        if (conditional_x) {
+          group_fx <- lav_model_objective_fiml_res(
+            sigma_hat = sigma_hat[[g]],
+            mu_hat = mu_hat[[g]],
+            pi0 = pi0[[g]],
+            yp = lavsamplestats@missing[[g]],
+            h1 = this_h1, n = lavsamplestats@nobs[[g]]
+          )
+        } else {
+          group_fx <- lav_model_objective_fiml(
+            sigma_hat = sigma_hat[[g]],
+            mu_hat = mu_hat[[g]],
+            yp = lavsamplestats@missing[[g]],
+            h1 = this_h1, n = lavsamplestats@nobs[[g]]
+          )
+        }
       } else if (estimator == "ML" && lavdata@nlevels > 1L) {
         # FIML twolevel
-        group.fx <- lav_model_objective_2l(
+        group_fx <- lav_model_objective_2l(
           lavmodel = lavmodel,
-          GLIST = GLIST,
-          Y1 = lavdata@X[[g]],
-          Lp = lavdata@Lp[[g]],
-          Mp = lavdata@Mp[[g]],
+          glist = glist,
+          y1 = lavdata@X[[g]],
+          lp = lavdata@Lp[[g]],
+          mp = lavdata@Mp[[g]],
           lavsamplestats = lavsamplestats,
+          lavcache_group = if (is.null(lavcache)) NULL else lavcache[[g]],
           group = g
         )
       } else {
@@ -176,33 +213,34 @@ lav_model_objective <- function(lavmodel = NULL,
           lav_msg_stop(gettext("multilevel data not supported for estimator"),
                        estimator)
           }
-        group.fx <- lav_model_objective_2l(
+        group_fx <- lav_model_objective_2l(
           lavmodel = lavmodel,
-          GLIST = GLIST,
-          Lp = lavdata@Lp[[g]],
-          Mp = NULL, # complete data
+          glist = glist,
+          lp = lavdata@Lp[[g]],
+          mp = NULL, # complete data
           lavsamplestats = lavsamplestats,
+          lavcache_group = if (is.null(lavcache)) NULL else lavcache[[g]],
           group = g
         )
-      } else if (conditional.x) {
-        group.fx <- lav_model_objective_ml_res(
-          Sigma.hat        = Sigma.hat[[g]],
-          Mu.hat           = Mu.hat[[g]],
-          PI               = PI[[g]],
-          res.cov          = lavsamplestats@res.cov[[g]],
-          res.int          = lavsamplestats@res.int[[g]],
-          res.slopes       = lavsamplestats@res.slopes[[g]],
-          res.cov.log.det  = lavsamplestats@res.cov.log.det[[g]],
-          cov.x            = lavsamplestats@cov.x[[g]],
-          mean.x           = lavsamplestats@mean.x[[g]]
+      } else if (conditional_x) {
+        group_fx <- lav_model_objective_ml_res(
+          sigma_hat        = sigma_hat[[g]],
+          mu_hat           = mu_hat[[g]],
+          pi0              = pi0[[g]],
+          res_cov          = lavsamplestats@res.cov[[g]],
+          res_int          = lavsamplestats@res.int[[g]],
+          res_slopes       = lavsamplestats@res.slopes[[g]],
+          res_cov_log_det  = lavsamplestats@res.cov.log.det[[g]],
+          cov_x            = lavsamplestats@cov.x[[g]],
+          mean_x           = lavsamplestats@mean.x[[g]]
         )
       } else {
-        group.fx <- lav_model_objective_ml(
-          Sigma.hat        = Sigma.hat[[g]],
-          Mu.hat           = Mu.hat[[g]],
-          data.cov         = lavsamplestats@cov[[g]],
-          data.mean        = lavsamplestats@mean[[g]],
-          data.cov.log.det = lavsamplestats@cov.log.det[[g]],
+        group_fx <- lav_model_objective_ml(
+          sigma_hat        = sigma_hat[[g]],
+          mu_hat           = mu_hat[[g]],
+          data_cov         = lavsamplestats@cov[[g]],
+          data_mean        = lavsamplestats@mean[[g]],
+          data_cov_log_det = lavsamplestats@cov.log.det[[g]],
           meanstructure    = meanstructure
         )
       }
@@ -210,72 +248,85 @@ lav_model_objective <- function(lavmodel = NULL,
 
       ### GLS #### (0.6-10: not using WLS function any longer)
     } else if (estimator == "GLS") {
-      group.fx <- lav_model_objective_gls(
-        Sigma.hat        = Sigma.hat[[g]],
-        Mu.hat           = Mu.hat[[g]],
-        data.cov         = lavsamplestats@cov[[g]],
-        data.cov.inv     = lavsamplestats@icov[[g]],
-        data.mean        = lavsamplestats@mean[[g]],
-        meanstructure    = meanstructure,
-		correlation      = correlation
-      )
+      if (partial_cor || conditional_x || group_w_free) {
+        # canonical GLS quadratic form; needed when the trace shortcut
+        # below does not apply:
+        # - partial_cor: partial moment space
+        # - conditional.x: residual moment space (WLS.obs/WLS.V are in
+        #   the [res.int|res.slopes, vech(res.cov)] metric, while
+        #   sigma_hat/data_cov would mix residual and joint moments)
+        # - group.w.free: the group weight discrepancy must be included
+        group_fx <- lav_model_objective_wls(
+          wls_est = wls_est[[g]],
+          wls_obs = lavsamplestats@WLS.obs[[g]],
+          wls_v = lavsamplestats@WLS.V[[g]]
+        )
+        attr(group_fx, "WLS.est") <- wls_est[[g]]
+      } else {
+        group_fx <- lav_model_objective_gls(
+          sigma_hat        = sigma_hat[[g]],
+          mu_hat           = mu_hat[[g]],
+          data_cov         = lavsamplestats@cov[[g]],
+          data_cov_inv     = lavsamplestats@icov[[g]],
+          data_mean        = lavsamplestats@mean[[g]],
+          meanstructure    = meanstructure,
+          correlation      = correlation
+        )
+      }
     } else if (estimator == "WLS" ||
       estimator == "DLS" ||
       estimator == "NTRLS") {
       # full weight matrix
       if (estimator == "WLS") {
-        WLS.V <- lavsamplestats@WLS.V[[g]]
+        wls_v <- lavsamplestats@WLS.V[[g]]
       } else if (estimator == "DLS") {
-        if (estimator.args$dls.GammaNT == "sample") {
-          WLS.V <- lavsamplestats@WLS.V[[g]]
+        if (estimator_args$dls.GammaNT == "sample") {
+          wls_v <- lavsamplestats@WLS.V[[g]]
         } else {
-          dls.a <- estimator.args$dls.a
-          GammaNT <- lav_samplestats_Gamma_NT(
-            COV            = Sigma.hat[[g]],
-            MEAN           = Mu.hat[[g]],
-            rescale        = FALSE,
-            x.idx          = lavsamplestats@x.idx[[g]],
-            fixed.x        = lavmodel@fixed.x,
-            conditional.x  = lavmodel@conditional.x,
-            meanstructure  = lavmodel@meanstructure,
-            slopestructure = lavmodel@conditional.x
+          wls_v <- lav_dls_wls_v_g(
+            m_cov         = sigma_hat[[g]],
+            m_mean        = mu_hat[[g]],
+            nacov_g       = lavsamplestats@NACOV[[g]],
+            dls_a         = estimator_args$dls.a,
+            x_idx         = lavsamplestats@x.idx[[g]],
+            fixed_x       = lavmodel@fixed.x,
+            conditional_x = lavmodel@conditional.x,
+            meanstructure = lavmodel@meanstructure
           )
-          W.DLS <- (1 - dls.a) * lavsamplestats@NACOV[[g]] + dls.a * GammaNT
-          WLS.V <- lav_matrix_symmetric_inverse(W.DLS)
         }
       } else if (estimator == "NTRLS") {
-        # WLS.V <- lav_samplestats_Gamma_inverse_NT(
-        #             ICOV = attr(Sigma.hat[[g]],"inv")[,,drop=FALSE],
-        #             COV            = Sigma.hat[[g]][,,drop=FALSE],
-        #             MEAN           = Mu.hat[[g]],
-        #             x.idx          = c(10000,10001), ### FIXME!!!!
-        #             fixed.x        = fixed.x,
-        #             conditional.x  = conditional.x,
+        # WLS.V <- lav_samp_gamma_inverse_nt(
+        #             m_icov = attr(Sigma.hat[[g]],"inv")[,,drop=FALSE],
+        #             m_cov            = Sigma.hat[[g]][,,drop=FALSE],
+        #             m_mean           = Mu.hat[[g]],
+        #             x_idx          = c(10000,10001), ### FIXME!!!!
+        #             fixed_x        = fixed.x,
+        #             conditional_x  = conditional.x,
         #             meanstructure  = meanstructure,
         #             slopestructure = conditional.x)
-        WLS.V <- lav_mvnorm_information_expected(
-          Sigma = Sigma.hat[[g]],
-          x.idx = lavsamplestats@x.idx[[g]],
+        wls_v <- lav_mvn_info_expected(
+          sigma_1 = sigma_hat[[g]],
+          x_idx = lavsamplestats@x.idx[[g]],
           meanstructure = lavmodel@meanstructure
         )
         # DEBUG!!!!
         # WLS.V <- 2*WLS.V
       }
 
-      group.fx <- lav_model_objective_wls(
-        WLS.est = WLS.est[[g]],
-        WLS.obs = lavsamplestats@WLS.obs[[g]],
-        WLS.V = WLS.V
+      group_fx <- lav_model_objective_wls(
+        wls_est = wls_est[[g]],
+        wls_obs = lavsamplestats@WLS.obs[[g]],
+        wls_v = wls_v
       )
-      attr(group.fx, "WLS.est") <- WLS.est[[g]]
+      attr(group_fx, "WLS.est") <- wls_est[[g]]
     } else if (estimator == "DWLS" || estimator == "ULS") {
       # diagonal weight matrix
-      group.fx <- lav_model_objective_dwls(
-        WLS.est = WLS.est[[g]],
-        WLS.obs = lavsamplestats@WLS.obs[[g]],
-        WLS.VD = lavsamplestats@WLS.VD[[g]]
+      group_fx <- lav_model_objective_dwls(
+        wls_est = wls_est[[g]],
+        wls_obs = lavsamplestats@WLS.obs[[g]],
+        wls_vd = lavsamplestats@WLS.VD[[g]]
       )
-      attr(group.fx, "WLS.est") <- WLS.est[[g]]
+      attr(group_fx, "WLS.est") <- wls_est[[g]]
     } else if (estimator == "PML") {
       # Pairwise maximum likelihood
       if (lavdata@nlevels > 1L) {
@@ -284,69 +335,69 @@ lav_model_objective <- function(lavmodel = NULL,
         #                             Lp             = lavdata@Lp[[g]],
         #                             lavsamplestats = lavsamplestats,
         #                             group          = g)
-        group.fx <- 0 # for now
-        attr(group.fx, "logl") <- 0
-      } else if (conditional.x) {
-        group.fx <- lav_model_objective_pml(
-          Sigma.hat = Sigma.hat[[g]],
-          Mu.hat = Mu.hat[[g]],
-          TH = TH[[g]],
-          PI = PI[[g]],
-          th.idx = th.idx[[g]],
-          num.idx = num.idx[[g]],
-          X = lavdata@X[[g]],
-          eXo = lavdata@eXo[[g]],
+        group_fx <- 0 # for now
+        attr(group_fx, "logl") <- 0
+      } else if (conditional_x) {
+        group_fx <- lav_model_objective_pml(
+          sigma_hat = sigma_hat[[g]],
+          mu_hat = mu_hat[[g]],
+          th = th[[g]],
+          pi0 = pi0[[g]],
+          th_idx = th_idx[[g]],
+          num_idx = num_idx[[g]],
+          x = lavdata@X[[g]],
+          exo = lavdata@eXo[[g]],
           wt = lavdata@weights[[g]],
           lavcache = lavcache[[g]],
           missing = lavdata@missing
         )
       } else {
-        group.fx <- lav_model_objective_pml(
-          Sigma.hat = Sigma.hat[[g]],
-          Mu.hat = Mu.hat[[g]],
-          TH = TH[[g]],
-          PI = NULL,
-          th.idx = th.idx[[g]],
-          num.idx = num.idx[[g]],
-          X = lavdata@X[[g]],
-          eXo = NULL,
+        group_fx <- lav_model_objective_pml(
+          sigma_hat = sigma_hat[[g]],
+          mu_hat = mu_hat[[g]],
+          th = th[[g]],
+          pi0 = NULL,
+          th_idx = th_idx[[g]],
+          num_idx = num_idx[[g]],
+          x = lavdata@X[[g]],
+          exo = NULL,
           wt = lavdata@weights[[g]],
           lavcache = lavcache[[g]],
           missing = lavdata@missing
         )
       }
-      logl.group[g] <- attr(group.fx, "logl")
+      logl_group[g] <- attr(group_fx, "logl")
     } else if (estimator == "FML") {
       # Full maximum likelihood (underlying multivariate normal)
-      group.fx <- lav_model_objective_fml(
-        Sigma.hat = Sigma.hat[[g]],
-        TH = TH[[g]],
-        th.idx = th.idx[[g]],
-        num.idx = num.idx[[g]],
-        X = lavdata@X[[g]],
+      group_fx <- lav_model_objective_fml(
+        sigma_hat = sigma_hat[[g]],
+        th = th[[g]],
+        th_idx = th_idx[[g]],
+        num_idx = num_idx[[g]],
+        x = lavdata@X[[g]],
         lavcache = lavcache[[g]]
       )
     } else if (estimator == "MML") {
       # marginal maximum likelihood
-      group.fx <- lav_model_objective_mml(
+      group_fx <- lav_model_objective_mml(
         lavmodel = lavmodel,
-        GLIST = GLIST,
-        THETA = THETA[[g]],
-        TH = TH[[g]],
+        glist = glist,
+        mm_theta = mm_theta[[g]],
+        th = th[[g]],
         group = g,
         lavdata = lavdata,
-        sample.mean = lavsamplestats@mean[[g]],
-        sample.mean.x = lavsamplestats@mean.x[[g]],
+        sample_mean = lavsamplestats@mean[[g]],
+        sample_mean_x = lavsamplestats@mean.x[[g]],
         lavcache = lavcache
       )
     } else if (estimator == "REML") {
       # restricted/residual maximum likelihood
-      group.fx <- lav_model_objective_reml(
-        Sigma.hat = Sigma.hat[[g]],
-        Mu.hat = Mu.hat[[g]],
-        data.cov = lavsamplestats@cov[[g]],
-        data.mean = lavsamplestats@mean[[g]],
-        data.cov.log.det = lavsamplestats@cov.log.det[[g]],
+      group_fx <- lav_model_objective_reml(
+        sigma_hat = sigma_hat[[g]],
+        mu_hat = mu_hat[[g]],
+        data_cov = lavsamplestats@cov[[g]],
+        data_mean = lavsamplestats@mean[[g]],
+        data_cov_log_det = lavsamplestats@cov.log.det[[g]],
         meanstructure = meanstructure,
         group = g,
         lavmodel = lavmodel,
@@ -359,22 +410,24 @@ lav_model_objective <- function(lavmodel = NULL,
 
     if (estimator %in% c("ML", "REML", "NTRLS", "catML")) {
       if (lavdata@nlevels == 1L) {
-        group.fx <- 0.5 * group.fx ## FIXME
+        group_fx <- 0.5 * group_fx ## FIXME
       }
     } else if (estimator == "PML" || estimator == "FML" ||
       estimator == "MML") {
       # do nothing
     } else if (estimator == "DLS") {
-      if (estimator.args$dls.FtimesNminus1) {
-        group.fx <- 0.5 * (lavsamplestats@nobs[[g]] - 1) / lavsamplestats@nobs[[g]] * group.fx
+      if (estimator_args$dls.FtimesNminus1) {
+        group_fx <- 0.5 * (lavsamplestats@nobs[[g]] - 1) /
+            lavsamplestats@nobs[[g]] * group_fx
       } else {
-        group.fx <- 0.5 * group.fx
+        group_fx <- 0.5 * group_fx
       }
     } else {
-      group.fx <- 0.5 * (lavsamplestats@nobs[[g]] - 1) / lavsamplestats@nobs[[g]] * group.fx
+      group_fx <- 0.5 * (lavsamplestats@nobs[[g]] - 1) /
+          lavsamplestats@nobs[[g]] * group_fx
     }
 
-    fx.group[g] <- group.fx
+    fx_group[g] <- group_fx
   } # g
 
   if (lavsamplestats@ngroups > 1) {
@@ -388,21 +441,22 @@ lav_model_objective <- function(lavmodel = NULL,
     # } else {
     if (estimator == "PML") {
       # no weighting needed! (since N_g is part of the logl per group)
-      fx <- sum(fx.group)
-	} else if(lavdata@nlevels > 1L) {
-	  # no weighting needed! (implicit in obj, which is based on loglik)
-	  fx <- sum(fx.group)
+      fx <- sum(fx_group)
+  } else if (lavdata@nlevels > 1L &&
+    !(estimator %in% c("WLS", "DWLS", "ULS"))) {
+    # no weighting needed! (implicit in obj, which is based on loglik)
+    fx <- sum(fx_group)
     } else {
       nobs <- unlist(lavsamplestats@nobs)
       # }
-      fx <- weighted.mean(fx.group, w = nobs)
+      fx <- weighted.mean(fx_group, w = nobs)
     }
   } else { # single group
-    fx <- fx.group[1]
+    fx <- fx_group[1]
   }
 
   # penalty for group.w + ML
-  if (group.w.free && estimator %in% c(
+  if (group_w_free && estimator %in% c(
     "ML", "MML", "FML", "PML",
     "REML", "catML"
   )) {
@@ -418,28 +472,28 @@ lav_model_objective <- function(lavmodel = NULL,
     # }
 
     # poisson kernel
-    obs.freq <- unlist(lavsamplestats@group.w) * lavsamplestats@ntotal
-    est.freq <- exp(unlist(GW))
-    fx.w <- -1 * sum(obs.freq * log(est.freq) - est.freq)
+    obs_freq <- unlist(lavsamplestats@group.w) * lavsamplestats@ntotal
+    est_freq <- exp(unlist(gw))
+    fx_w <- -1 * sum(obs_freq * log(est_freq) - est_freq)
     # divide by N (to be consistent with the rest of lavaan)
-    fx.w <- fx.w / lavsamplestats@ntotal
+    fx_w <- fx_w / lavsamplestats@ntotal
 
-    fx.sat <- sum(obs.freq * log(obs.freq) - obs.freq)
-    fx.sat <- fx.sat / lavsamplestats@ntotal
+    fx_sat <- sum(ifelse(obs_freq > 0, obs_freq * log(obs_freq), 0) - obs_freq)
+    fx_sat <- fx_sat / lavsamplestats@ntotal
 
     # saturated - poisson
     # fx.w <- sum(obs.freq * log(obs.freq/est.freq))
     # does not work without constraints? --> need lagrange multiplier
 
-    fx <- fx + (fx.w + fx.sat)
+    fx <- fx + (fx_w + fx_sat)
   }
 
-  fx.value <- as.numeric(fx)
+  fx_value <- as.numeric(fx)
 
-  attr(fx, "fx.group") <- fx.group
+  attr(fx, "fx.group") <- fx_group
   if (estimator == "PML") {
-    attr(fx, "logl.group") <- logl.group
-    attr(fx, "fx.pml") <- fx.value
+    attr(fx, "logl.group") <- logl_group
+    attr(fx, "fx.pml") <- fx_value
   }
 
   fx

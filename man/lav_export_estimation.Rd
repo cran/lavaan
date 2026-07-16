@@ -12,9 +12,9 @@ lav_export_estimation(lavaan_model)
 \value{
 List with:
 \itemize{
-  \item get_coef - When working with equality constraints, lavaan internally
-  uses some transformations. get_coef is a functions that recreates the coef
-  function for the parameters. 
+  \item get_coef - When equality constraints are present, lavaan applies
+  internal transformations. get_coef is a function that reconstructs the
+  output of the coef function for the parameters.
   \item starting_values - starting_values to be used in the optimization
   \item objective_function - objective function, expecting the current parameter
   values and the lavaan model
@@ -26,7 +26,7 @@ List with:
 }
 \description{
 lavaan provides a range of optimization methods with the optim.method argument
-(nlminb, BFGS, L-BFGS-B, GN, and nlminb.constr). `lav_export_estimation` 
+(nlminb, BFGS, L-BFGS-B, GN, and nlminb_constr). `lav_export_estimation` 
 allows exporting objects and functions necessary to pass a lavaan model into
 any optimizer that takes a combination of (1) starting values, (2) fit-function,
 (3) gradient-function, and (4) upper and lower bounds. This allows testing new

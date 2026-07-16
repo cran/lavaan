@@ -1,17 +1,18 @@
-lav_lavaan_step02_options <- function(slotOptions = NULL, # nolint
-                                      slotData = NULL, # nolint
-                                      flat.model = NULL,
+lav_step02_options <- function(slot_options = NULL,
+                                      slot_data = NULL,
+                                      flat_model = NULL,
                                       ordered = NULL,
-                                      sample.cov = NULL,
-                                      sample.mean = NULL,
-                                      sample.th = NULL,
-                                      sample.nobs = NULL,
-                                      ov.names.l = NULL,
-                                      sampling.weights = NULL,
+                                      ordered_orig = NULL,
+                                      sample_cov = NULL,
+                                      sample_mean = NULL,
+                                      sample_th = NULL,
+                                      sample_nobs = NULL,
+                                      ov_names_l = NULL,
+                                      sampling_weights = NULL,
                                       constraints = NULL,
                                       group = NULL,
-                                      ov.names.x = NULL,
-                                      ov.names.y = NULL,
+                                      ov_names_x = NULL,
+                                      ov_names_y = NULL,
                                       dotdotdot = NULL,
                                       cluster = NULL,
                                       data = NULL) {
@@ -19,20 +20,20 @@ lav_lavaan_step02_options <- function(slotOptions = NULL, # nolint
   # #  2. lavoptions  # #
   # # # # # # # # # # # #
 
-  # if slotOptions not NULL
+  # if slot_options not NULL
   #   copy to lavoptions and modify categorical/clustered/multilevel
   #     inserting a "." in the first position
   #   if necessary, overwrite with values in dotdotdot and issue a warning
   #   check if all names in dotdotdot are possible options, if not *** error ***
   #   create complete option list (lav_options_default) and substitute values
   #     given in dotdotdot
-  #   if data, slotData and sample.cov NULL: opt$bounds = FALSE
-  #   if slotData$data.type != "full" or (slotData and data = NULL):
+  #   if data, slot_data and sample_cov NULL: opt$bounds = FALSE
+  #   if slot_data$data.type != "full" or (slot_data and data = NULL):
   #     opt$missing = "listwise"
   #   set categorical mode ON if
   #     - an operator "|" (threshold) was used
   #     - data not NULL and one or more elements in ordered parameter
-  #     - sample.th provided
+  #     - sample_th provided
   #     - at least one of the non-exogenous observed variables is "ordered"
   #       (ordered factor in R)
   #   if opt$estimator == "catml": set categorical mode OFF
@@ -47,7 +48,7 @@ lav_lavaan_step02_options <- function(slotOptions = NULL, # nolint
   #     set opt$estimator to "MLR"
   #   if constraints present and estimator == "ML", set opt$information to
   #     c("observed", "observed")
-  #   if there is an operator "~1" in flat.model and sample.mean not NULL,
+  #   if there is an operator "~1" in flat_model and sample_mean not NULL,
   #     set opt$meanstructure TRUE
   #   if there are no exogenous variables but conditional.x explicitly
   #     requested: ** warning **
@@ -56,8 +57,8 @@ lav_lavaan_step02_options <- function(slotOptions = NULL, # nolint
   #     set opt$fixed.x to FALSE
   #   if allow.empty.cell and estimator not Bayes, issue a warning
 
-  if (!is.null(slotOptions)) {
-    lavoptions <- slotOptions
+  if (!is.null(slot_options)) {
+    lavoptions <- slot_options
 
     # backwards compatibility
     if (!is.null(lavoptions$categorical)) {
@@ -76,13 +77,13 @@ lav_lavaan_step02_options <- function(slotOptions = NULL, # nolint
     # but what if other 'options' are given anyway (eg 'start = ')?
     # give a warning!
     if (length(dotdotdot) > 0L) {
-      dot.names <- names(dotdotdot)
-      op.idx <- which(dot.names %in% names(slotOptions))
+      dot_names <- names(dotdotdot)
+      op_idx <- which(dot_names %in% names(slot_options))
       lav_msg_warn(gettext(
-        "the following argument(s) override(s) the options in slotOptions:"),
-        paste(dot.names[op.idx], collapse = " ")
+        "the following argument(s) override(s) the options in slot_options:"),
+        paste(dot_names[op_idx], collapse = " ")
       )
-      lavoptions[dot.names[op.idx]] <- dotdotdot[op.idx]
+      lavoptions[dot_names[op_idx]] <- dotdotdot[op_idx]
     }
   } else {
     if (lav_verbose()) {
@@ -93,99 +94,163 @@ lav_lavaan_step02_options <- function(slotOptions = NULL, # nolint
     opt <- lav_options_default()
 
     # catch unknown options
-    ok.names <- names(opt)
-    dot.names <- names(dotdotdot)
-    wrong.idx <- which(!dot.names %in% ok.names)
-    if (length(wrong.idx) > 0L) {
+    ok_names <- names(opt)
+    dot_names <- names(dotdotdot)
+    wrong_idx <- which(!dot_names %in% ok_names)
+    if (length(wrong_idx) > 0L) {
       # stop or warning?? stop for now (there could be more)
-      lav_msg_stop(ngettext(length(wrong.idx),
+      lav_msg_stop(ngettext(length(wrong_idx),
         "unknown argument:", "unknown arguments:"),
-        lav_msg_view(dot.names[wrong.idx], "none", FALSE)
+        lav_msg_view(dot_names[wrong_idx], "none", FALSE)
       )
     }
 
     # modifyList
+    if (is.list(dotdotdot$rotation.args)) {
+      dotdotdot$rotation.args <- lav_snake_case(dotdotdot$rotation.args)
+    }
+    if (is.list(dotdotdot$em.args)) {
+      dotdotdot$em.args <- lav_snake_case(dotdotdot$em.args)
+    }
+    if (is.list(dotdotdot$em.h1.args)) {
+      dotdotdot$em.h1.args <- lav_snake_case(dotdotdot$em.h1.args)
+    }
     opt <- modifyList(opt, dotdotdot)
 
+    # extract estimator
+    if (is.list(opt$estimator)) {
+      estimator <- opt$estimator$estimator
+    } else {
+      estimator <- opt$estimator
+    }
+
     # no data?
-    if (is.null(slotData) && is.null(data) && is.null(sample.cov)) {
+    if (is.null(slot_data) && is.null(data) && is.null(sample_cov)) {
       opt$bounds <- FALSE
     }
 
     # only sample moments?
-    if (!is.null(slotData) && !slotData@data.type == "full") {
+    if (!is.null(slot_data) && !slot_data@data.type == "full") {
       opt$missing <- "listwise"
-    } else if (is.null(slotData) && is.null(data)) {
+    } else if (is.null(slot_data) && is.null(data)) {
       opt$missing <- "listwise"
     }
 
     # categorical mode?
     opt$.categorical <- FALSE
-    if (any(flat.model$op == "|")) {
+    if (any(flat_model$op == "|")) {
       opt$.categorical <- TRUE
     } else if (!is.null(data) && length(ordered) > 0L) {
       opt$.categorical <- TRUE
-    } else if (!is.null(sample.th)) {
+    } else if (!is.null(sample_th)) {
       opt$.categorical <- TRUE
     } else if (is.data.frame(data)) {
       # first check if we can find ov.names.y in Data
-      tmp.ov.names.y <- unique(unlist(ov.names.y))
+      tmp_ov_names_y <- unique(unlist(ov_names_y))
       # remove possible interaction terms involving an y term
-      int.idx <- which(grepl(":", tmp.ov.names.y))
-      if (length(int.idx) > 0L) {
-        tmp.ov.names.y <- tmp.ov.names.y[-int.idx]
+      int_idx <- grep(":", tmp_ov_names_y, fixed = TRUE)
+      if (length(int_idx) > 0L) {
+        tmp_ov_names_y <- tmp_ov_names_y[-int_idx]
       }
-      idx.missing <- which(!(tmp.ov.names.y %in% names(data)))
-      if (length(idx.missing)) {
+      idx_missing <- which(!(tmp_ov_names_y %in% names(data)))
+      if (length(idx_missing)) {
         lav_msg_stop(
           gettext("missing observed variables in dataset:"),
-          paste(tmp.ov.names.y[idx.missing], collapse = " ")
+          paste(tmp_ov_names_y[idx_missing], collapse = " ")
         )
       }
-      if (any(sapply(data[, tmp.ov.names.y], inherits, "ordered"))) {
+      if (any(sapply(data[, tmp_ov_names_y], inherits, "ordered"))) {
         opt$.categorical <- TRUE
       }
     }
-    if (tolower(opt$estimator) == "catml") {
+    if (tolower(estimator) == "catml") {
       opt$.categorical <- FALSE
+    }
+
+    # IV estimator: default to two-stage missing-data handling when the data
+    # contain missing values among the modeled variables and the user did not
+    # request a 'missing' option. (opt$missing is still "default" here; it is
+    # resolved to "listwise" later in lav_options_set().) This must happen
+    # before lav_options_set() so the two.stage option cascade (meanstructure,
+    # information, ...) and lavData (no listwise deletion) are set up correctly.
+    if (toupper(estimator) == "IV" && identical(opt$missing, "default") &&
+        !opt$.categorical && is.data.frame(data)) {
+      tmp_ov <- unique(c(unlist(ov_names_y), unlist(ov_names_x)))
+      tmp_ov <- tmp_ov[tmp_ov %in% names(data)]
+      if (length(tmp_ov) > 0L && anyNA(data[, tmp_ov, drop = FALSE])) {
+        opt$missing <- "two.stage"
+      }
+    }
+
+    # check for WLSMV estimator with NULL ordered= argument (new in 0.7-1)
+    # to avoid unintentional use of WLSMV
+    # we do this here, because we need the value of opt$.categorical
+    if (!opt$.categorical && is.null(ordered_orig) && !estimator == "default") {
+      estimator <- toupper(estimator)
+      if (estimator %in% c("WLSM", "WLSMV", "DWLS")) {
+        lav_msg_stop(gettextf(
+        "Estimator %s is typically used with categorical data only. To use it
+         with continuous data, please explicitly set the ordered= argument
+         to FALSE.",
+        dQuote(lav_options_estimatorgroup(estimator))))
+      }
     }
 
     # clustered?
     if (length(cluster) > 0L) {
       opt$.clustered <- TRUE
-      if (opt$.categorical && opt$estimator != "PML") {
-        lav_msg_stop(gettext("categorical + clustered is not supported yet."))
+      # categorical + clustered (single-level): cluster-robust SEs/test via
+      # the cluster-aggregated Gamma in muthen1984() (issue #254). Multilevel
+      # (nlevels > 1) categorical is still unsupported.
+      multilevel <- length(ov_names_l) > 0L && length(ov_names_l[[1]]) > 1L
+      if (opt$.categorical && multilevel &&
+        toupper(estimator) != "PML" &&
+        !lav_options_estimatorgroup(tolower(estimator)) %in%
+          c("WLS", "DWLS", "ULS")) {
+        lav_msg_stop(gettext(
+          "multilevel + categorical data is only supported for the
+          (D)WLS/ULS estimators (e.g., WLSMV) (for now)."))
       }
     } else {
       opt$.clustered <- FALSE
     }
 
     # multilevel?
-    if (length(ov.names.l) > 0L && length(ov.names.l[[1]]) > 1L) {
+    if (length(ov_names_l) > 0L && length(ov_names_l[[1]]) > 1L) {
       opt$.multilevel <- TRUE
     } else {
       opt$.multilevel <- FALSE
     }
 
+    # random slopes (rv() modifier)?
+    opt$.rv <- !is.null(flat_model$rv) && any(nchar(flat_model$rv) > 0L)
+
+    # sampling weights? (internal flag; used when resolving estimator
+    # defaults, e.g. the se/test defaults for continuous ULS)
+    opt$.sampling.weights <- !is.null(sampling_weights)
+
     # sampling weights? force MLR
     # HJ 18/10/23: Except for PML
-    if (!is.null(sampling.weights) && !opt$.categorical &&
-      opt$estimator %in% c("default", "ML", "PML")) {
-      if (opt$se != "none") {
+    # YR 17/06/26: only force se/test if the user did not explicitly
+    #              request a value for them; if the user insists on a
+    #              different se=/test=, we honor that choice
+    if (!is.null(sampling_weights) && !opt$.categorical &&
+      toupper(estimator) %in% c("DEFAULT", "ML", "PML")) {
+      if (opt$se != "none" && is.null(dotdotdot$se)) {
         opt$se <- "robust.huber.white"
       }
-      if (opt$se != "none") {
+      if (opt$se != "none" && is.null(dotdotdot$test)) {
         opt$test <- "yuan.bentler.mplus"
       }
     }
 
     # constraints
-    if (any(nchar(constraints) > 0L) && opt$estimator %in% c("ML")) {
+    if (any(nchar(constraints) > 0L) && toupper(estimator) %in% c("ML")) {
       opt$information <- c("observed", "observed")
     }
 
     # meanstructure
-    if (any(flat.model$op == "~1") || !is.null(sample.mean)) {
+    if (any(flat_model$op == "~1") || !is.null(sample_mean)) {
       opt$meanstructure <- TRUE
     }
     if (!is.null(group) && is.null(dotdotdot$meanstructure)) {
@@ -193,21 +258,21 @@ lav_lavaan_step02_options <- function(slotOptions = NULL, # nolint
     }
 
     # conditional.x
-    if ((is.list(ov.names.x) &&
-      sum(sapply(ov.names.x, FUN = length)) == 0L) ||
-      (is.character(ov.names.x) && length(ov.names.x) == 0L)) {
+    if ((is.list(ov_names_x) &&
+      sum(sapply(ov_names_x, FUN = length)) == 0L) ||
+      (is.character(ov_names_x) && length(ov_names_x) == 0L)) {
       # if explicitly set to TRUE, give warning
       if (is.logical(dotdotdot$conditional.x) && dotdotdot$conditional.x) {
-        lav_msg_warn(
-          gettext("no exogenous covariates; conditional.x will be set to FALSE"))
+        lav_msg_warn(gettext(
+          "no exogenous covariates; conditional.x will be set to FALSE"))
       }
       opt$conditional.x <- FALSE
     }
 
     # fixed.x
-    if ((is.list(ov.names.x) &&
-      sum(sapply(ov.names.x, FUN = length)) == 0L) ||
-      (is.character(ov.names.x) && length(ov.names.x) == 0L)) {
+    if ((is.list(ov_names_x) &&
+      sum(sapply(ov_names_x, FUN = length)) == 0L) ||
+      (is.character(ov_names_x) && length(ov_names_x) == 0L)) {
       # if explicitly set to TRUE, give warning
       if (is.logical(dotdotdot$fixed.x) && dotdotdot$fixed.x) {
         # ok, we respect this: keep fixed.x = TRUE
@@ -217,16 +282,32 @@ lav_lavaan_step02_options <- function(slotOptions = NULL, # nolint
     }
 
     # allow.empty.cell
-    if (opt$allow.empty.cell && opt$do.fit && opt$estimator != "Bayes") {
-      lav_msg_warn(
-        gettext("allow.empty.cell is not intended to salvage estimation of this model, see ?lavOptions"))
+    if (opt$allow.empty.cell && opt$do.fit && toupper(estimator) != "BAYES") {
+      lav_msg_warn(gettext(
+        "allow.empty.cell is not intended to salvage estimation of this model,",
+        " see ?lavOptions"))
     }
 
     # fill in remaining "default" values
     lavoptions <- lav_options_set(opt)
 
+    # correlation = TRUE with observed product (interaction) terms: the
+    # product of standardized variables does not have unit variance, so the
+    # product terms must keep a free variance (github issue #427). We turn
+    # the full correlation structure into a partial one that standardizes
+    # all observed variables except the product terms. (If the user listed
+    # the variables explicitly, we leave that choice alone.)
+    if (isTRUE(lavoptions$correlation) &&
+        length(lavoptions$.correlation.ov) == 0L) {
+      ov_int <- unique(unlist(lav_pt_vnames(flat_model, "ov.interaction")))
+      if (length(ov_int) > 0L) {
+        ov_all <- unique(unlist(lav_pt_vnames(flat_model, "ov")))
+        lavoptions$.correlation.ov <- setdiff(ov_all, ov_int)
+      }
+    }
+
     # store check.sigma.pd in lavaan_cache_env
-    assign("opt.check.sigma.pd", opt$check.sigma.pd, lavaan_cache_env)
+    assign("opt_check_sigma_pd", opt$check.sigma.pd, lavaan_cache_env)
 
     if (lav_verbose()) {
       cat(" done.\n")

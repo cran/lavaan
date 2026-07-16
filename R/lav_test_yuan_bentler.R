@@ -3,66 +3,55 @@
 #
 #           Note however that Satterthwaite = FALSE always (for now), so
 #           the fix has no (visible) effect
+# - 0.7-1:  the traces are computed by the streamed worker
+#           lav_test_ug_trace_stream() (lav_test_utils.R): no more
+#           pstar x pstar products (A1 %*% ... %*% A1)
 
-lav_test_yuan_bentler <- function(lavobject = NULL,
+lav_test_yb <- function(lavobject = NULL,
                                   lavsamplestats = NULL,
                                   lavmodel = NULL,
                                   lavimplied = NULL,
                                   lavh1 = NULL,
                                   lavoptions = NULL,
                                   lavdata = NULL,
-                                  TEST.unscaled = NULL,
-                                  E.inv = NULL,
-                                  B0.group = NULL,
+                                  test_unscaled = NULL,
+                                  e_inv = NULL,
+                                  b0_group = NULL,
                                   test = "yuan.bentler",
                                   mimic = "lavaan",
                                   # method          = "default",
-                                  ug2.old.approach = FALSE,
-                                  return.ugamma = FALSE) {
-  TEST <- list()
+                                  ug2_old_approach = FALSE,
+                                  return_ugamma = FALSE) {
+  test_1 <- list()
 
   if (!is.null(lavobject)) {
     lavsamplestats <- lavobject@SampleStats
     lavmodel <- lavobject@Model
     lavoptions <- lavobject@Options
-    lavpartable <- lavobject@ParTable
+    # lavpartable <- lavobject@ParTable
     lavimplied <- lavobject@implied
     lavh1 <- lavobject@h1
     lavdata <- lavobject@Data
-    TEST$standard <- lavobject@test[[1]]
+    test_1$standard <- lavobject@test[[1]]
   } else {
-    TEST$standard <- TEST.unscaled
+    test_1$standard <- test_unscaled
   }
 
   # ug2.old.approach
-  if (missing(ug2.old.approach)) {
+  if (missing(ug2_old_approach)) {
     if (!is.null(lavoptions$ug2.old.approach)) {
-      ug2.old.approach <- lavoptions$ug2.old.approach
+      ug2_old_approach <- lavoptions$ug2.old.approach
     } else {
-      ug2.old.approach <- FALSE
+      ug2_old_approach <- FALSE
     }
   }
 
   # E.inv ok?
-  if (length(lavoptions$information) == 1L &&
-    length(lavoptions$h1.information) == 1L &&
-    length(lavoptions$observed.information) == 1L) {
-    E.inv.recompute <- FALSE
-  } else if ((lavoptions$information[1] == lavoptions$information[2]) &&
-    (lavoptions$h1.information[1] == lavoptions$h1.information[2]) &&
-    (lavoptions$information[2] == "expected" ||
-      lavoptions$observed.information[1] ==
-        lavoptions$observed.information[2])) {
-    E.inv.recompute <- FALSE
-  } else {
-    E.inv.recompute <- TRUE
-    # change information options
-    lavoptions$information[1] <- lavoptions$information[2]
-    lavoptions$h1.information[1] <- lavoptions$h1.information[2]
-    lavoptions$observed.information[1] <- lavoptions$observed.information[2]
-  }
-  if (!is.null(E.inv)) {
-    E.inv.recompute <- FALSE # user-provided
+  lavoptions <- lav_test_change_options(lavoptions)
+  e_inv_recompute <- attr(lavoptions, "recompute")
+  attr(lavoptions, "recompute") <- NULL
+  if (!is.null(e_inv)) {
+    e_inv_recompute <- FALSE # user-provided
   }
 
   # check test
@@ -75,17 +64,10 @@ lav_test_yuan_bentler <- function(lavobject = NULL,
     test <- "yuan.bentler"
   }
 
-  # information
-  information <- lavoptions$information[1]
-
-  # ndat
-  ndat <- numeric(lavsamplestats@ngroups)
-
-
   # do we have E.inv?
-  if (is.null(E.inv) || E.inv.recompute) {
-    E.inv <- try(
-      lav_model_information(
+  if (is.null(e_inv) || e_inv_recompute) {
+    e_inv <- try(
+      lav_model_info(
         lavmodel = lavmodel,
         lavsamplestats = lavsamplestats,
         lavdata = lavdata,
@@ -97,103 +79,94 @@ lav_test_yuan_bentler <- function(lavobject = NULL,
       ),
       silent = TRUE
     )
-    if (inherits(E.inv, "try-error")) {
-      if (return.ugamma) {
+    if (inherits(e_inv, "try-error")) {
+      if (return_ugamma) {
         lav_msg_warn(gettext(
           "could not invert information matrix needed for UGamma"))
         return(NULL)
       } else {
-        TEST$standard$stat <- as.numeric(NA)
-        TEST$standard$stat.group <- rep(as.numeric(NA), lavdata@ngroups)
-        TEST$standard$pvalue <- as.numeric(NA)
-        TEST[[test[1]]] <- c(TEST$standard,
-          scaling.factor = as.numeric(NA),
-          shift.parameter = as.numeric(NA),
-          label = character(0)
+        na_out <- lav_test_scaled_na(test_1$standard,
+          test1 = test[1],
+          ngroups = lavdata@ngroups
         )
-        lav_msg_warn(gettext("could not invert information [matrix needed for
+        test_1$standard <- na_out$standard
+        test_1[[test[1]]] <- na_out$failed
+        lav_msg_warn(gettext("could not invert information matrix needed for
                              robust test statistic"))
-        TEST[[test[1]]]$test <- test[1] # to prevent lavTestLRT error when robust test is detected for some but not all models
-        return(TEST)
+        return(test_1)
       }
     }
   }
 
   # catch df == 0
-  if (TEST$standard$df == 0L || TEST$standard$df < 0) {
-    TEST[[test[1]]] <- c(TEST$standard,
-      scaling.factor = as.numeric(NA),
-      label = character(0)
+  if (test_1$standard$df == 0L || test_1$standard$df < 0) {
+    na_out <- lav_test_scaled_na(test_1$standard,
+      test1 = test[1],
+      na_standard = FALSE, shift = FALSE
     )
-    TEST[[test[1]]]$test <- test[1] # to prevent lavTestLRT error when robust test is detected for some but not all models
-    return(TEST)
+    test_1[[test[1]]] <- na_out$failed
+    return(test_1)
   }
-
-  # mean and variance adjusted?
-  Satterthwaite <- FALSE # for now
-  # if(any(test %in% c("mean.var.adjusted", "scaled.shifted"))) {
-  #    Satterthwaite <- TRUE
-  # }
 
   # FIXME: should we not always use 'unstructured' here?
   # if the model is, say, the independence model, the
   # 'structured' information (A1) will be so far away from B1
   # that we will end up with 'NA'
-  h1.options <- lavoptions
+  h1_options <- lavoptions
   if (test == "yuan.bentler.mplus") {
     # always 'unstructured' H1 information
-    h1.options$h1.information <- "unstructured"
+    h1_options$h1.information <- "unstructured"
   }
 
   # A1 is usually expected or observed
-  A1.group <- lav_model_h1_information(
+  a1_group <- lav_model_h1_info(
     lavmodel = lavmodel,
     lavsamplestats = lavsamplestats,
     lavdata = lavdata,
     lavimplied = lavimplied,
     lavh1 = lavh1,
-    lavoptions = h1.options
+    lavoptions = h1_options
   )
   # B1 is always first.order
-  B1.group <- lav_model_h1_information_firstorder(
+  b1_group <- lav_model_h1_info_firstorder(
     lavmodel = lavmodel,
     lavsamplestats = lavsamplestats,
     lavdata = lavdata,
     lavimplied = lavimplied,
     lavh1 = lavh1,
-    lavoptions = h1.options
+    lavoptions = h1_options
   )
 
   if (test == "yuan.bentler.mplus") {
-    if (is.null(B0.group)) {
-      B0 <- lav_model_information_firstorder(
+    if (is.null(b0_group)) {
+      b0 <- lav_model_info_firstorder(
         lavmodel = lavmodel,
         lavsamplestats = lavsamplestats,
         lavdata = lavdata,
         lavh1 = lavh1,
         lavoptions = lavoptions,
         extra = TRUE,
-        check.pd = FALSE,
+        check_pd = FALSE,
         augmented = FALSE,
         inverted = FALSE
       )
-      B0.group <- attr(B0, "B0.group")
+      b0_group <- attr(b0, "B0.group")
     }
-    trace.UGamma <-
-      lav_test_yuan_bentler_mplus_trace(
+    trace_ugamma <-
+      lav_test_yb_mplus_trace(
         lavsamplestats = lavsamplestats,
-        A1.group = A1.group,
-        B1.group = B1.group,
-        B0.group = B0.group,
-        E.inv = E.inv,
+        a1_group = a1_group,
+        b1_group = b1_group,
+        b0_group = b0_group,
+        e_inv = e_inv,
         meanstructure = lavmodel@meanstructure
       )
   } else if (test == "yuan.bentler") {
     # compute Delta
-    Delta <- lav_model_delta(lavmodel = lavmodel)
+    delta <- lav_model_delta(lavmodel = lavmodel)
 
     # compute Omega/Gamma
-    Omega <- lav_model_h1_omega(
+    omega <- lav_model_h1_omega(
       lavmodel = lavmodel,
       lavsamplestats = lavsamplestats,
       lavdata = lavdata,
@@ -203,179 +176,127 @@ lav_test_yuan_bentler <- function(lavobject = NULL,
     )
 
     # compute trace 'U %*% Gamma' (or 'U %*% Omega')
-    trace.UGamma <- lav_test_yuan_bentler_trace(
+    trace_ugamma <- lav_test_yb_trace(
       lavsamplestats   = lavsamplestats,
       meanstructure    = lavmodel@meanstructure,
-      A1.group         = A1.group,
-      B1.group         = B1.group,
-      Delta            = Delta,
-      Omega            = Omega,
-      E.inv            = E.inv,
-      ug2.old.approach = ug2.old.approach,
-      Satterthwaite    = FALSE
+      a1_group         = a1_group,
+      b1_group         = b1_group,
+      delta            = delta,
+      omega            = omega,
+      e_inv            = e_inv,
+      ug2_old_approach = ug2_old_approach,
+      satterthwaite    = FALSE
     ) # for now
   }
 
   # unscaled test
-  df <- TEST$standard$df
+  df <- test_1$standard$df
 
-  scaling.factor <- trace.UGamma / df
-  if (scaling.factor < 0) scaling.factor <- as.numeric(NA)
-  chisq.scaled <- TEST$standard$stat / scaling.factor
-  pvalue.scaled <- 1 - pchisq(chisq.scaled, df)
+  scaling_factor <- trace_ugamma / df
+  if (scaling_factor < 0) scaling_factor <- as.numeric(NA)
+  chisq_scaled <- test_1$standard$stat / scaling_factor
+  pvalue_scaled <- 1 - pchisq(chisq_scaled, df)
 
-  ndat <- sum(attr(trace.UGamma, "h1.ndat"))
+  ndat <- sum(attr(trace_ugamma, "h1.ndat"))
   npar <- lavmodel@nx.free
 
-  scaling.factor.h1 <- sum(attr(trace.UGamma, "h1")) / ndat
-  scaling.factor.h0 <- sum(attr(trace.UGamma, "h0")) / npar
-  trace.UGamma2 <- attr(trace.UGamma, "trace.UGamma2")
-  attributes(trace.UGamma) <- NULL
+  scaling_factor_h1 <- sum(attr(trace_ugamma, "h1")) / ndat
+  scaling_factor_h0 <- sum(attr(trace_ugamma, "h0")) / npar
+  trace_ugamma2 <- attr(trace_ugamma, "trace.UGamma2")
+  attributes(trace_ugamma) <- NULL
 
   if ("yuan.bentler" %in% test) {
-    TEST$yuan.bentler <-
+    test_1$yuan.bentler <-
       list(
         test = test,
-        stat = chisq.scaled,
-        stat.group = (TEST$standard$stat.group /
-          scaling.factor),
+        stat = chisq_scaled,
+        stat.group = (test_1$standard$stat.group /
+          scaling_factor),
         df = df,
-        pvalue = pvalue.scaled,
-        scaling.factor = scaling.factor,
-        scaling.factor.h1 = scaling.factor.h1,
-        scaling.factor.h0 = scaling.factor.h0,
+        pvalue = pvalue_scaled,
+        scaling.factor = scaling_factor,
+        scaling.factor.h1 = scaling_factor_h1,
+        scaling.factor.h0 = scaling_factor_h0,
         label = "Yuan-Bentler correction",
-        trace.UGamma = trace.UGamma,
-        trace.UGamma2 = trace.UGamma2,
-        scaled.test.stat = TEST$standard$stat,
-        scaled.test = TEST$standard$test
+        trace.UGamma = trace_ugamma,
+        trace.UGamma2 = trace_ugamma2,
+        scaled.test.stat = test_1$standard$stat,
+        scaled.test = test_1$standard$test
       )
   } else if ("yuan.bentler.mplus" %in% test) {
-    TEST$yuan.bentler.mplus <-
+    test_1$yuan.bentler.mplus <-
       list(
         test = test,
-        stat = chisq.scaled,
-        stat.group = (TEST$standard$stat.group /
-          scaling.factor),
+        stat = chisq_scaled,
+        stat.group = (test_1$standard$stat.group /
+          scaling_factor),
         df = df,
-        pvalue = pvalue.scaled,
-        scaling.factor = scaling.factor,
-        scaling.factor.h1 = scaling.factor.h1,
-        scaling.factor.h0 = scaling.factor.h0,
+        pvalue = pvalue_scaled,
+        scaling.factor = scaling_factor,
+        scaling.factor.h1 = scaling_factor_h1,
+        scaling.factor.h0 = scaling_factor_h0,
         label =
           "Yuan-Bentler correction (Mplus variant)",
-        trace.UGamma = trace.UGamma,
+        trace.UGamma = trace_ugamma,
         trace.UGamma2 = as.numeric(NA),
-        scaled.test.stat = TEST$standard$stat,
-        scaled.test = TEST$standard$test
+        scaled.test.stat = test_1$standard$stat,
+        scaled.test = test_1$standard$test
       )
   }
 
-  TEST
+  test_1
 }
 
-
-lav_test_yuan_bentler_trace <- function(lavsamplestats = lavsamplestats,
+# trace of U %*% Gamma (U %*% Omega), with U = A1 - A1 Delta E.inv Delta' A1,
+# via the streamed worker (same structure as the Satorra-Bentler U, with
+# V := A1); trace_h0 = tr(B1 Delta E.inv Delta') is accumulated per group
+# as tr(E.inv Delta' B1 Delta)
+lav_test_yb_trace <- function(lavsamplestats = lavsamplestats,
                                         meanstructure = TRUE,
-                                        A1.group = NULL,
-                                        B1.group = NULL,
-                                        Delta = NULL,
-                                        Omega = NULL,
-                                        E.inv = NULL,
-                                        ug2.old.approach = FALSE,
-                                        Satterthwaite = FALSE) {
-  # we always assume a meanstructure (nope, not any longer, since 0.6)
-  # meanstructure <- TRUE
-
+                                        a1_group = NULL,
+                                        b1_group = NULL,
+                                        delta = NULL,
+                                        omega = NULL,
+                                        e_inv = NULL,
+                                        ug2_old_approach = FALSE,
+                                        satterthwaite = FALSE) {
   ngroups <- lavsamplestats@ngroups
+  fg <- unlist(lavsamplestats@nobs) / lavsamplestats@ntotal
 
-  trace.h1 <- attr(Omega, "trace.h1")
-  h1.ndat <- attr(Omega, "h1.ndat")
+  trace_h1 <- attr(omega, "trace.h1")
+  h1_ndat <- attr(omega, "h1.ndat")
 
-  if (ug2.old.approach || !Satterthwaite) {
-    trace.UGamma <- numeric(ngroups)
-    trace.UGamma2 <- numeric(ngroups)
-    trace.h0 <- numeric(ngroups)
+  # tr(U Gamma) (and tr((U Gamma)^2) if satterthwaite)
+  out <- lav_test_ug_trace_stream(
+    m_gamma = omega, delta = delta, wls_v = a1_group, e_inv = e_inv,
+    fg = fg, satterthwaite = satterthwaite,
+    old_approach = ug2_old_approach
+  )
 
-    for (g in 1:ngroups) {
-      fg <- lavsamplestats@nobs[[g]] / lavsamplestats@ntotal
-
-      A1 <- A1.group[[g]] * fg
-      B1 <- B1.group[[g]] * fg
-      DELTA <- Delta[[g]]
-      Gamma.g <- Omega[[g]] / fg
-
-      D.Einv.tD <- DELTA %*% tcrossprod(E.inv, DELTA)
-
-      # trace.h1[g] <- sum( B1 * t( A1.inv ) )
-      # fg cancels out: trace.h1[g] <- sum( fg*B1 * t( 1/fg*A1.inv ) )
-      trace.h0[g] <- sum(B1 * D.Einv.tD)
-      # trace.UGamma[g] <- trace.h1[g] - trace.h0[g]
-      U <- A1 - A1 %*% D.Einv.tD %*% A1
-      trace.UGamma[g] <- sum(U * Gamma.g)
-
-      if (Satterthwaite) {
-        UG <- U %*% Gamma.g
-        trace.UGamma2[g] <- sum(UG * t(UG))
-      }
-    } # g
-    trace.UGamma <- sum(trace.UGamma)
-    attr(trace.UGamma, "h1") <- trace.h1
-    attr(trace.UGamma, "h0") <- trace.h0
-    attr(trace.UGamma, "h1.ndat") <- h1.ndat
-    if (Satterthwaite) {
-      attr(trace.UGamma, "trace.UGamma2") <- sum(trace.UGamma2)
-    }
-  } else {
-    trace.UGamma <- trace.UGamma2 <- UG <- as.numeric(NA)
-    fg <- unlist(lavsamplestats@nobs) / lavsamplestats@ntotal
-    # if(Satterthwaite) {
-
-    A1.f <- A1.group
-    for (g in 1:ngroups) {
-      A1.f[[g]] <- A1.group[[g]] * fg[g]
-    }
-    A1.all <- lav_matrix_bdiag(A1.f)
-
-    B1.f <- B1.group
-    for (g in 1:ngroups) {
-      B1.f[[g]] <- B1.group[[g]] * fg[g]
-    }
-    B1.all <- lav_matrix_bdiag(B1.f)
-
-    Gamma.f <- Omega
-    for (g in 1:ngroups) {
-      Gamma.f[[g]] <- 1 / fg[g] * Omega[[g]]
-    }
-    Gamma.all <- lav_matrix_bdiag(Gamma.f)
-    Delta.all <- do.call("rbind", Delta)
-
-    D.Einv.tD <- Delta.all %*% tcrossprod(E.inv, Delta.all)
-
-    trace.h0 <- sum(B1.all * D.Einv.tD)
-    U.all <- A1.all - A1.all %*% D.Einv.tD %*% A1.all
-    trace.UGamma <- sum(U.all * Gamma.all)
-
-    attr(trace.UGamma, "h1") <- sum(trace.h1)
-    attr(trace.UGamma, "h0") <- trace.h0
-    attr(trace.UGamma, "h1.ndat") <- sum(h1.ndat)
-    if (Satterthwaite) {
-      UG <- U.all %*% Gamma.all
-      trace.UGamma2 <- sum(UG * t(UG))
-      attr(trace.UGamma, "trace.UGamma2") <- trace.UGamma2
-    }
-
-    # } else {
+  # trace.h0 per group; fg cancels against the Gamma_g / fg convention:
+  # sum( (fg * B1_g) * (Delta E.inv Delta') ) = fg * tr(E.inv Delta' B1 Delta)
+  trace_h0 <- numeric(ngroups)
+  for (g in seq_len(ngroups)) {
+    trace_h0[g] <- fg[g] *
+      sum(e_inv * crossprod(delta[[g]], b1_group[[g]] %*% delta[[g]]))
   }
 
-  trace.UGamma
+  trace_ugamma <- out$trace.UGamma
+  attr(trace_ugamma, "h1") <- trace_h1
+  attr(trace_ugamma, "h0") <- trace_h0
+  attr(trace_ugamma, "h1.ndat") <- h1_ndat
+  if (satterthwaite) {
+    attr(trace_ugamma, "trace.UGamma2") <- out$trace.UGamma2
+  }
+
+  trace_ugamma
 }
 
-lav_test_yuan_bentler_mplus_trace <- function(lavsamplestats = NULL,
-                                              A1.group = NULL,
-                                              B1.group = NULL,
-                                              B0.group = NULL,
-                                              E.inv = NULL,
+lav_test_yb_mplus_trace <- function(lavsamplestats = NULL,
+                                              a1_group = NULL,
+                                              b1_group = NULL,
+                                              b0_group = NULL,
+                                              e_inv = NULL,
                                               meanstructure = TRUE) {
   # typical for Mplus:
   # - do NOT use the YB formula, but use an approximation
@@ -386,44 +307,44 @@ lav_test_yuan_bentler_mplus_trace <- function(lavsamplestats = NULL,
   #
   # - always use h1.information = "unstructured"!!!
 
-  ngroups <- lavsamplestats@ngroups
+  # ngroups <- lavsamplestats@ngroups
 
-  trace.UGamma <- numeric(lavsamplestats@ngroups)
-  trace.h1 <- numeric(lavsamplestats@ngroups)
-  trace.h0 <- numeric(lavsamplestats@ngroups)
-  h1.ndat <- numeric(lavsamplestats@ngroups)
+  trace_ugamma <- numeric(lavsamplestats@ngroups)
+  trace_h1 <- numeric(lavsamplestats@ngroups)
+  trace_h0 <- numeric(lavsamplestats@ngroups)
+  h1_ndat <- numeric(lavsamplestats@ngroups)
 
   for (g in 1:lavsamplestats@ngroups) {
     # group weight
     fg <- lavsamplestats@nobs[[g]] / lavsamplestats@ntotal
 
-    A1 <- A1.group[[g]]
-    B1 <- B1.group[[g]]
+    a1_1 <- a1_group[[g]]
+    b1 <- b1_group[[g]]
 
     # mask independent 'fixed-x' variables
-    zero.idx <- which(diag(A1) == 0)
-    if (length(zero.idx) > 0L) {
-      A1.inv <- matrix(0, nrow(A1), ncol(A1))
-      a1 <- A1[-zero.idx, -zero.idx]
-      a1.inv <- solve(a1)
-      A1.inv[-zero.idx, -zero.idx] <- a1.inv
+    zero_idx <- which(diag(a1_1) == 0)
+    if (length(zero_idx) > 0L) {
+      a1_inv_1 <- matrix(0, nrow(a1_1), ncol(a1_1))
+      a1 <- a1_1[-zero_idx, -zero_idx]
+      a1_inv <- solve(a1)
+      a1_inv_1[-zero_idx, -zero_idx] <- a1_inv
     } else {
-      A1.inv <- solve(A1)
+      a1_inv_1 <- solve(a1_1)
     }
-    h1.ndat[g] <- ncol(A1) - length(zero.idx)
+    h1_ndat[g] <- ncol(a1_1) - length(zero_idx)
 
     # if data is complete, why not just A1 %*% Gamma?
-    trace.h1[g] <- sum(B1 * t(A1.inv))
-    trace.h0[g] <- fg * sum(B0.group[[g]] * t(E.inv))
-    trace.UGamma[g] <- (trace.h1[g] - trace.h0[g])
+    trace_h1[g] <- sum(b1 * t(a1_inv_1))
+    trace_h0[g] <- fg * sum(b0_group[[g]] * t(e_inv))
+    trace_ugamma[g] <- (trace_h1[g] - trace_h0[g])
   }
 
   # we take the sum here
-  trace.UGamma <- sum(trace.UGamma)
+  trace_ugamma <- sum(trace_ugamma)
 
-  attr(trace.UGamma, "h1") <- trace.h1
-  attr(trace.UGamma, "h0") <- trace.h0
-  attr(trace.UGamma, "h1.ndat") <- h1.ndat
+  attr(trace_ugamma, "h1") <- trace_h1
+  attr(trace_ugamma, "h0") <- trace_h0
+  attr(trace_ugamma, "h1.ndat") <- h1_ndat
 
-  trace.UGamma
+  trace_ugamma
 }

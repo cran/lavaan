@@ -4,8 +4,8 @@
 \title{lavaan Options}
 \description{
 Show the default options used by the \code{lavaan()} function. The
-options can be changed by passing 'name = value' arguments to the 
-\code{lavaan()} function call, where they will be added to the '...'
+options can be changed by passing 'name = value' arguments to the
+\code{lavaan()} function call, where they are added to the '...'
 argument.
 }
 \usage{
@@ -72,13 +72,14 @@ Model features:
      included, equality constraints are used so that the sum of the
      intercepts (belonging to the indicators of a single latent variable) 
      equals zero.
-     As a result, the latent mean will be freely estimated and usually 
-     equal the average of the means of the involved indicators.}
+     As a result, the latent mean is freely estimated and usually
+     equals the average of the means of the involved indicators.}
     \item{\code{ceq.simple}:}{Logical. If \code{TRUE}, and no other 
      general (equality or inequality) constraints are used in the model, 
      simple equality constraints
-     are represented in the parameter table as duplicated free parameters 
-     (instead of extra rows with \code{op = "=="}).}
+     are represented in the parameter table as duplicated free parameters
+     (instead of extra rows with \code{op = "=="}). The default is
+     \code{FALSE}.}
     \item{\code{parameterization}:}{Currently only used if data is 
       categorical. If \code{"delta"}, the delta parameterization is used. 
       If \code{"theta"}, the theta parameterization is used.}
@@ -86,20 +87,68 @@ Model features:
      continuous data. If \code{TRUE}, analyze a correlation matrix (instead
      of a (co)variance matrix). This implies that the residual observed
      variances are no longer free parameters. Instead, they are set to
-     values to ensure the model-implied variances are unity. This also
+     values that ensure the model-implied variances are unity. This also
      affects the standard errors. The only available estimators are GLS and
      WLS, which produce correct standard errors and a correct test statistic
-     under normal and non-normal conditions respectively. Always assuming
-     \code{fixed.x = FALSE} and \code{conditional.x = FALSE} (for now).}
-    \item{\code{auto.fix.first}:}{If \code{TRUE}, the factor loading of the 
+     under normal and non-normal conditions respectively. Both
+     \code{fixed.x = FALSE} and \code{fixed.x = TRUE} are supported (the
+     latter affects the way the standard errors are computed). For now, this
+     option always assumes \code{conditional.x = FALSE}.
+     Alternatively, \code{correlation} may be a character vector of
+     (observed) variable names (for example
+     \code{correlation = c("x1", "x2", "x3")}). In that case only the
+     listed variables are standardized to unit variance (their residual
+     variances are fixed accordingly), while all remaining observed
+     variables keep their original metric (a 'partial' correlation
+     structure). If the model contains observed product (interaction)
+     terms (for example \code{x1:y1}) and \code{correlation = TRUE},
+     the product terms are automatically excluded from the correlation
+     set: the product of standardized variables does not have unit
+     variance, so their (co)variances remain free parameters. Note that
+     product terms are typically highly non-normal, so the normal-theory
+     (GLS) standard errors for their (co)variances may be too small;
+     consider \code{se = "robust.sem"}.}
+    \item{\code{composites.cov}:}{Character string. Only used if the model
+     contains composites. Controls whether the composite-indicator
+     (co)variances (the elements of the \code{T} matrix) are fixed to their
+     sample values or estimated as free parameters. If \code{"fixed"}, the
+     \code{T} matrix is fixed to the sample (co)variances. If \code{"free"},
+     the \code{T} matrix is estimated as free parameters. If
+     \code{"default"}, the value is resolved to \code{"free"} for multilevel
+     models (which makes composites at every level identified) and
+     \code{"fixed"} otherwise. For a single-level model, freeing \code{T}
+     is fit-invariant (the degrees of freedom are unchanged).}
+    \item{\code{auto.fix.first}:}{If \code{TRUE}, the factor loading of the
       first indicator is set to 1.0 for every latent variable.}
-    \item{\code{auto.fix.single}:}{If \code{TRUE}, the residual variance (if 
+    \item{\code{bad.marker.crit}:}{Only used if
+      \code{auto.fix.first = TRUE}. A single number (default 0.1). If larger
+      than zero, lavaan checks -- once the unrestricted (h1) sample statistics
+      are available -- whether the first indicator of each latent variable is
+      a poor item, in the sense that it correlates weakly with the other
+      indicators of the same factor (more precisely: the absolute value of its
+      corrected item-total correlation is below \code{bad.marker.crit}). If so
+      (and a clearly better indicator is available), a warning is issued and
+      the loading of that better indicator is fixed to 1.0 instead, in order
+      to set the metric of that latent variable. The main purpose is to avoid
+      convergence problems caused by a (very) poor marker item. The check is
+      based on the (pooled) unrestricted (h1) covariance matrix, so it behaves
+      consistently with or without missing data, categorical data, multiple
+      groups, etc. Larger values make the switching more aggressive; a value
+      of 0 disables the check and always keeps the first indicator as the
+      marker.}
+    \item{\code{auto.fix.single}:}{If \code{TRUE}, the residual variance (if
       included) of an observed indicator is set to zero if it is the only 
       indicator of a latent variable.}
     \item{auto.var}{If \code{TRUE}, the (residual) variances of both observed
       and latent variables are set free.}
-    \item{\code{auto.cov.lv.x}:}{If \code{TRUE}, the covariances of exogenous 
+    \item{\code{auto.cov.lv.x}:}{If \code{TRUE}, the covariances of exogenous
       latent variables are included in the model and set free.}
+    \item{\code{auto.cov.x}:}{If \code{TRUE}, the covariances between
+      exogenous latent variables and observed exogenous covariates are also
+      included in the model and set free (this implies
+      \code{auto.cov.lv.x = TRUE}). Ignored if \code{conditional.x = TRUE},
+      as these covariances cannot be represented when the model is
+      conditioned on the exogenous covariates.}
     \item{\code{auto.cov.y}:}{If \code{TRUE}, the covariances of dependent 
       variables (both observed and latent) are included in the model and set 
       free.}
@@ -120,11 +169,11 @@ Data options:
     \item{\code{std.ov}:}{If \code{TRUE}, observed variables are 
       standardized before entering the analysis. By default, these are
       only the non-exogenous observed variables, unless \code{fixed.x = FALSE}.
-      Use this option with caution; it can be used to test if (for example)
-      nonconvergence was due to scaling issues. But this is still a covariance
-      based analysis, in the sense that no constraints are involved (to 
-      ensure the model-implied (co)variance matrix has unit variances), and the
-      standard errors still assume that the input was unstandardized. See
+      Use this option with caution; it can be used to test whether (for
+      example) nonconvergence was due to scaling issues. Note that this is
+      still a covariance-based analysis: no constraints are imposed to
+      ensure the model-implied (co)variance matrix has unit variances, and
+      the standard errors still assume that the input was unstandardized. See
       also the \code{correlation} option.}
     \item{\code{missing}:}{The default setting is \code{"listwise"}: all
          cases with missing values
@@ -143,8 +192,16 @@ Data options:
       but does not delete any cases with missing values for the exogenous
       covariates, even if \code{fixed.x = TRUE}. (Note: all lavaan versions
       < 0.6 used \code{"ml.x"} instead of \code{"ml"}).
+      Since version 0.7-2, \code{"ml"} can also be combined with
+      \code{conditional.x = TRUE} (single-level, continuous data): the
+      likelihood of the observed non-x variables is then computed case by
+      case, conditional on the (complete) exogenous covariates of that
+      case. Cases with missing values on the exogenous covariates are
+      deleted first, and \code{"ml.x"} is not available in this setting.
+      Note that the robust (missing-data corrected) versions of RMSEA/CFI
+      are not (yet) available when \code{conditional.x = TRUE}.
       If you wish to use multiple
-      imputation, you need to use an external package (eg. mice) to
+      imputation, you need to use an external package (e.g., mice) to
       generate imputed datasets, which can then be analyzed using
       the \code{\link{semList}} function. The semTools package contains
       several functions to do this automatically. Another option (with
@@ -157,6 +214,17 @@ Data options:
       are adjusted correctly to reflect the two-step procedure. The
       \code{"robust.two.stage"} option produces standard errors and
       a test statistic that are robust against non-normality.
+      Both options are available for the ML estimator (since version
+      0.7-2 also in combination with \code{conditional.x = TRUE}), and
+      also for the
+      (continuous-data) least-squares estimators \code{"ULS"}, \code{"GLS"},
+      \code{"WLS"} and \code{"DLS"}; for the latter, lavaan automatically
+      switches to \code{se = "robust.sem"} and \code{test = "satorra.bentler"},
+      using the two-stage variance-covariance matrix of the EM-based sample
+      statistics. In addition, for these least-squares estimators, requesting
+      \code{missing = "ml"} (or \code{"fiml"}) is interpreted as a generic
+      request to handle the missing values, and is silently treated as
+      \code{missing = "two.stage"}.
       If (part of) the data is categorical, and the estimator is
       from the (W)LS family, the only option (besides listwise deletion)
       is \code{"pairwise"}. In this three-step approach, missingness is
@@ -167,8 +235,8 @@ Data options:
 	  the missing values just like in mean(x, na.rm = TRUE). In the second
       step, we compute polychoric/polyserial/pearson correlations using (only)
       two variables at a time. Here we use pairwise deletion: we only keep
-      those observations for which both values are observed (not-missing).
-      And this may change from pair to pair.
+      those observations for which both values are observed (not missing),
+      and this set may change from pair to pair.
       By default, in the categorical case we use \code{conditional.x = TRUE}. 
       Therefore, any cases
       with missing values on the exogenous covariates will be deleted listwise
@@ -183,7 +251,27 @@ Data options:
       the weights, and multiplying again by the total sample size. 
       If \code{"group"}, the sampling weights are normalized per group:
       by dividing by the sum of the weights (in each group), and multiplying
-      again by the group size. The default is \code{"total"}.}
+      again by the group size. The default is \code{"group"}. (For a single
+      group, \code{"group"} and \code{"total"} are identical; they only differ
+      when there are multiple groups, in which case \code{"group"} keeps each
+      group's relative contribution proportional to its sample size, matching
+      the behavior of Mplus.)}
+    \item{\code{sampling.weights.type}:}{Only used when sampling weights are
+      provided and the estimator relies on a weight matrix or sandwich variance:
+      the least-squares family (GLS/WLS/DWLS/ULS/DLS, both continuous and
+      categorical) and PML. Determines how the sampling weights enter the
+      asymptotic variance (the Gamma / NACOV matrix, or the PML first-order
+      information), and hence the (robust) standard errors and the scaled test
+      statistic. For GLS and ULS only the standard errors are affected; for
+      WLS/DWLS/DLS the Gamma also feeds the weight matrix, so the point
+      estimates shift as well. If
+      \code{"design"} (the default), the weights are treated as sampling
+      (design) weights and a design-based sandwich is used (the meat is
+      weighted by the sum of the squared weights), matching the behavior of
+      Mplus. If \code{"frequency"}, the weights are treated as frequency
+      (replication) counts (the meat is weighted by the sum of the weights),
+      so that the results match a fit on the row-replicated data. Without
+      sampling weights the two are identical.}
     \item{\code{samplestats}:}{Logical. If \code{FALSE}, no sample statistics
       will be computed (and no estimation can take place). This can be useful
       when only a dummy lavaan object is requested, without any computations.
@@ -199,9 +287,9 @@ Data summary options:
       on the estimator and the likelihood option: it is set to \code{TRUE} if 
       maximum likelihood estimation is used and \code{likelihood="normal"}, 
       and \code{FALSE} otherwise.}
-    \item{\code{ridge}:}{Logical. If \code{TRUE} a small constant value will
-      be added the diagonal elements of the covariance (or correlation) 
-      matrix before analysis. The value can be set using the 
+    \item{\code{ridge}:}{Logical. If \code{TRUE}, a small constant value is
+      added to the diagonal elements of the covariance (or correlation)
+      matrix before analysis. The value can be set using the
       \code{ridge.constant} option.}
     \item{\code{ridge.constant}:}{Numeric. Small constant used for ridging.
       The default value is 1e-05.}
@@ -221,7 +309,18 @@ Multiple group options:
       \code{"thresholds"}, \code{"regressions"}, \code{"residuals"},
       \code{"residual.covariances"}, \code{"lv.variances"} or
       \code{"lv.covariances"}, specifying the pattern of equality
-      constraints across multiple groups.}
+      constraints across multiple groups. As a shortcut, the single
+      value \code{"all"} can be used to constrain all (free) parameters
+      to be equal across groups; it is equivalent to listing all of the
+      values above. When the model is not the same across groups (for
+      example when the \code{group:} modifier is used to specify a
+      different model per group), only parameters that are present in two
+      or more groups are constrained to be equal; a parameter that occurs
+      in a single group only is always left free. The constraints are
+      symmetric and do not depend on the first group: a parameter that is
+      shared by (say) the second and third group is constrained to be
+      equal across those two groups, even if it does not appear in the
+      first group.}
     \item{\code{group.partial}:}{A vector of character strings containing 
       the labels of the parameters which should be free in all groups (thereby
       overriding the group.equal argument for some specific parameters).}
@@ -254,7 +353,7 @@ Estimation options:
       for \code{"MLR"}, `Huber-White' robust standard errors are used
       (\code{se="robust.huber.white"}). In addition, \code{"MLM"} will compute
       a Satorra-Bentler scaled (mean adjusted) test statistic
-      (\code{test="satorra.bentler"}) , \code{"MLMVS"} will compute a
+      (\code{test="satorra.bentler"}), \code{"MLMVS"} will compute a
       mean and variance adjusted test statistic (Satterthwaite style)
       (\code{test="mean.var.adjusted"}), \code{"MLMV"} will compute a mean
       and variance adjusted test statistic (scaled and shifted)
@@ -267,7 +366,17 @@ Estimation options:
       and a mean or mean and variance adjusted test statistic. Estimators
       \code{"ULSM"} and \code{"ULSMV"} imply the \code{"ULS"}
       estimator with robust standard errors
-      and a mean or mean and variance adjusted test statistic.}
+      and a mean or mean and variance adjusted test statistic.
+      Finally, \code{"RBM"} requests reduced-bias M-estimation
+      (penalized maximum likelihood; continuous-outcome models for now). By
+      default sandwich standard errors are used
+      (\code{se = "robust.huber.white"}). The type of bias reduction is
+      controlled by the \code{rbm.method} element of \code{estimator.args}
+      (either \code{"implicit"} (default) or \code{"explicit"}), for example
+      \code{estimator = list(estimator = "RBM", rbm.method = "explicit")}.
+      The \code{"explicit"} method is much faster for models with many
+      parameters (it requires a single ML fit plus a one-step correction),
+      and is recommended in that case.}
     \item{\code{likelihood}:}{Only relevant for ML estimation. If 
       \code{"wishart"}, the Wishart likelihood approach is used. In this 
       approach, the covariance matrix has been divided by N-1, and both 
@@ -290,6 +399,68 @@ Estimation options:
       the argument is a vector with two elements, the first element
       is used for the computation of the standard errors, while the
       second element is used for the (robust) test statistic.}
+   \item{\code{h1.missing.method}:}{Character. Only used for multilevel
+      models with missing data (and \code{missing = "ml"}). If \code{"em"}
+      (the default since 0.7-1), the means and (co)variances of the
+      unrestricted (h1) model are estimated using the EM algorithm,
+      integrating over both the cluster random effects and the missing
+      values (this mimics Mplus). If \code{"fiml"}, the unrestricted model
+      is estimated using quasi-Newton optimization (nlminb) with a cholesky
+      parameterization of the covariance matrices (this was the default
+      in versions < 0.7-1). See the \code{em.h1.args} option to control
+      the EM algorithm.}
+   \item{\code{em.h1.args}:}{List. Options related to the EM algorithm
+      that is used to estimate the means and (co)variances of the
+      unrestricted (h1) model. This is only relevant for multilevel models,
+      and for single-level models with missing data (and
+      \code{missing = "ml"} or \code{missing = "two.stage"}). The default
+      values are \code{em.h1.args = list(max_iter = "default",
+      tol = "default", min_variance = 1e-05, warn = TRUE,
+      non_pd_action = "stop", non_pd_tol = 1e-05,
+      acceleration = "squarem", fused = TRUE)}. The \code{max_iter}
+      element sets the
+      maximum number of EM iterations; the \code{tol} element sets the
+      tolerance used to determine convergence. If \code{"default"}, they
+      are set to 500 and 1e-05 respectively in the single-level setting
+      (where the EM algorithm stops when the largest absolute change in
+      the parameter values is smaller than \code{tol}), and to 5000 and
+      1e-04 respectively in the multilevel setting (where the EM algorithm
+      stops when the change in the loglikelihood is smaller than
+      \code{tol}). The \code{min_variance} element sets the minimum value
+      a variance can take during the EM iterations (multilevel only):
+      whenever a within-level variance drops below this value, it is fixed
+      to this value (and the corresponding covariances are set to zero).
+      If the \code{warn} element is \code{TRUE} (the default),
+      a warning is produced if the EM algorithm reaches \code{max_iter}
+      iterations without converging. The \code{non_pd_action} element
+      controls what happens if an EM estimated variance-covariance matrix
+      is (near) singular: if any variance is (near) zero, or if the
+      smallest eigenvalue of the matrix is smaller than the
+      \code{non_pd_tol} element. This typically happens when a (within or
+      between) variance of an observed variable approaches zero, but the
+      full matrix may also be (near) singular. If \code{non_pd_action =
+      "stop"} (the default), estimation stops with an error message; if
+      \code{"warn"}, a warning is produced, and estimation continues; if
+      \code{"none"}, estimation continues silently. The
+      \code{acceleration} element controls whether the EM iterations are
+      accelerated. If \code{"squarem"} (the default), the SQUAREM scheme
+      (Varadhan & Roland, 2008) is used: every cycle takes two EM steps,
+      extrapolates, and takes one stabilizing EM step from the
+      extrapolated point, with a loglikelihood safeguard; this typically
+      reduces the number of EM steps considerably (in particular when
+      some variances approach zero), and converges to the same solution.
+      If \code{"qn"}, a quasi-Newton scheme (Zhou, Alexander & Lange,
+      2011; the \code{"qn"} method of the \pkg{turboEM} package) is used
+      instead: a low-rank secant approximation of the EM map is used to
+      take a quasi-Newton step towards the fixed point, again with a
+      loglikelihood safeguard. If \code{"none"}, the plain (unaccelerated)
+      EM iterations are used. If the \code{fused} element is \code{TRUE}
+      (the default), the
+      loglikelihood is computed as a cheap byproduct of the E-step
+      quantities (only used in the two-level setting with missing data,
+      for the plain EM iterations); if \code{FALSE}, a separate
+      (stand-alone) loglikelihood evaluation is used in every iteration;
+      both give identical results.}
    \item{\code{h1.information}:}{If \code{"structured"} (the default), the
       unrestricted (h1) information part of the (expected, first.order or 
       observed if h1 is used) information matrix is based on the structured, 
@@ -327,11 +498,15 @@ Estimation options:
       of test statistics can be provided. If \code{"default"}, the value 
       depends on the values of other arguments. See also the 
       \code{\link{lavTest}} function to extract (alternative) 
-      test statistics from a fitted lavaan object.}
+      test statistics from a fitted lavaan object. FMG test names such as
+      \code{"peba4"}, \code{"pols3"}, \code{"pall"}, and \code{"all"} can be
+      requested here for supported ML-family models. The convenience value
+      \code{"fmg"} resolves to \code{"peba4_rls"} for one-model tests.}
    \item{\code{standard.test}:}{Character. Choose the test statistic
-    that will be used to compute fit measures (like CFI or RSMEA).
+    that will be used to compute fit measures (like CFI or RMSEA).
     The default is \code{"standard"}, but it could also be (for example)
-    \code{"Browne.residual.nt"}.}
+    \code{"Browne.residual.nt"}, or an FMG test name such as
+    \code{"peba4"} or \code{"fmg"}.}
    \item{\code{scaled.test}:}{Character. Choose the test statistic
     that will be scaled (if a scaled test statistic is requested).
     The default is \code{"standard"}, but it could also be (for example)
@@ -340,8 +515,41 @@ Estimation options:
      Gamma matrix by N-1 (instead of the default N).}
    \item{\code{gamma.unbiased}}{Logical. If \code{TRUE}, we compute an
      unbiased version for the Gamma matrix. Only available for single-level
-     complete data and when \code{conditional.x = FALSE} and 
-     \code{fixed.x = FALSE} (for now).}
+     complete data and when \code{conditional.x = FALSE} and
+     \code{fixed.x = FALSE} (for now). Suffixless FMG test names use this
+     option to choose between biased and unbiased Gamma.}
+   \item{\code{se.delta.second.order}}{Logical. If \code{FALSE} (the
+     default), the standard errors of defined parameters (introduced with
+     the \code{:=} operator) and of standardized parameters (as returned
+     by \code{standardizedSolution()} or \code{lavInspect(., "vcov.std.*")})
+     are computed using the first-order delta method. If \code{TRUE}, the
+     second-order delta method is used, which adds the term
+     \eqn{\frac{1}{2}\textrm{tr}(H V H V)} (where \eqn{H} is the Hessian
+     of the transformed parameter and \eqn{V} is the parameter covariance
+     matrix) to the first-order variance approximation. This may improve
+     accuracy when the transformation is a strongly non-linear function
+     of the model parameters. Has no effect when standard errors are
+     obtained by bootstrapping or by the Monte Carlo method.}
+   \item{\code{se.def}}{Character. Method for computing standard errors
+     (and confidence intervals) of defined parameters (introduced with
+     the \code{:=} operator). The default is \code{"default"} (or
+     equivalently \code{"delta"}), which uses the delta method (respecting
+     \code{se.delta.second.order}). Set to \code{"monte.carlo"} to use
+     the Monte Carlo method of Preacher and Selig (2012). Under this
+     method, \code{R} draws are taken from
+     \eqn{\textit{MVN}(\hat{\theta}, \widehat{\textit{Var}}(\hat{\theta}))},
+     the defined parameter is evaluated for each draw, and standard
+     errors are obtained as the standard deviation of these realizations.
+     Confidence intervals (in \code{parameterEstimates()} and
+     \code{standardizedSolution()}) are based on percentile bounds of
+     the Monte Carlo distribution, and therefore can be asymmetric (just
+     like bootstrap intervals). Has no effect when
+     \code{se = "bootstrap"}.}
+   \item{\code{monte.carlo}}{List of settings for the Monte Carlo method
+     (used when \code{se.def = "monte.carlo"}). Currently recognizes:
+     \code{R} (integer; number of Monte Carlo draws; default 20000) and
+     \code{seed} (integer or \code{NULL}; optional seed for
+     reproducibility).}
    \item{\code{bootstrap}:}{Number of bootstrap draws, if bootstrapping is 
      used.}
    \item{\code{do.fit}:}{If \code{FALSE}, the model is not fit, and the 
@@ -351,7 +559,14 @@ Estimation options:
 Optimization options:
 
 \describe{
-    \item{\code{control}:}{A list containing control parameters passed to 
+    \item{\code{integration.ngh}:}{Integer. The number of Gauss-Hermite
+      quadrature points (per dimension) used for numerical integration.
+      The default is 21. Numerical integration is used when
+      \code{estimator = "MML"}, and for two-level models with random
+      slopes for \emph{latent} covariates (the \code{rv()} modifier;
+      only the latent-covariate slopes are integrated numerically, all
+      other random effects are handled in closed form).}
+    \item{\code{control}:}{A list containing control parameters passed to
       the external optimizer. By default, lavaan uses \code{"nlminb"}. 
       See the manpage of \code{\link{nlminb}} for an overview of the control 
       parameters. If another (external) optimizer is selected, see the
@@ -361,26 +576,51 @@ Optimization options:
       equality constraints (i.e., the model syntax
       does not include any "==", ">" or "<" operators),
       the available options are \code{"nlminb"} (the default), \code{"BFGS"},
-      \code{"L-BFGS-B"}. These are all quasi-newton methods. A basic 
-      implementation of Gauss-Newton is also available
-      (\code{optim.method = "GN"}). The latter is the default when 
-      \code{estimator = "DLS"}.
+      \code{"L-BFGS-B"}. These are all quasi-newton methods. A
+      Gauss-Newton (Fisher scoring) method with Levenberg-Marquardt
+      damping is also available (\code{optim.method = "GN"}); it can be
+      used with the \code{"ML"}, \code{"GLS"}, \code{"WLS"},
+      \code{"DWLS"}, \code{"ULS"}, \code{"DLS"}, \code{"NTRLS"} and
+      \code{"catML"} estimators, and is the default when
+      \code{estimator = "DLS"}. For multilevel models, an EM algorithm
+      is also available (\code{optim.method = "em"}); this is the
+      default for two-level models with \code{missing = "ml"} (as the
+      EM algorithm is more robust in that setting; this also mimics
+      Mplus); see the \code{em.args} option to control the EM
+      algorithm. For two-level models with random slopes (the
+      \code{rv()} modifier), \code{optim.method = "em"} uses a
+      dedicated EM algorithm. Note that for any
+      \code{optim.method = "em"} fit, variances that are fixed to zero
+      are replaced by the (small) value \code{em.args$zerovar_offset}
+      (as in Mplus, which uses the same 'minimum variance' device); as
+      a result, the reported loglikelihood may differ slightly from an
+      \code{optim.method = "nlminb"} fit of the same model (which uses
+      the exact zero values).
       For constrained
-      optimization, the only available option is \code{"nlminb.constr"},
+      optimization, the only available option is \code{"nlminb_constr"},
       which uses an augmented Lagrangian minimization algorithm.}
     \item{\code{optim.force.converged}:}{Logical. If \code{TRUE}, pretend
       the model has converged, no matter what.}
+    \item{\code{optim.fix.saturated}:}{Logical. Only used for multilevel
+      models. If \code{TRUE} (the default), and one or more blocks (levels)
+      of the model are saturated (i.e., all variances/covariances and
+      means/intercepts of the observed variables of that block are free
+      and unconstrained), the free parameters of these blocks are
+      (temporarily) fixed to their h1 (unrestricted model) estimates during
+      optimization, as their estimated values are already known. This often
+      helps convergence. After the optimization, they are treated as free
+      parameters again (e.g., when standard errors are computed).}
     \item{\code{optim.dx.tol}}{Numeric. Tolerance used for checking if
       the elements of the (unscaled) gradient are all zero (in absolute 
       value). The default value is 0.001.}
-    \item{\code{optim.gn.tol.x}:}{Numeric. Only used when 
-      \code{optim.method = "GN"}. Optimization stops when
-      the root mean square of the difference between the old and new
-      parameter values are smaller than this tolerance value. Default is
-      \code{1e-05} for DLS estimation and \code{1e-07} otherwise.}
-    \item{\code{optim.gn.iter.max}:}{Integer. Only used when 
-      \code{optim.method = "GN"}. The maximum number of GN iterations. 
-      The default is 200.}
+    \item{\code{gn.args}:}{List. Options related to the Gauss-Newton
+      optimizer (\code{optim.method = "GN"}). The default values are
+      \code{gn.args = list(max_iter = 200, tol_x = 1e-05,
+      tol_g = 1e-06)}. The \code{max_iter} element sets the maximum
+      number of Gauss-Newton iterations. Optimization stops when either
+      the (scaled) gradient of the discrepancy function is smaller than
+      \code{tol_g}, or the root mean square of the difference between
+      the old and new parameter values is smaller than \code{tol_x}.}
     \item{\code{bounds}:}{Only used if \code{optim.method = "nlminb"}.
       If logical: \code{FALSE} implies no bounds are imposed on the parameters.
       If \code{TRUE}, this implies \code{bounds = "wide"}. If character,
@@ -401,7 +641,7 @@ Optimization options:
       list are \code{lower}, \code{upper}, \code{lower.factor} and 
       \code{upper.factor}. All of these accept a vector. The \code{lower} and
       \code{upper} elements indicate for which type of parameters bounds
-      should be computed. Possible choice are \code{"ov.var"}, \code{"lv.var"},
+      should be computed. Possible choices are \code{"ov.var"}, \code{"lv.var"},
       \code{"loadings"} and \code{"covariances"}. The \code{lower.factor} and 
       \code{upper.factor} elements should have the same length as the 
       \code{lower} and \code{upper} elements respectively. They indicate the
@@ -410,8 +650,43 @@ Optimization options:
       \code{min.reliability.marker} which sets the lower bound for the
       reliability of the marker indicator (if any) of each factor 
       (default is 0.1). Finally, the \code{min.var.lv.endo} element indicates
-      the lower bound of the variance of any endogenous latent variance
+      the lower bound of the variance of any endogenous latent variable
       (default is 0.0).}
+    \item{\code{em.args}:}{List. Options related to the EM algorithm that
+      is used to estimate the model parameters when
+      \code{optim.method = "em"} (currently only available for multilevel
+      models, with complete or missing data). The default values are
+      \code{em.args = list(max_iter =
+      10000, fx_tol = 1e-08, dx_tol = 1e-04, zerovar_offset = 1e-04,
+      acceleration = "squarem", fused = TRUE)}.
+      The \code{max_iter} element sets the maximum number of EM
+      iterations. The EM algorithm stops when either the change in the
+      loglikelihood is smaller than \code{fx_tol}, or the largest absolute
+      change in the parameter values is smaller than \code{dx_tol}.
+      The \code{zerovar_offset} element is used as the starting value for
+      variances that are fixed to zero, as the EM algorithm cannot handle
+      exact zero variances. The \code{acceleration} element controls
+      whether the EM iterations are accelerated by the SQUAREM scheme,
+      and the \code{fused} element controls whether the loglikelihood is
+      computed as a byproduct of the E-step (see the \code{em.h1.args}
+      option for details on both). If the \code{nlminb_handoff} element
+      is \code{TRUE} (the default), and the EM iterations end with a
+      non-negligible gradient (larger than \code{dx_tol}; this typically
+      happens when the loglikelihood stalls before the gradient has
+      converged), the solution is refined by a quasi-Newton (nlminb)
+      run, warm-started at the EM values; the refined solution is only
+      accepted if nlminb converges to an (at least) equally good
+      solution; otherwise, the EM solution is retained. If, in addition,
+      the \code{early_handoff} element is \code{TRUE} (the default), the
+      EM phase stops early (using a loosened tolerance,
+      \code{max(fx_tol, 0.001)}), as it only needs to provide a reliable
+      warm start for nlminb; this is usually considerably faster, and
+      gives the same solution; if nlminb fails from the early start, a
+      safety net resumes the EM iterations with the strict \code{fx_tol}
+      (and tries the hand-off once more), reproducing the non-early
+      behavior. If \code{verbose = TRUE}, only the EM (or SQUAREM) cycles
+      are shown; set the \code{verbose} element to \code{TRUE} to also show
+      the optimizer output of each (inner) M-step.}
 }
 
 Parallelization options (currently only used for bootstrapping):
@@ -420,9 +695,11 @@ Parallelization options (currently only used for bootstrapping):
     \item{parallel}{The type of parallel operation to be used (if any).  If
       missing, the default is \code{"no"}.  }
     \item{ncpus}{Integer: number of processes to be used in parallel operation:
-      typically one would chose this to the number of available CPUs. By
-      By default this is the number of cores (as detected by 
-      \code{parallel::detectCores()}) minus one.}
+      typically one would set this to the number of available CPUs. By
+      default this is 2 (following CRAN policy); you may set this to a higher
+      value (for example, the number of cores as detected by
+      \code{parallel::detectCores()} minus one) if you wish to use more
+      processes.}
     \item{cl}{An optional \pkg{parallel} or \pkg{snow} cluster for use if
       \code{parallel = "snow"}. If not supplied, a cluster on the local 
       machine is created for the duration of the \code{lavBootstrap} 
@@ -447,13 +724,13 @@ Categorical estimation options:
       applies for 2x2 tables. The second value for larger tables. This value 
       is added to the zero frequency in the bivariate table. If 
       \code{"default"}, the value is set depending on the \code{"mimic"}
-      option. By default, lavaan uses \code{zero.add = c(0.5. 0.0)}.}
+      option. By default, lavaan uses \code{zero.add = c(0.5, 0.0)}.}
     \item{\code{zero.keep.margins}:}{Logical. This argument only affects 
       the computation of polychoric correlations for 2x2 tables with an empty 
       cell, and where a value is added to the empty cell. If \code{TRUE}, the 
       other values of the frequency table are adjusted so that all margins are 
-      unaffected. If \code{"default"}, the value is set depending on the 
-      \code{"mimic"}. The default is \code{TRUE}.}
+      unaffected. If \code{"default"}, the value is set depending on the
+      \code{"mimic"} option. The default is \code{TRUE}.}
     \item{\code{zero.cell.warn}:}{Logical. Only used if some observed 
       endogenous variables are categorical. If \code{TRUE}, give a warning if 
       one or more cells of a bivariate frequency table are empty.}
@@ -474,7 +751,7 @@ Starting values options:
       (residual) variances, which are set to 0.7 and 1.0 respectively.
       When \code{start} is \code{"default"}, the factor loadings are
       estimated using the fabin3 estimator (tsls) per factor. The
-      residual variances of observed variables are set tot half the 
+      residual variances of observed variables are set to half the
       observed variance, and all other (residual) variances are set to 0.05.
       The remaining parameters (regression coefficients, covariances) are
       set to zero.
@@ -484,7 +761,7 @@ Starting values options:
       If \code{start} is a fitted object of class \code{\linkS4class{lavaan}},
       the estimated values of the corresponding parameters will be extracted.
       If it is a parameter table, for example the output of the
-      \code{paramaterEstimates()} function, the values of the \code{est} or
+      \code{parameterEstimates()} function, the values of the \code{est} or
       \code{start} or \code{ustart} column (whichever is found first) will be
       extracted.}
     \item{\code{rstarts}:}{Integer. The number of refits that lavaan should
@@ -514,11 +791,10 @@ Check options:
       default until 0.6-20. From 0.6-21 onwards, \code{"chol"} became the
       default (as it is much faster).}
     \item{\code{check.gradient}:}{Logical. If \code{TRUE}, and the model
-      converged, a warning
-      is given if the optimizer decided that a (local) solution has
-      been found, while not all elements of the (unscaled) gradient (as 
-      seen by the optimizer) are (near) zero, as
-      they should be (the tolerance used is 0.001).}
+      converged, a warning is given if the optimizer reported a (local)
+      solution while not all elements of the (unscaled) gradient (as
+      seen by the optimizer) are (near) zero, as they should be (the
+      tolerance used is 0.001).}
     \item{\code{check.post}:}{Logical. If \code{TRUE}, and the model
       converged, a check is performed after (post) fitting, to verify if 
       the solution is admissible. This implies that all variances are
@@ -556,10 +832,12 @@ Miscellaneous:
       how starting values are computed, and may be used to alter the terminology
       used in the summary output, or the layout of path diagrams that are
       based on a fitted lavaan object.}
-    \item{\code{mimic}:}{If \code{"Mplus"}, an attempt is made to mimic the 
-      Mplus program. If \code{"EQS"}, an attempt is made to mimic the EQS 
-      program. If \code{"default"}, the value is (currently) set to to 
-      \code{"lavaan"}, which is very close to \code{"Mplus"}.}
+    \item{\code{mimic}:}{If \code{"Mplus"}, an attempt is made to mimic the
+      Mplus program. If \code{"EQS"}, an attempt is made to mimic the EQS
+      program. If \code{"default"}, the value is (currently) set to
+      \code{"lavaan"}, which is very close to \code{"Mplus"}. See
+      \code{\link{mimic}} for the list of options that are affected by each
+      setting.}
     \item{\code{representation}:}{If \code{"LISREL"} the classical LISREL 
       matrix representation is used to represent the model (using the all-y 
       variant). No other options are available (for now).}
@@ -573,7 +851,15 @@ Miscellaneous:
       are uncorrelated) and store the results in the baseline slot.}
     \item{\code{baseline.conditional.x.free.slopes}:}{Logical. If \code{TRUE},
       and \code{conditional.x = TRUE}, the (default) baseline model will
-      allow the slopestructure to be unrestricted.}
+      allow the slope structure to be unrestricted.}
+    \item{\code{fit.by.level}:}{Logical. Only used for multilevel models.
+      If \code{TRUE}, fit (and store) the partially saturated models that
+      are needed to compute level-specific fit measures: for each level,
+      an auxiliary model is fitted where the model at that level is
+      retained, while the model at the other level is saturated (in
+      addition, level-specific baseline models are fitted as well). See
+      the \code{level} argument of \code{\link{fitMeasures}}. Set to
+      \code{FALSE} to skip these additional model fits.}
     \item{\code{store.vcov}}{Logical. If \code{TRUE}, and \code{se=} is not
       set to \code{"none"}, store the full variance-covariance matrix of
       the model parameters in the vcov slot of the fitted lavaan object.}
@@ -585,7 +871,7 @@ Miscellaneous:
 }
 
 \seealso{
-\code{\link{lavaan}}
+\code{\link{lavaan}}, \code{\link{mimic}}, \code{\link{estimator_iv}}
 }
 
 \examples{

@@ -11,8 +11,8 @@ lav_object_cor <- function(object,
                    ordered = NULL,
                    group = NULL,
                    missing = "listwise",
-                   ov.names.x = NULL,
-                   sampling.weights = NULL,
+                   ov_names_x = NULL,
+                   sampling_weights = NULL,
                    # lavaan options
                    se = "none",
                    test = "none",
@@ -20,14 +20,15 @@ lav_object_cor <- function(object,
                    baseline = FALSE,
                    # other options (for lavaan)
                    ...,
-                   cor.smooth = FALSE,
-                   cor.smooth.tol = 1e-04, # was 1e-06 in <0.6-14
+                   cor_smooth = FALSE,
+                   cor_smooth_tol = 1e-04, # was 1e-06 in <0.6-14
                    output = "cor") {
+  dotdotdot <- list(...)
+  lav_adapt_func(environment(), dotdotdot, TRUE)
   # shortcut if object = lavaan object
   if (inherits(object, "lavaan")) {
     # check object
     object <- lav_object_check_version(object)
-    dotdotdot <- list(...)
     if (length(dotdotdot) > 0L) {
       for (j in seq_along(dotdotdot)) {
         lav_msg_warn(gettextf(
@@ -58,32 +59,32 @@ lav_object_cor <- function(object,
   }
 
   # extract sampling.weights.normalization from dots (for lav_lavdata() call)
-  dots <- list(...)
-  sampling.weights.normalization <- "total"
+  dots <- dotdotdot
+  sampling_weights_normalization <- "group"
   if (!is.null(dots$sampling.weights.normalization)) {
-    sampling.weights.normalization <- dots$sampling.weights.normalization
+    sampling_weights_normalization <- dots$sampling.weights.normalization
   }
 
 
   # check object class
   if (inherits(object, "lavData")) {
-    lav.data <- object
+    lav_data <- object
   } else if (inherits(object, "data.frame") ||
     inherits(object, "matrix")) {
     object <- as.data.frame(object)
-    NAMES <- names(object)
+    names_1 <- names(object)
     if (!is.null(group)) {
-      NAMES <- NAMES[-match(group, NAMES)]
+      names_1 <- names_1[-match(group, names_1)]
     }
-    if (!is.null(sampling.weights)) {
-      NAMES <- NAMES[-match(sampling.weights, NAMES)]
+    if (!is.null(sampling_weights)) {
+      names_1 <- names_1[-match(sampling_weights, names_1)]
     }
     if (is.logical(ordered)) {
-      ordered.flag <- ordered
-      if (ordered.flag) {
-        ordered <- NAMES
-        if (length(ov.names.x) > 0L) {
-          ordered <- ordered[-which(ordered %in% ov.names.x)]
+      ordered_flag <- ordered
+      if (ordered_flag) {
+        ordered <- names_1
+        if (length(ov_names_x) > 0L) {
+          ordered <- ordered[-which(ordered %in% ov_names_x)]
         }
       } else {
         ordered <- character(0L)
@@ -96,22 +97,22 @@ lav_object_cor <- function(object,
       ordered <- character(0L)
     } else {
       # check if all names in "ordered" occur in the dataset?
-      missing.idx <- which(!ordered %in% NAMES)
-      if (length(missing.idx) > 0L) {
+      missing_idx <- which(!ordered %in% names_1)
+      if (length(missing_idx) > 0L) {
         lav_msg_warn(gettextf(
           "ordered variable(s): %s could not be found
           in the data and will be ignored",
-          lav_msg_view(ordered[missing.idx])))
+          lav_msg_view(ordered[missing_idx])))
       }
     }
-    lav.data <- lav_lavdata(
+    lav_data <- lav_lavdata(
       data = object, group = group,
-      ov.names = NAMES, ordered = ordered,
-      sampling.weights = sampling.weights,
-      ov.names.x = ov.names.x,
+      ov_names = names_1, ordered = ordered,
+      sampling_weights = sampling_weights,
+      ov_names_x = ov_names_x,
       lavoptions = list(
         missing = missing,
-        sampling.weights.normalization = sampling.weights.normalization
+        sampling.weights.normalization = sampling_weights_normalization
       )
     )
   } else {
@@ -121,7 +122,7 @@ lav_object_cor <- function(object,
   }
 
   # set default estimator if se != "none"
-  categorical <- any(lav.data@ov$type == "ordered")
+  categorical <- any(lav_data@ov$type == "ordered")
   if (se != "none" && estimator == "none") {
     if (categorical) {
       estimator <- "WLSMV"
@@ -132,23 +133,24 @@ lav_object_cor <- function(object,
 
   # extract more partable options from dots
   meanstructure <- FALSE
-  fixed.x <- FALSE
+  fixed_x <- FALSE
   mimic <- "lavaan"
-  conditional.x <- FALSE
+  conditional_x <- FALSE
   if (!is.null(dots$meanstructure)) {
     meanstructure <- dots$meanstructure
   }
-  if (lav.data@ngroups > 1L || categorical || tolower(missing) %in% c("ml", "fiml", "direct")) {
+  if (lav_data@ngroups > 1L || categorical ||
+      tolower(missing) %in% c("ml", "fiml", "direct")) {
     meanstructure <- TRUE
   }
   if (!is.null(dots$fixed.x)) {
-    fixed.x <- dots$fixed.x
+    fixed_x <- dots$fixed.x
   }
   if (!is.null(dots$mimic)) {
     mimic <- dots$mimic
   }
   if (!is.null(dots$conditional.x)) {
-    conditional.x <- dots$conditional.x
+    conditional_x <- dots$conditional.x
   }
 
   # override, only for backwards compatibility (eg moments() in JWileymisc)
@@ -157,47 +159,47 @@ lav_object_cor <- function(object,
   # }
 
   # generate partable for unrestricted model
-  PT.un <-
-    lav_partable_unrestricted(
+  pt_un <-
+    lav_pt_unrestricted(
       lavobject = NULL,
-      lavdata = lav.data,
+      lavdata = lav_data,
       lavoptions = list(
         meanstructure = meanstructure,
-        fixed.x = fixed.x,
-        conditional.x = conditional.x,
+        fixed.x = fixed_x,
+        conditional.x = conditional_x,
         # sampling.weights.normalization = sampling.weights.normalization,
         group.w.free = FALSE,
         missing = missing,
         estimator = estimator,
         mimic = mimic
       ),
-      sample.cov = NULL,
-      sample.mean = NULL,
-      sample.th = NULL
+      sample_cov = NULL,
+      sample_mean = NULL,
+      sample_th = NULL
     )
 
 
-  FIT <- lavaan(
-    slotParTable = PT.un, slotData = lav.data,
+  fit <- do.call(lavaan, c(list(
+    slot_par_table = pt_un, slot_data = lav_data,
     model.type = "unrestricted",
     missing = missing,
     baseline = baseline, h1 = TRUE, # must be TRUE!
-    se = se, test = test, estimator = estimator, ...
+    se = se, test = test, estimator = estimator), dotdotdot)
   )
 
-  out <- lav_object_cor_output(FIT, output = output)
+  out <- lav_object_cor_output(fit, output = output)
 
   # smooth correlation matrix? (only if output = "cor")
-  if (output == "cor" && cor.smooth) {
-    tmp.attr <- attributes(out)
-    out <- cov2cor(lav_matrix_symmetric_force_pd(out, tol = cor.smooth.tol))
+  if (output == "cor" && cor_smooth) {
+    tmp_attr <- attributes(out)
+    out <- cov2cor(lav_mat_sym_force_pd(out, tol = cor_smooth_tol))
     # we lost most of the attributes
-    attributes(out) <- tmp.attr
+    attributes(out) <- tmp_attr
   }
 
   out
 }
-lavCor <- lav_object_cor  # synonym #nolint
+lavCor <- lav_alias("lav_object_cor") # synonym #nolint
 
 lav_object_cor_output <- function(object, output = "cor") {
   # check output

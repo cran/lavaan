@@ -1,4 +1,4 @@
-lav_lavaan_step14_test <- function(lavoptions = NULL,
+lav_step14_test <- function(lavoptions = NULL,
                                    lavmodel = NULL,
                                    lavsamplestats = NULL,
                                    lavdata = NULL,
@@ -7,7 +7,7 @@ lav_lavaan_step14_test <- function(lavoptions = NULL,
                                    lavimplied = NULL,
                                    lavh1 = NULL,
                                    x = NULL,
-                                   VCOV = NULL, # nolint
+                                   vcov = NULL,
                                    lavloglik = NULL) {
   # # # # # # # # # # #
   # #  14. lavtest # #
@@ -33,7 +33,7 @@ lav_lavaan_step14_test <- function(lavoptions = NULL,
       lavh1 = lavh1,
       lavoptions = lavoptions,
       x = x,
-      VCOV = VCOV,
+      vcov_1 = vcov,
       lavdata = lavdata,
       lavcache = lavcache,
       lavloglik = lavloglik
@@ -52,11 +52,11 @@ lav_lavaan_step14_test <- function(lavoptions = NULL,
   lavtest
 }
 
-lav_lavaan_step14_fit <- function(lavpartable = NULL,
+lav_step14_fit <- function(lavpartable = NULL,
                                   lavmodel = NULL,
                                   lavimplied = NULL,
                                   x = NULL,
-                                  VCOV = NULL, # nolint
+                                  vcov = NULL,
                                   lavtest = NULL) {
   # # # # # # # # # # # #
   # #  14bis. lavfit  # # -> remove if the offending packages are fixed!!
@@ -67,8 +67,8 @@ lav_lavaan_step14_fit <- function(lavpartable = NULL,
     lavmodel = lavmodel,
     lavimplied = lavimplied,
     x = x,
-    VCOV = VCOV,
-    TEST = lavtest
+    vcov_1 = vcov,
+    test = lavtest
   )
   # lavfit <- new("Fit")
 

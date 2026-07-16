@@ -68,26 +68,57 @@ lav_options_est_ml <- function(opt) {
 
 lav_options_est_gls <- function(opt) {
   # GLS                                                            ####
-  # FIXME: catch categorical, clustered, ...
+  # FIXME: catch clustered, ...
+  if (opt$.categorical) {
+    lav_msg_stop(gettext(
+      "ordered categorical data is not supported when estimator is GLS."))
+  }
+  if (opt$.multilevel) {
+    # no two-level normal-theory weight matrix (yet); before 0.7-1 this
+    # failed silently during estimation
+    lav_msg_stop(gettext(
+      "multilevel data is not supported when estimator is GLS."))
+  }
+  # two-stage missing data: estimation uses the (EM) saturated moments, while
+  # the SEs use the robust.sem sandwich (with the two-stage NACOV) and the
+  # scaled (satorra.bentler) test; se/test/missing are set in lav_options()
+  two_stage <- any(opt$missing == c("two.stage", "robust.two.stage"))
+  if (two_stage) {
+    return(opt)
+  }
   # se
   if (opt$se == "default") {
-    opt$se <- "standard"
+    # GLS uses a normal-theory weight matrix, so the 'standard' se/test are
+    # only valid for normal, i.i.d. data. With sampling weights the moments
+    # follow the sampling design, so default to the (ADF) sandwich se and the
+    # ADF-based test instead (cf. ULS).
+    if (isTRUE(opt$.sampling.weights)) {
+      opt$se <- "robust.sem"
+    } else {
+      opt$se <- "standard"
+    }
+  } else if (opt$se == "robust") {
+    opt$se <- "robust.sem"
   }
   # test
   if (opt$test[1] == "default") {
-    opt$test <- "standard"
+    if (isTRUE(opt$.sampling.weights)) {
+      opt$test <- "browne.residual.adf"
+    } else {
+      opt$test <- "standard"
+    }
   }
-  bad.idx <- which(!opt$test %in% c(
+  bad_idx <- which(!opt$test %in% c(
     "standard", "none",
     "browne.residual.nt", # == standard
     "browne.residual.nt.model",
     "browne.residual.adf",
     "browne.residual.adf.model"
   ))
-  if (length(bad.idx) > 0L) {
+  if (length(bad_idx) > 0L) {
     lav_msg_stop(gettextf(
       "invalid value(s) in test= argument when estimator is GLS: %s.",
-      paste(opt$test[bad.idx], collapse = " ")))
+      paste(opt$test[bad_idx], collapse = " ")))
   }
   # missing
   opt$missing <- "listwise" # also pairwise?
@@ -97,7 +128,7 @@ lav_options_est_gls <- function(opt) {
 lav_options_est_ntrls <- function(opt) {
   # NTRLS (experimental)                                           ####
   # optim.gradient
-  opt$optim.gradien <- "numerical"
+  opt$optim.gradient <- "numerical"
   # se
   if (opt$se == "default") {
     opt$se <- "standard"
@@ -106,17 +137,17 @@ lav_options_est_ntrls <- function(opt) {
   if (opt$test[1] == "default") {
     opt$test <- "standard"
   }
-  bad.idx <- which(!opt$test %in% c(
+  bad_idx <- which(!opt$test %in% c(
     "standard", "none",
     "browne.residual.nt",
     "browne.residual.nt.model",
     "browne.residual.adf",
     "browne.residual.adf.model"
   ))
-  if (length(bad.idx) > 0L) {
+  if (length(bad_idx) > 0L) {
     lav_msg_stop(gettextf(
       "invalid value(s) in test= argument when estimator is NTRLS: %s.",
-      paste(opt$test[bad.idx], collapse = " ")))
+      paste(opt$test[bad_idx], collapse = " ")))
   }
   # missing
   opt$missing <- "listwise"
@@ -152,25 +183,36 @@ lav_options_est_catml <- function(opt) {
 
 lav_options_est_wls <- function(opt) {
   # WLS                                                            ####
+  # two-stage missing data: see lav_options_est_gls()
+  if (any(opt$missing == c("two.stage", "robust.two.stage"))) {
+    return(opt)
+  }
   # se
   if (opt$se == "default") {
     opt$se <- "standard"
+  } else if (opt$se == "robust.sem.nt") {
+    # the WLS weight matrix is derived from the (single) NACOV slot,
+    # which must then hold the ADF Gamma; a normal-theory sandwich is
+    # not available
+    lav_msg_stop(gettext(
+      "se = \"robust.sem.nt\" is not supported when estimator is WLS;
+      use se = \"robust.sem\" instead."))
   }
   # test
   if (opt$test[1] == "default") {
     opt$test <- "standard"
   }
-  bad.idx <- which(!opt$test %in% c(
+  bad_idx <- which(!opt$test %in% c(
     "standard", "none",
     "browne.residual.nt",
     "browne.residual.nt.model",
     "browne.residual.adf", # == standard
     "browne.residual.adf.model"
   ))
-  if (length(bad.idx) > 0L) {
+  if (length(bad_idx) > 0L) {
     lav_msg_stop(gettextf(
       "invalid value(s) in test= argument when estimator is WLS: %s.",
-      paste(opt$test[bad.idx], collapse = " ")))
+      paste(opt$test[bad_idx], collapse = " ")))
   }
   # missing
   # opt$missing <- "listwise" (could be pairwise)
@@ -179,15 +221,27 @@ lav_options_est_wls <- function(opt) {
 
 lav_options_est_dls <- function(opt) {
   # DLS                                                            ####
+  # no categorical
+  if (opt$.categorical) {
+    lav_msg_stop(gettext(
+      "ordered categorical data is not supported when estimator is DLS."))
+  }
   # se
   if (opt$se == "default") {
     opt$se <- "robust.sem"
+  } else if (opt$se == "robust.sem.nt") {
+    # the DLS weight matrix is derived from the (single) NACOV slot,
+    # which must then hold the ADF Gamma; a normal-theory sandwich is
+    # not available
+    lav_msg_stop(gettext(
+      "se = \"robust.sem.nt\" is not supported when estimator is DLS;
+      use se = \"robust.sem\" instead."))
   }
   # test
   if (opt$test[1] == "default") {
     opt$test <- "satorra.bentler"
   }
-  bad.idx <- which(!opt$test %in% c(
+  bad_idx <- which(!opt$test %in% c(
     "standard", "none",
     "satorra.bentler",
     "browne.residual.nt", # == standard
@@ -195,10 +249,10 @@ lav_options_est_dls <- function(opt) {
     "browne.residual.adf",
     "browne.residual.adf.model"
   ))
-  if (length(bad.idx) > 0L) {
+  if (length(bad_idx) > 0L) {
     lav_msg_stop(gettextf(
       "invalid value(s) in test= argument when estimator is DLS: %s.",
-      paste(opt$test[bad.idx], collapse = " ")))
+      paste(opt$test[bad_idx], collapse = " ")))
   }
   # always include "satorra.bentler"
   if (opt$test[1] %in% c(
@@ -208,8 +262,11 @@ lav_options_est_dls <- function(opt) {
   )) {
     opt$test <- union("satorra.bentler", opt$test)
   }
-  # missing
-  opt$missing <- "listwise"
+  # missing (two-stage missing data keeps the EM moments; see
+  # lav_options_est_gls())
+  if (!any(opt$missing == c("two.stage", "robust.two.stage"))) {
+    opt$missing <- "listwise"
+  }
   # estimator.args
   if (is.null(opt$estimator.args)) {
     opt$estimator.args <- list(
@@ -236,7 +293,7 @@ lav_options_est_dls <- function(opt) {
       if (!opt$estimator.args$dls.GammaNT %in% c("sample", "model")) {
         lav_msg_stop(gettextf(
           "dls.GammaNT value in estimator.args must be either %s.",
-          lav_msg_view(c("sample", "model"), log.sep = "or")))
+          lav_msg_view(c("sample", "model"), log_sep = "or")))
       }
     }
     if (is.null(opt$estimator.args$dls.FtimesNminus1)) {
@@ -272,12 +329,13 @@ lav_options_est_dls <- function(opt) {
 lav_options_est_dwls <- function(opt) {
   # DWLS, WLSM, WLSMV, WLSMVS                                      ####
   # new in 0.6-17: if !categorical, give a warning
-  if (!opt$.categorical) {
-    lav_msg_warn(gettextf(
-      "estimator %s is not recommended for continuous data.
-      Did you forget to set the ordered= argument?",
-      dQuote(lav_options_estimatorgroup(opt$estimator))))
-  }
+  # changed in 0.7-1: catch this earlier
+  #if (!opt$.categorical) {
+  #  lav_msg_warn(gettextf(
+  #    "estimator %s is not recommended for continuous data.
+  #    Did you forget to set the ordered= argument?",
+  #    dQuote(lav_options_estimatorgroup(opt$estimator))))
+  #}
   # se
   if (opt$se == "bootstrap" &&
       opt$estimator %in% c("wlsm", "wlsmv", "wlsmvs")) {
@@ -285,21 +343,37 @@ lav_options_est_dwls <- function(opt) {
   } else if (opt$se == "default") {
     if (opt$estimator == "dwls" && !opt$.categorical) {
       # opt$se <- "standard"
-      opt$se <- "robust.sem.nt" # new in 0.6-21
+      # with continuous data, DWLS follows the same defaults as ULS: with
+      # sampling weights, use the ADF-based se (and, below, the ADF test)
+      if (isTRUE(opt$.sampling.weights)) {
+        opt$se <- "robust.sem"
+      } else {
+        opt$se <- "robust.sem.nt" # new in 0.6-21
+      }
     } else {
       opt$se <- "robust.sem"
     }
   } else if (opt$se == "robust") {
     opt$se <- "robust.sem"
+  } else if (opt$se == "robust.sem.nt" && opt$.categorical) {
+    # no normal-theory Gamma in the categorical setting
+    lav_msg_stop(gettext(
+      "se = \"robust.sem.nt\" is not available for categorical data;
+      use se = \"robust.sem\" instead."))
   }
   # test
   if (!opt$test[1] == "none") {
     if (opt$estimator == "dwls") {
       if (opt$test[1] == "default" && !opt$.categorical) {
-        #opt$test <- "standard"
-        opt$test <- "browne.residual.nt"
-        opt$standard.test <- "browne.residual.nt"
-        opt$scaled.test <- "browne.residual.nt"
+        if (opt$se == "robust.sem") { # user-specified?
+          opt$test <- "browne.residual.adf" # new in 0.7-1
+          opt$standard.test <- "browne.residual.adf"
+          opt$scaled.test <- "browne.residual.adf"
+        } else {
+          opt$test <- "browne.residual.nt" # new in 0.6-21
+          opt$standard.test <- "browne.residual.nt"
+          opt$scaled.test <- "browne.residual.nt"
+        }
       } else if (opt$test[1] == "default" && opt$.categorical) {
         opt$test <- "standard" # bad choice!
       } else {
@@ -330,6 +404,10 @@ lav_options_est_dwls <- function(opt) {
 
 lav_options_est_uls <- function(opt) {
   # ULS, ULSM, ULSMV, ULSMVS                                       ####
+  # two-stage missing data: see lav_options_est_gls()
+  if (any(opt$missing == c("two.stage", "robust.two.stage"))) {
+    return(opt)
+  }
   # se
   if (opt$se == "bootstrap" &&
       opt$estimator %in% c("ulsm", "ulsmv", "ulsmvs")) {
@@ -337,20 +415,38 @@ lav_options_est_uls <- function(opt) {
   } else if (opt$se == "default") {
     if (opt$estimator == "uls" && !opt$.categorical) {
       #opt$se <- "standard"
-      opt$se <- "robust.sem.nt" # new in 0.6-21
+      # with sampling weights, the (ADF) full Gamma is computed, so we can
+      # default to the ADF-based robust SE (and, below, the ADF-based test)
+      # instead of the normal-theory versions
+      if (isTRUE(opt$.sampling.weights)) {
+        opt$se <- "robust.sem"
+      } else {
+        opt$se <- "robust.sem.nt" # new in 0.6-21
+      }
     } else {
       opt$se <- "robust.sem"
     }
   } else if (opt$se == "robust") {
     opt$se <- "robust.sem"
+  } else if (opt$se == "robust.sem.nt" && opt$.categorical) {
+    # no normal-theory Gamma in the categorical setting
+    lav_msg_stop(gettext(
+      "se = \"robust.sem.nt\" is not available for categorical data;
+      use se = \"robust.sem\" instead."))
   }
   # test
   if (!opt$test[1] == "none") {
     if (opt$estimator == "uls") {
       if (opt$test[1] == "default" && !opt$.categorical) {
-        opt$test <- "browne.residual.nt" # new in 0.6-21
-        opt$standard.test <- "browne.residual.nt"
-        opt$scaled.test <- "browne.residual.nt"
+        if (opt$se == "robust.sem") { # user-specified?
+          opt$test <- "browne.residual.adf" # new in 0.7-1
+          opt$standard.test <- "browne.residual.adf"
+          opt$scaled.test <- "browne.residual.adf"
+        } else {
+          opt$test <- "browne.residual.nt" # new in 0.6-21
+          opt$standard.test <- "browne.residual.nt"
+          opt$scaled.test <- "browne.residual.nt"
+        }
       } else if (opt$test[1] == "default" && opt$.categorical) {
         opt$test <- "standard"
       } else {
@@ -400,7 +496,7 @@ lav_options_est_pml <- function(opt) {
   # test
   if (length(opt$test) > 1L) {
     lav_msg_stop(gettext(
-      "only a single test statistic is allow when estimator is PML."))
+      "only a single test statistic is allowed when estimator is PML."))
   }
   if (!opt$test[1] == "none") {
     opt$test <- "mean.var.adjusted"
@@ -569,34 +665,297 @@ lav_options_est_fabin <- function(opt) {
   opt
 }
 
-lav_options_est_miiv <- function(opt) {
-  # MIIV-2SLS and friends                                          ####
-  # se
-  if (opt$se == "default") {
-    opt$se <- "none" # for now
+lav_options_est_iv <- function(opt) {
+  # (MI)IV-2SLS and friends                                          ####
+
+  # the IV estimator.args use snake_case names
+  if (is.list(opt$estimator.args) && length(opt$estimator.args) > 0L) {
+    opt$estimator.args <- lav_snake_case(opt$estimator.args)
+  }
+
+  # brute-force override
+  opt$optim.method <- "noniter"
+  opt$marker.int.zero <- TRUE
+
+  # ceq.simple lets the equation-by-equation estimator honor
+  # them via a pooled (system) solve -- see lav_sem_miiv_pool_directed()
+  opt$ceq.simple <- TRUE
+
+  # missing data
+  # - two.stage / robust.two.stage: use the (saturated) EM moments for point
+  #   estimation, with standard errors corrected for the EM uncertainty (see
+  #   lav_sem_miiv_vcov()); requires the sample-statistics path
+  # - anything else falls back to listwise deletion
+  two_stage <- any(opt$missing == c("two.stage", "robust.two.stage"))
+  if (two_stage && isTRUE(opt$.categorical)) {
+    lav_msg_warn(gettext(
+      "[IV] two-stage missing-data handling is not available for categorical
+       data; using listwise deletion instead."))
+    two_stage <- FALSE
+  }
+  if (!two_stage) {
+    opt$missing <- "listwise" # for now
+  }
+
+  # se: the general missing = two.stage handling (in lav_options()) sets se to
+  # (robust.)two.stage, but the IV estimator uses its own SE machinery and
+  # reads opt$missing to pick the two-stage moment covariance; reset to
+  # "standard" here
+  if (any(opt$se == c("default", "two.stage", "robust.two.stage"))) {
+    opt$se <- "standard" # for now
   }
   # bounds
   if (!is.null(opt$bounds) && opt$bounds == "default" &&
       length(opt$optim.bounds) == 0L) {
     opt$bounds <- "standard"
   }
-  # test
-  if (opt$test == "default") {
-    opt$test <- "none" # for now
-  }
-  # missing
-  opt$missing <- "listwise" # for now
-  # estimator options
-  if (is.null(opt$estimator.args)) {
-    opt$estimator.args <- list(method = "2SLS")
-  } else {
-    if (is.null(opt$estimator.args$method)) {
-      opt$estimator.args$method <- "2SLS"
+  # test (the general two.stage handling forces satorra.bentler; reset to the
+  # IV default Browne residual test). With missing data the sample-based
+  # version is not available, so use the model-based variant.
+  if ((length(opt$test) == 1L && opt$test == "default") || two_stage) {
+    if (opt$.categorical) {
+      opt$test <- if (two_stage) {
+        "browne.residual.adf.model"
+      } else {
+        "browne.residual.adf" # always sample-based
+      }
+    } else {
+      opt$test <- if (two_stage) {
+        "browne.residual.nt.model"
+      } else {
+        "browne.residual.nt" # sample-based (especially for baseline)
+      }                       # model-based Sigma is here diagonal!
     }
   }
-  # brute-force override
-  opt$optim.method <- "noniter"
-  opt$start <- "simple"
+  opt$standard.test <- opt$test[1]
+
+  # fixed.x
+  opt$fixed.x <- FALSE # for now
+
+  # sample.icov not needed
+  opt$sample.icov <- FALSE
+
+  # no loglik
+  opt$loglik <- FALSE
+
+  # no rescale of vcov
+  opt$sample.cov.rescale <- FALSE
+
+  # estimator options
+  if (is.null(opt$estimator.args)) {
+    # create default list
+    opt$estimator.args <- list(iv_method = "2SLS",
+                               iv_samplestats = TRUE,
+                               iv_varcov_method = "RLS",
+                               iv_sargan = TRUE,
+                               iv_sargan_adjust = "none",
+                               iv_weak = "warn",
+                               iv_weak_threshold = 10,
+                               iv_vcov_stage1 = "lm.vcov.dfres",
+                               iv_vcov_stage2 = "h2",
+                               iv_vcov_gamma_modelbased = TRUE,
+                               iv_vcov_jack_numerical = FALSE,
+                               iv_vcov_jaca_numerical = FALSE,
+                               iv_vcov_jacb_numerical = FALSE,
+                               iv_mimic_ml = FALSE)
+  } else {
+    if (is.null(opt$estimator.args$iv_method)) {
+      opt$estimator.args$iv_method <- "2SLS"
+    } else if (!opt$estimator.args$iv_method %in% "2SLS") {
+      lav_msg_stop(gettext("iv_method should be 2SLS (for now)."))
+    }
+    if (is.null(opt$estimator.args$iv_samplestats)) {
+      opt$estimator.args$iv_samplestats <- TRUE
+    }
+    # [[ ]] exact match: $ would partial-match iv_sargan to iv_sargan_adjust
+    if (is.null(opt$estimator.args[["iv_sargan"]])) {
+      opt$estimator.args$iv_sargan <- TRUE
+    }
+    # multiple-comparison adjustment for the per-equation Sargan p-values
+    if (is.null(opt$estimator.args[["iv_sargan_adjust"]])) {
+      opt$estimator.args$iv_sargan_adjust <- "none"
+    } else if (!opt$estimator.args[["iv_sargan_adjust"]] %in%
+               stats::p.adjust.methods) {
+      lav_msg_stop(gettextf(
+        "iv_sargan_adjust should be one of %s.",
+        lav_msg_view(stats::p.adjust.methods, log_sep = "or")))
+    }
+    # NOTE: use [[ ]] (exact match); $ would partial-match iv_weak to
+    # iv_weak_threshold
+    if (is.null(opt$estimator.args[["iv_weak"]])) {
+      opt$estimator.args$iv_weak <- "warn"
+    } else if (!tolower(opt$estimator.args[["iv_weak"]]) %in%
+               c("warn", "prune", "none")) {
+      lav_msg_stop(gettext("iv_weak should be warn, prune, or none."))
+    }
+    if (is.null(opt$estimator.args[["iv_weak_threshold"]])) {
+      opt$estimator.args$iv_weak_threshold <- 10
+    } else if (!is.numeric(opt$estimator.args[["iv_weak_threshold"]]) ||
+               opt$estimator.args[["iv_weak_threshold"]] < 0) {
+      lav_msg_stop(gettext(
+        "iv_weak_threshold should be a non-negative number."))
+    }
+    if (is.null(opt$estimator.args$iv_vcov_stage1)) {
+      if (opt$.categorical) {
+        opt$estimator.args$iv_vcov_stage1 <- "gamma"
+      } else {
+        opt$estimator.args$iv_vcov_stage1 <- "lm.vcov.dfres"
+      }
+      if (tolower(opt$se[1]) == "none") {
+        opt$estimator.args$iv_vcov_stage1 <- "none"
+      }
+    } else if (!tolower(opt$estimator.args$iv_vcov_stage1) %in%
+               c("lm.vcov", "lm.vcov.dfres", "gamma", "none")) {
+      lav_msg_stop(gettext("iv_vcov_stage1 should be lm.vcov, lm.vcov.dfres,
+                            gamma or none."))
+    } else if (tolower(opt$estimator.args$iv_vcov_stage1) == "gamma" &&
+               !opt$estimator.args$iv_samplestats) {
+      lav_msg_stop(gettext("iv_vcov_stage1 cannot be gamma if
+                            iv_samplestats is FALSE"))
+    }
+    if (is.null(opt$estimator.args$iv_vcov_stage2)) {
+      if (tolower(opt$se[1]) == "none") {
+        opt$estimator.args$iv_vcov_stage2 <- "none"
+      } else {
+        opt$estimator.args$iv_vcov_stage2 <- "h2"
+      }
+    } else if (!tolower(opt$estimator.args$iv_vcov_stage2) %in%
+               c("h2", "delta", "none")) {
+      lav_msg_stop(gettext("iv_vcov_stage2 should be h2, delta, or none."))
+    } else if (tolower(opt$estimator.args$iv_vcov_stage2) == "h2" &&
+               !opt$estimator.args$iv_samplestats) {
+      lav_msg_stop(gettext("iv_vcov_stage2 should be delta (or none) if
+                   iv_samplestats = FALSE."))
+    }
+    if (opt$.categorical) {
+      opt$estimator.args$iv_samplestats <- TRUE
+      opt$estimator.args$iv_varcov_method = "ULS"
+    }
+    if (is.null(opt$estimator.args$iv_varcov_method)) {
+      opt$estimator.args$iv_varcov_method <- "RLS"
+    } else if (!toupper(opt$estimator.args$iv_varcov_method) %in%
+               c("ULS", "GLS", "2RLS", "RLS", "NONE")) {
+      lav_msg_stop(gettext("iv_varcov_method should be ULS, GLS, 2RLS, RLS
+                            or NONE."))
+    }
+    if (is.null(opt$estimator.args$iv_vcov_gamma_modelbased)) {
+      opt$estimator.args$iv_vcov_gamma_modelbased <- TRUE
+    }
+    if (is.null(opt$estimator.args$iv_mean_structure)) {
+      opt$estimator.args$iv_mean_structure <- "wls"
+    } else if (!tolower(opt$estimator.args$iv_mean_structure) %in%
+               c("moments", "wls")) {
+      lav_msg_stop(gettext("iv_mean_structure should be moments or wls."))
+    }
+    if (is.null(opt$estimator.args$iv_vcov_jack_numerical)) {
+      opt$estimator.args$iv_vcov_jack_numerical <- FALSE
+    }
+    if (is.null(opt$estimator.args$iv_vcov_jaca_numerical)) {
+      opt$estimator.args$iv_vcov_jaca_numerical <- FALSE
+    }
+    if (is.null(opt$estimator.args$iv_vcov_jacb_numerical)) {
+      opt$estimator.args$iv_vcov_jacb_numerical <- FALSE
+    }
+    if (is.null(opt$estimator.args$iv_mimic_ml)) {
+      opt$estimator.args$iv_mimic_ml <- FALSE
+    } else if (!is.logical(opt$estimator.args$iv_mimic_ml) ||
+               length(opt$estimator.args$iv_mimic_ml) != 1L) {
+      lav_msg_stop(gettext("iv_mimic_ml should be a single logical (TRUE/FALSE)."))
+    }
+  }
+
+  # iv_mimic_ml: use the (maximum-likelihood) divisor N everywhere instead of
+  # the default unbiased divisors
+  if (isTRUE(opt$estimator.args$iv_mimic_ml)) {
+    opt$sample.cov.rescale <- TRUE
+  }
+
+  if (two_stage) {
+    opt$estimator.args$iv_samplestats <- TRUE
+    if (tolower(opt$se) != "none" &&
+        tolower(opt$estimator.args$iv_vcov_stage1) %in%
+          c("lm.vcov", "lm.vcov.dfres")) {
+      opt$estimator.args$iv_vcov_stage1 <- "gamma"
+    }
+  }
+
+  # override test if iv_varcov_method is "none"
+  if (tolower(opt$estimator.args$iv_varcov_method) == "none") {
+    opt$test <- "none"
+    opt$standard.test <- "none"
+  }
+
+  opt
+}
+
+# normalize the rbm.method estimator.arg (short forms allowed)
+# ("none" is an undocumented value that falls back to plain ML; kept for
+#  debugging / parity checks)
+lav_options_est_rbm_method <- function(x) {
+  if (length(x) == 0L) {
+    return("implicit")
+  }
+  x <- tolower(as.character(x)[1L])
+  if (x %in% c("none", "ml", "false")) {
+    "none"
+  } else if (startsWith(x, "e")) {
+    "explicit" # explicit, erbm, e
+  } else if (startsWith(x, "i")) {
+    "implicit" # implicit, irbm, i
+  } else {
+    lav_msg_stop(gettextf(
+      "estimator.args$rbm.method must be one of %s.",
+      lav_msg_view(c("implicit", "explicit"), log_sep = "or")))
+  }
+}
+
+lav_options_est_rbm <- function(opt) {
+  # RBM reduced-bias M-estimation (continuous SEM, for now)  # FIXME
+  #
+  # penalized-ML point estimation; the discrepancy, implied moments, loglik,
+  # test and information matrices are all the ML ones, so we keep the estimator
+  # as "ml" internally. The dedicated fit function is triggered in step 11 by
+  # the presence of estimator.args$rbm.method (the optimizer itself is nlminb).
+
+  # estimator.args
+  if (is.null(opt$estimator.args)) {
+    opt$estimator.args <- list(rbm.method = "implicit")
+  } else {
+    opt$estimator.args$rbm.method <-
+      lav_options_est_rbm_method(opt$estimator.args$rbm.method)
+  }
+
+  # information: the penalty/bias need the observed information
+  opt$information[1] <- "observed"
+  if (length(opt$information) > 1L &&
+      opt$information[2] == "default") {
+    opt$information[2] <- "observed"
+  }
+
+  # se: sandwich by default
+  if (opt$se == "default") {
+    opt$se <- "robust.huber.white"
+  } else if (opt$se == "robust") {
+    opt$se <- "robust.huber.white"
+  }
+
+  # test
+  if (opt$test[1] == "default") {
+    opt$test <- "standard"
+  }
+
+  # missing
+  if (opt$missing == "default") {
+    opt$missing <- "listwise" # for now
+  }
+
+  # the actual optimizer is nlminb (the rbm fit is triggered in step 11 by
+  # estimator.args$rbm.method)
+  opt$optim.method <- "nlminb"
+
+  # internally, treat as ML for all downstream machinery
+  opt$estimator <- "ml"
+
   opt
 }
 

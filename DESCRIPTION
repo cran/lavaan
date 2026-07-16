@@ -1,6 +1,6 @@
 Package: lavaan
 Title: Latent Variable Analysis
-Version: 0.6-21
+Version: 0.7-2
 Authors@R: c(person(given   = "Yves", family = "Rosseel",
                     role    = c("aut", "cre"),
                     email   = "Yves.Rosseel@UGent.be",
@@ -64,10 +64,11 @@ Imports: methods, stats4, stats, utils, graphics, MASS, mnormt,
 BugReports: https://github.com/yrosseel/lavaan/issues
 License: GPL (>= 2)
 LazyData: yes
+LazyDataCompression: xz
 ByteCompile: true
 URL: https://lavaan.ugent.be
 NeedsCompilation: no
-Packaged: 2025-12-20 16:39:17 UTC; yves
+Packaged: 2026-07-16 15:01:49 UTC; yves
 Author: Yves Rosseel [aut, cre] (ORCID:
     <https://orcid.org/0000-0002-4129-4477>),
   Terrence D. Jorgensen [aut] (ORCID:
@@ -89,4 +90,4 @@ Author: Yves Rosseel [aut, cre] (ORCID:
   Franz Classe [ctb]
 Maintainer: Yves Rosseel <Yves.Rosseel@UGent.be>
 Repository: CRAN
-Date/Publication: 2025-12-21 08:40:02 UTC
+Date/Publication: 2026-07-16 21:00:07 UTC

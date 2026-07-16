@@ -1,70 +1,164 @@
 # model gradient
 
-lav_model_gradient <- function(lavmodel = NULL,
-                               GLIST = NULL,
+lav_model_grad <- function(lavmodel = NULL,
+                               glist = NULL,
                                lavsamplestats = NULL,
                                lavdata = NULL,
                                lavcache = NULL,
                                type = "free",
-                               group.weight = TRUE,
-                               Delta = NULL,
-                               m.el.idx = NULL,
-                               x.el.idx = NULL,
-                               ceq.simple = FALSE) {
+                               group_weight = TRUE,
+                               delta = NULL,
+                               m_el_idx = NULL,
+                               x_el_idx = NULL,
+                               ceq_simple = FALSE) {
   nmat <- lavmodel@nmat
   estimator <- lavmodel@estimator
   representation <- lavmodel@representation
   meanstructure <- lavmodel@meanstructure
   categorical <- lavmodel@categorical
-  group.w.free <- lavmodel@group.w.free
-  fixed.x <- lavmodel@fixed.x
-  conditional.x <- lavmodel@conditional.x
-  num.idx <- lavmodel@num.idx
-  th.idx <- lavmodel@th.idx
-  nx.free <- lavmodel@nx.free
-  estimator.args <- lavmodel@estimator.args
+  group_w_free <- lavmodel@group.w.free
+  # fixed_x <- lavmodel@fixed.x
+  conditional_x <- lavmodel@conditional.x
+  num_idx <- lavmodel@num.idx
+  th_idx <- lavmodel@th.idx
+  nx_free <- lavmodel@nx.free
+  estimator_args <- lavmodel@estimator.args
 
   # state or final?
-  if (is.null(GLIST)) GLIST <- lavmodel@GLIST
+  if (is.null(glist)) glist <- lavmodel@GLIST
+
+  # random slopes? (rv() modifier): analytic gradient (adjoint pass +
+  # a small Jacobian of the implied map); falls back to a numerical
+  # approximation of the gradient of the objective if the analytic
+  # path is not available
+  if (length(lavmodel@rv.ov) > 0L || length(lavmodel@rv.lv) > 0L) {
+    if (type != "free") {
+      lav_msg_fixme(
+        "gradient with type != \"free\" is not available for models
+         with random slopes")
+    }
+    x0 <- lav_model_get_parameters(lavmodel, glist = glist)
+
+    # the rs cache
+    rs <- NULL
+    if (!is.null(lavcache)) {
+      rs <- lavcache[[1]]$rs
+    }
+    if (is.null(rs) && !is.null(lavdata)) {
+      rs_info <- try(lav_mvn_cl_rs_info(lavmodel = lavmodel,
+                                        lavdata = lavdata),
+                     silent = TRUE)
+      if (!inherits(rs_info, "try-error")) {
+        rs <- list(
+          info = rs_info,
+          stats = lav_mvn_cl_rs_stats(
+            y1 = lavdata@X[[1]], lp = lavdata@Lp[[1]],
+            rs_info = rs_info
+          )
+        )
+      }
+    }
+    if (!is.null(rs)) {
+      lavmodel2 <- lav_model_set_parameters(lavmodel, x = x0)
+      dx <- try(lav_mvn_cl_rs_grad(lavmodel = lavmodel2, rs = rs),
+                silent = TRUE)
+      if (!inherits(dx, "try-error") && !is.null(dx)) {
+        # match the objective scale (-2 loglik / (2 N))
+        return(dx / (2 * lavsamplestats@ntotal))
+      }
+    }
+
+    # numerical fallback
+    obj_f <- function(x) {
+      lavmodel2 <- lav_model_set_parameters(lavmodel, x = x)
+      as.numeric(lav_model_objective(
+        lavmodel = lavmodel2,
+        lavsamplestats = lavsamplestats, lavdata = lavdata,
+        lavcache = lavcache
+      ))
+    }
+    dx <- lav_func_grad_simple(func = obj_f, x = x0)
+    return(dx)
+  }
 
   if (estimator == "REML") lav_msg_warn(gettext(
-    "analytical gradient not implement; use numerical approximation"))
+    "analytical gradient not implemented; use numerical approximation"))
 
   # group.weight
   # FIXME --> block.weight
-  if (group.weight) {
+  if (group_weight) {
     if (estimator %in% c("ML", "PML", "FML", "MML", "REML", "NTRLS", "catML")) {
-      group.w <- (unlist(lavsamplestats@nobs) / lavsamplestats@ntotal)
+      group_w <- (unlist(lavsamplestats@nobs) / lavsamplestats@ntotal)
     } else if (estimator == "DLS") {
-      if (estimator.args$dls.FtimesNminus1) {
-        group.w <- ((unlist(lavsamplestats@nobs) - 1) / lavsamplestats@ntotal)
+      if (estimator_args$dls.FtimesNminus1) {
+        group_w <- ((unlist(lavsamplestats@nobs) - 1) / lavsamplestats@ntotal)
       } else {
-        group.w <- (unlist(lavsamplestats@nobs) / lavsamplestats@ntotal)
+        group_w <- (unlist(lavsamplestats@nobs) / lavsamplestats@ntotal)
       }
     } else {
       # FIXME: double check!
-      group.w <- ((unlist(lavsamplestats@nobs) - 1) / lavsamplestats@ntotal)
+      group_w <- ((unlist(lavsamplestats@nobs) - 1) / lavsamplestats@ntotal)
     }
   } else {
-    group.w <- rep(1.0, lavmodel@nblocks)
+    group_w <- rep(1.0, lavmodel@nblocks)
   }
 
+  # GLS: for single-level complete-data unconditional GLS, the weight
+  # matrix is a simple function of the sample moments:
+  #   WLS.V = bdiag(S.inv,  0.5 t(D) (S.inv %x% S.inv) D)
+  # so the gradient never needs the full WLS.V matrix:
+  # - gls_omega_flag: use the same Omega ('POST') approach as ML
+  #   (see lav_model_omega); no Delta needed at all
+  # - gls_stream_flag: keep the Delta-based *LS route, but compute
+  #   WLS.V %*% diff without forming WLS.V (composites, type != "free")
+  # excluded (not this simple Kronecker sandwich, or broken/rare):
+  # multilevel, conditional.x, (partial) correlation structures,
+  # group.w.free, missing data
+  gls_stream_flag <- (estimator == "GLS" &&
+    !lavmodel@multilevel &&
+    !conditional_x &&
+    !lavmodel@correlation &&
+    !group_w_free &&
+    !lavsamplestats@missing.flag)
+  gls_omega_flag <- (gls_stream_flag &&
+    type == "free" &&
+    !lavmodel@composites)
+
+  # ULS/DWLS (continuous): the weight matrix is diagonal (the identity
+  # for ULS), so the same Omega approach applies, with
+  # omega = [unvech(WLS.VD) *] (S - Sigma) with a doubled diagonal --
+  # so that 0.5 t(D) vec(omega) == WLS.VD * vech(S - Sigma) -- and
+  # omega_mu = [WLS.VD_mean *] (ybar - mu); no Delta needed at all
+  uls_omega_flag <- (estimator %in% c("ULS", "DWLS") &&
+    type == "free" &&
+    !categorical &&
+    !lavmodel@multilevel &&
+    !conditional_x &&
+    !lavmodel@correlation &&
+    !lavmodel@composites &&
+    !group_w_free &&
+    !lavsamplestats@missing.flag &&
+    (estimator == "ULS" || !is.null(lavsamplestats@WLS.VD[[1]])))
+
   # do we need WLS.est?
-  if (estimator %in% c("WLS", "DWLS", "ULS", "GLS", "NTRLS", "DLS")) {
+  if (estimator %in% c("WLS", "NTRLS", "DLS") ||
+    (estimator == "GLS" && !gls_omega_flag) ||
+    (estimator %in% c("ULS", "DWLS") && !uls_omega_flag)) {
     # always compute WLS.est
-    WLS.est <- lav_model_wls_est(lavmodel = lavmodel, GLIST = GLIST) # ,
+    wls_est <- lav_model_wls_est(lavmodel = lavmodel, glist = glist) # ,
     # cov.x = lavsamplestats@cov.x)
   }
 
-  if (estimator %in% c("ML", "PML", "FML", "REML", "NTRLS", "catML")) {
+  if (estimator %in% c("ML", "PML", "FML", "REML", "NTRLS", "catML") ||
+    gls_omega_flag || uls_omega_flag) {
     # compute moments for all groups
     # if(conditional.x) {
     #    Sigma.hat <- lav_model_cond2joint_sigma(lavmodel = lavmodel,
     #                     GLIST = GLIST,
     #                     extra = (estimator %in% c("ML", "REML","NTRLS")))
     # } else {
-    Sigma.hat <- lav_model_sigma(
-      lavmodel = lavmodel, GLIST = GLIST,
+    sigma_hat <- lav_model_sigma(
+      lavmodel = lavmodel, glist = glist,
       extra = (estimator %in% c(
         "ML", "REML",
         "NTRLS", "catML"
@@ -76,33 +170,33 @@ lav_model_gradient <- function(lavmodel = NULL,
       # if(conditional.x) {
       #    Mu.hat <- lav_model_mu(lavmodel = lavmodel, GLIST = GLIST)
       # } else {
-      Mu.hat <- lav_model_mu(lavmodel = lavmodel, GLIST = GLIST)
+      mu_hat <- lav_model_mu(lavmodel = lavmodel, glist = glist)
       # }
     }
 
     if (categorical) {
-      TH <- lav_model_th(lavmodel = lavmodel, GLIST = GLIST)
+      th <- lav_model_th(lavmodel = lavmodel, glist = glist)
     }
 
-    if (conditional.x) {
-      PI <- lav_model_pi(lavmodel = lavmodel, GLIST = GLIST)
+    if (conditional_x) {
+      pi0 <- lav_model_pi(lavmodel = lavmodel, glist = glist)
     } else if (estimator == "PML") {
-      PI <- vector("list", length = lavmodel@nblocks)
+      pi0 <- vector("list", length = lavmodel@nblocks)
     }
 
-    if (group.w.free) {
-      GW <- lav_model_gw(lavmodel = lavmodel, GLIST = GLIST)
-    }
-  } else if (estimator == "DLS" && estimator.args$dls.GammaNT == "model") {
-    Sigma.hat <- lav_model_sigma(
-      lavmodel = lavmodel, GLIST = GLIST,
+    # if (group_w_free) {
+    #   gw <- lav_model_gw(lavmodel = lavmodel, glist = glist)
+    # }
+  } else if (estimator == "DLS" && estimator_args$dls.GammaNT == "model") {
+    sigma_hat <- lav_model_sigma(
+      lavmodel = lavmodel, glist = glist,
       extra = FALSE
     )
-    Mu.hat <- lav_model_mu(lavmodel = lavmodel, GLIST = GLIST)
+    mu_hat <- lav_model_mu(lavmodel = lavmodel, glist = glist)
   } else if (estimator == "MML") {
-    TH <- lav_model_th(lavmodel = lavmodel, GLIST = GLIST)
-    THETA <- lav_model_theta(lavmodel = lavmodel, GLIST = GLIST)
-    GW <- lav_model_gw(lavmodel = lavmodel, GLIST = GLIST)
+    th <- lav_model_th(lavmodel = lavmodel, glist = glist)
+    mm_theta <- lav_model_theta(lavmodel = lavmodel, glist = glist)
+    # gw <- lav_model_gw(lavmodel = lavmodel, glist = glist)
   }
 
   # four approaches (FIXME!!!! merge this!)
@@ -114,75 +208,79 @@ lav_model_gradient <- function(lavmodel = NULL,
   # - PML/FML/MML: custom
 
   # composites?
-  composites.flag <- lavmodel@composites
+  composites_flag <- lavmodel@composites
 
-  # 1. ML approach
-  if ((estimator == "ML" || estimator == "REML" || estimator == "catML") &&
-    lavdata@nlevels == 1L && !composites.flag &&
-    !lavmodel@conditional.x) {
-	correlation <- lavmodel@correlation
+  # 1. ML approach (also GLS/ULS since 0.7-1, see the omega flags above)
+  if (((estimator == "ML" || estimator == "REML" || estimator == "catML") &&
+    lavdata@nlevels == 1L && !composites_flag &&
+    !lavmodel@conditional.x) || gls_omega_flag || uls_omega_flag) {
+  correlation <- lavmodel@correlation
     if (meanstructure) {
-      Omega <- lav_model_omega(
-        Sigma.hat = Sigma.hat, Mu.hat = Mu.hat,
+      omega <- lav_model_omega(
+        sigma_hat = sigma_hat, mu_hat = mu_hat,
         lavsamplestats = lavsamplestats,
         estimator = estimator,
+        estimator_args = estimator_args,
         meanstructure = TRUE,
-        conditional.x = conditional.x,
-		correlation = correlation
+        conditional_x = conditional_x,
+    correlation = correlation, num_idx = num_idx
       )
-      Omega.mu <- attr(Omega, "mu")
+      omega_mu <- attr(omega, "mu")
     } else {
-      Omega <- lav_model_omega(
-        Sigma.hat = Sigma.hat, Mu.hat = NULL,
+      omega <- lav_model_omega(
+        sigma_hat = sigma_hat, mu_hat = NULL,
         lavsamplestats = lavsamplestats,
         estimator = estimator,
+        estimator_args = estimator_args,
         meanstructure = FALSE,
-        conditional.x = conditional.x,
-		correlation = correlation
+        conditional_x = conditional_x,
+    correlation = correlation, num_idx = num_idx
       )
-      Omega.mu <- vector("list", length = lavmodel@nblocks)
+      omega_mu <- vector("list", length = lavmodel@nblocks)
     }
 
     # compute DX (for all elements in every model matrix)
-    DX <- vector("list", length = length(GLIST))
+    dx_1 <- vector("list", length = length(glist))
 
     for (g in 1:lavmodel@nblocks) {
       # which mm belong to group g?
-      mm.in.group <- 1:nmat[g] + cumsum(c(0, nmat))[g]
-      mm.names <- names(GLIST[mm.in.group])
+      mm_in_group <- 1:nmat[g] + cumsum(c(0, nmat))[g]
+      mm_names <- names(glist[mm_in_group])
 
       if (representation == "LISREL") {
-        DX.group <- lav_lisrel_df_dmlist(
-          GLIST[mm.in.group],
-          Omega[[g]],
-          Omega.mu[[g]]
+        dx_group <- lav_lisrel_df_dmlist(
+          glist[mm_in_group],
+          omega[[g]],
+          omega_mu[[g]]
         )
 
         # FIXME!!!
         # add empty gamma
         if (lavmodel@conditional.x) {
-          DX.group$gamma <- lavmodel@GLIST$gamma
+          dx_group$gamma <- lavmodel@GLIST$gamma
         }
 
         # only save what we need
-        DX[mm.in.group] <- DX.group[mm.names]
+        dx_1[mm_in_group] <- dx_group[mm_names]
       } else if (representation == "RAM") {
-        DX.group <- lav_ram_df(
-          GLIST[mm.in.group],
-          Omega[[g]],
-          Omega.mu[[g]]
+        dx_group <- lav_ram_df(
+          glist[mm_in_group],
+          omega[[g]],
+          omega_mu[[g]]
         )
         # only save what we need
-        DX[mm.in.group] <- DX.group[mm.names]
+        dx_1[mm_in_group] <- dx_group[mm_names]
       } else {
         lav_msg_stop(gettext(
           "only LISREL and RAM representation has been implemented for now"))
       }
 
       # weight by group
-      if (lavmodel@nblocks > 1L) {
-        for (mm in mm.in.group) {
-          DX[[mm]] <- group.w[g] * DX[[mm]]
+      # (also for a single group when group_w != 1; for ML the single-group
+      #  weight is always nobs/ntotal == 1, but for GLS it is (nobs-1)/ntotal)
+      if (lavmodel@nblocks > 1L || group_w[g] != 1.0) {
+        for (mm in mm_in_group) {
+          dx_1[[mm]] <- group_w[g] * dx_1[[mm]]
         }
       }
     }
@@ -193,49 +291,117 @@ lav_model_gradient <- function(lavmodel = NULL,
       if (lavmodel@ceq.simple.only) { # new in 0.6-11
         dx <- numeric(lavmodel@nx.unco)
         for (g in 1:lavmodel@nblocks) {
-          mm.in.group <- 1:nmat[g] + cumsum(c(0, nmat))[g]
-          for (mm in mm.in.group) {
-            m.free.idx <- lavmodel@m.free.idx[[mm]]
-            x.unco.idx <- lavmodel@x.unco.idx[[mm]]
-            dx[x.unco.idx] <- DX[[mm]][m.free.idx]
+          mm_in_group <- 1:nmat[g] + cumsum(c(0, nmat))[g]
+          for (mm in mm_in_group) {
+            m_free_idx <- lavmodel@m.free.idx[[mm]]
+            x_unco_idx <- lavmodel@x.unco.idx[[mm]]
+            dx[x_unco_idx] <- dx_1[[mm]][m_free_idx]
           }
         }
-        if (ceq.simple) {
+        if (ceq_simple) {
           dx <- drop(crossprod(lavmodel@ceq.simple.K, dx))
         }
       } else {
-        dx <- numeric(nx.free)
+        dx <- numeric(nx_free)
         for (g in 1:lavmodel@nblocks) {
-          mm.in.group <- 1:nmat[g] + cumsum(c(0, nmat))[g]
-          for (mm in mm.in.group) {
-            m.free.idx <- lavmodel@m.free.idx[[mm]]
-            x.free.idx <- lavmodel@x.free.idx[[mm]]
-            dx[x.free.idx] <- DX[[mm]][m.free.idx]
+          mm_in_group <- 1:nmat[g] + cumsum(c(0, nmat))[g]
+          for (mm in mm_in_group) {
+            m_free_idx <- lavmodel@m.free.idx[[mm]]
+            x_free_idx <- lavmodel@x.free.idx[[mm]]
+            dx[x_free_idx] <- dx_1[[mm]][m_free_idx]
           }
         }
       }
     } else {
-      dx <- DX
+      dx <- dx_1
       # handle equality constraints
       ### FIXME!!!! TODO!!!!
     }
   } else # ML
 
+  # 1a. ML approach for composites: use Delta directly. The existing
+  # per-matrix lav_lisrel_df_dmlist() path does not handle composites
+  # (it ignores wmat / WTW.inv). We reuse the standard ML "POST" trick:
+  #   dF/dphi = crossprod(Delta, POST)  where
+  #     POST = c(-2 * Omega.mu, -D' vec(Omega))
+  # This works for any model where lav_model_delta() can produce an
+  # analytical Jacobian -- including composites since 0.6-23.
+  if ((estimator == "ML" || estimator == "REML" || estimator == "catML") &&
+      lavdata@nlevels == 1L && composites_flag &&
+      !lavmodel@conditional.x) {
+    correlation <- lavmodel@correlation
+    if (meanstructure) {
+      omega <- lav_model_omega(
+        sigma_hat = sigma_hat, mu_hat = mu_hat,
+        lavsamplestats = lavsamplestats,
+        estimator = estimator,
+        meanstructure = TRUE,
+        conditional_x = conditional_x,
+        correlation = correlation, num_idx = num_idx
+      )
+      omega_mu <- attr(omega, "mu")
+    } else {
+      omega <- lav_model_omega(
+        sigma_hat = sigma_hat, mu_hat = NULL,
+        lavsamplestats = lavsamplestats,
+        estimator = estimator,
+        meanstructure = FALSE,
+        conditional_x = conditional_x,
+        correlation = correlation, num_idx = num_idx
+      )
+      omega_mu <- vector("list", length = lavmodel@nblocks)
+    }
+
+    delta <- lav_model_delta(lavmodel = lavmodel, glist = glist)
+
+    if (lavmodel@ceq.simple.only) {
+      dx <- numeric(lavmodel@nx.unco)
+    } else {
+      dx <- numeric(nx_free)
+    }
+
+    # lavaan's ML objective is 0.5 * F_ML (lav_model_objective.R: group.fx
+     # <- 0.5 * group.fx for ML/REML/NTRLS/catML), so dF/dphi has a 0.5
+     # factor relative to the textbook ML loss.
+    for (g in 1:lavmodel@nblocks) {
+      post_sigma_1 <- -0.5 * lav_mat_dup_pre(
+        matrix(omega[[g]], ncol = 1L))
+      if (meanstructure) {
+        post_mu <- -1 * as.numeric(omega_mu[[g]])
+        post <- c(post_mu, post_sigma_1)
+      } else {
+        post <- post_sigma_1
+      }
+      # Delta rows: [gw (if group.w.free) | mu (if meanstructure) | vech(Sigma)]
+      # group weight is overwritten below via the explicit Poisson term, so
+      # pad POST with a leading zero when needed (gradient there is set later)
+      if (lavmodel@group.w.free) {
+        post <- c(0, post)
+      }
+      group_dx <- as.numeric(crossprod(delta[[g]], post))
+      dx <- dx + group_w[g] * group_dx
+    }
+
+    if (lavmodel@ceq.simple.only && ceq_simple) {
+      dx <- drop(crossprod(lavmodel@ceq.simple.K, dx))
+    }
+  } else # ML + composites
+
   # 2. using Delta - *LS family
   if (estimator %in% c("WLS", "DWLS", "ULS", "GLS", "NTGLS", "DLS")) {
     if (type != "free") {
-      if (is.null(Delta)) {
+      if (is.null(delta)) {
         lav_msg_fixme("Delta should be given if type != free")
       }
       # stop("FIXME: WLS gradient with type != free needs fixing!")
     } else {
-      Delta <- lav_model_delta(
-        lavmodel = lavmodel, GLIST. = GLIST,
-        ceq.simple = ceq.simple
-      )
+      delta <- lav_model_delta(lavmodel = lavmodel, glist = glist)
     }
 
-    for (g in 1:lavmodel@nblocks) {
+    # note: WLS.obs/WLS.est/Delta/WLS.V(D) and group_w are all per GROUP
+    # (for multilevel models, the within/between blocks are stacked per
+    #  group in all of them; nblocks == ngroups for single-level models)
+    for (g in 1:lavsamplestats@ngroups) {
       # diff <- as.matrix(lavsamplestats@WLS.obs[[g]]  - WLS.est[[g]])
       # group.dx <- -1 * ( t(Delta[[g]]) %*% lavsamplestats@WLS.V[[g]] %*% diff)
       # 0.5-17: use crossprod twice; treat DWLS/ULS special
@@ -244,193 +410,251 @@ lav_model_gradient <- function(lavmodel = NULL,
         estimator == "DLS" ||
         estimator == "NTRLS") {
         # full weight matrix
-        diff <- lavsamplestats@WLS.obs[[g]] - WLS.est[[g]]
+        diff <- lavsamplestats@WLS.obs[[g]] - wls_est[[g]]
 
-        # full weight matrix
-        if (estimator == "GLS" || estimator == "WLS") {
-          WLS.V <- lavsamplestats@WLS.V[[g]]
-          group.dx <- -1 * crossprod(
-            Delta[[g]],
-            crossprod(WLS.V, diff)
+        if (estimator == "GLS" && gls_stream_flag) {
+          # compute WLS.V %*% diff without forming WLS.V
+          v11_scale <- 1.0
+          if (meanstructure && isTRUE(estimator_args$gls.v11.mplus)) {
+            v11_scale <- lavsamplestats@nobs[[g]] /
+              (lavsamplestats@nobs[[g]] - 1)
+          }
+          wv_diff <- lav_samp_wls_v_nt_prod(
+            m_icov = lavsamplestats@icov[[g]],
+            x = diff,
+            meanstructure = meanstructure,
+            fixed_x = lavmodel@fixed.x,
+            x_idx = lavsamplestats@x.idx[[g]],
+            v11_scale = v11_scale
+          )
+          group_dx <- -1 * crossprod(delta[[g]], wv_diff)
+
+          # full weight matrix
+        } else if (estimator == "GLS" || estimator == "WLS") {
+          wls_v <- lavsamplestats@WLS.V[[g]]
+          group_dx <- -1 * crossprod(
+            delta[[g]],
+            crossprod(wls_v, diff)
           )
         } else if (estimator == "DLS") {
-          if (estimator.args$dls.GammaNT == "sample") {
-            WLS.V <- lavsamplestats@WLS.V[[g]] # for now
+          if (estimator_args$dls.GammaNT == "sample") {
+            wls_v <- lavsamplestats@WLS.V[[g]] # for now
           } else {
-            dls.a <- estimator.args$dls.a
-            GammaNT <- lav_samplestats_Gamma_NT(
-              COV            = Sigma.hat[[g]],
-              MEAN           = Mu.hat[[g]],
-              rescale        = FALSE,
-              x.idx          = lavsamplestats@x.idx[[g]],
-              fixed.x        = lavmodel@fixed.x,
-              conditional.x  = lavmodel@conditional.x,
-              meanstructure  = lavmodel@meanstructure,
-              slopestructure = lavmodel@conditional.x
+            wls_v <- lav_dls_wls_v_g(
+              m_cov         = sigma_hat[[g]],
+              m_mean        = mu_hat[[g]],
+              nacov_g       = lavsamplestats@NACOV[[g]],
+              dls_a         = estimator_args$dls.a,
+              x_idx         = lavsamplestats@x.idx[[g]],
+              fixed_x       = lavmodel@fixed.x,
+              conditional_x = lavmodel@conditional.x,
+              meanstructure = lavmodel@meanstructure
             )
-            W.DLS <- (1 - dls.a) * lavsamplestats@NACOV[[g]] + dls.a * GammaNT
-            WLS.V <- lav_matrix_symmetric_inverse(W.DLS)
           }
-          group.dx <- -1 * crossprod(
-            Delta[[g]],
-            crossprod(WLS.V, diff)
+          group_dx <- -1 * crossprod(
+            delta[[g]],
+            crossprod(wls_v, diff)
           )
         } else if (estimator == "NTRLS") {
-          stopifnot(!conditional.x)
-          # WLS.V <- lav_samplestats_Gamma_inverse_NT(
-          #         ICOV = attr(Sigma.hat[[g]],"inv")[,,drop=FALSE],
-          #         COV            = Sigma.hat[[g]][,,drop=FALSE],
-          #         MEAN           = Mu.hat[[g]],
-          #         x.idx          = lavsamplestats@x.idx[[g]],
-          #         fixed.x        = fixed.x,
-          #         conditional.x  = conditional.x,
+          stopifnot(!conditional_x)
+          # WLS.V <- lav_samp_gamma_inverse_nt(
+          #         m_icov = attr(Sigma.hat[[g]],"inv")[,,drop=FALSE],
+          #         m_cov            = Sigma.hat[[g]][,,drop=FALSE],
+          #         m_mean           = Mu.hat[[g]],
+          #         x_idx          = lavsamplestats@x.idx[[g]],
+          #         fixed_x        = fixed.x,
+          #         conditional_x  = conditional.x,
           #         meanstructure  = meanstructure,
           #         slopestructure = conditional.x)
 
-          S <- lavsamplestats@cov[[g]]
-          Sigma <- Sigma.hat[[g]]
-          Sigma.inv <- attr(Sigma, "inv")
-          nvar <- NROW(Sigma)
+          s <- lavsamplestats@cov[[g]]
+          sigma_1 <- sigma_hat[[g]]
+          sigma_inv <- attr(sigma_1, "inv")
+          nvar <- NROW(sigma_1)
 
           if (meanstructure) {
-            MEAN <- lavsamplestats@mean[[g]]
-            Mu <- Mu.hat[[g]]
-            POST.Sigma <- lav_matrix_duplication_pre(
+            mean_1 <- lavsamplestats@mean[[g]]
+            mu <- mu_hat[[g]]
+            post_sigma_1 <- lav_mat_dup_pre(
               matrix(
-                (Sigma.inv %*% (S - Sigma) %*% t(Sigma.inv)) %*%
-                  (diag(nvar) + (S - Sigma) %*% Sigma.inv) +
-                  (Sigma.inv %*% tcrossprod(MEAN - Mu) %*% Sigma.inv),
+                (sigma_inv %*% (s - sigma_1) %*% t(sigma_inv)) %*%
+                  (diag(nvar) + (s - sigma_1) %*% sigma_inv) +
+                  (sigma_inv %*% tcrossprod(mean_1 - mu) %*% sigma_inv),
                 ncol = 1
               )
             )
-            POST.Mu <- as.numeric(2 * Sigma.inv %*% (MEAN - Mu))
-            POST <- c(POST.Mu, POST.Sigma)
+            post_mu <- as.numeric(2 * sigma_inv %*% (mean_1 - mu))
+            post <- c(post_mu, post_sigma_1)
           } else {
-            POST <- lav_matrix_duplication_pre(
-              matrix((Sigma.inv %*% (S - Sigma) %*% t(Sigma.inv)) %*%
-                (diag(nvar) + (S - Sigma) %*% Sigma.inv), ncol = 1)
+            post <- lav_mat_dup_pre(
+              matrix((sigma_inv %*% (s - sigma_1) %*% t(sigma_inv)) %*%
+                (diag(nvar) + (s - sigma_1) %*% sigma_inv), ncol = 1)
             )
           }
 
-          group.dx <- as.numeric(-1 * crossprod(Delta[[g]], POST))
+          group_dx <- as.numeric(-1 * crossprod(delta[[g]], post))
         }
       } else if (estimator == "DWLS" || estimator == "ULS") {
         # diagonal weight matrix
-        diff <- lavsamplestats@WLS.obs[[g]] - WLS.est[[g]]
-        group.dx <- -1 * crossprod(
-          Delta[[g]],
+        diff <- lavsamplestats@WLS.obs[[g]] - wls_est[[g]]
+        group_dx <- -1 * crossprod(
+          delta[[g]],
           lavsamplestats@WLS.VD[[g]] * diff
         )
       }
 
-      group.dx <- group.w[g] * group.dx
+      group_dx <- group_w[g] * group_dx
       if (g == 1) {
-        dx <- group.dx
+        dx <- group_dx
       } else {
-        dx <- dx + group.dx
+        dx <- dx + group_dx
       }
     } # g
 
     if (type == "free") {
-      # nothing to do
+      # *LS Delta has one column per *unconstrained* parameter (nx.unco); with
+      # simple equality constraints (ceq.simple, e.g. across-group equal
+      # loadings) reduce the gradient to the free parameters (nx.free), exactly
+      # as the ML path above. Without this the gradient is too long and breaks
+      # the optimizer (parscale length mismatch) for ceq.simple models -- this
+      # is what blocked categorical (DWLS) multigroup SAM with across-group
+      # measurement constraints.
+      if (lavmodel@ceq.simple.only && ceq_simple) {
+        dx <- drop(crossprod(lavmodel@ceq.simple.K, dx))
+      }
     } else {
       # make a GLIST
       dx <- lav_model_x2glist(
         lavmodel = lavmodel, x = dx,
-        type = "custom", setDelta = FALSE,
-        m.el.idx = m.el.idx,
-        x.el.idx = x.el.idx
+        type = "custom", set_delta = FALSE,
+        m_el_idx = m_el_idx,
+        x_el_idx = x_el_idx
       )
     }
-  } # WLS
 
+  # WLS
   # ML + conditional.x
-  else if (estimator %in% c("ML", "catML") && lavmodel@conditional.x &&
+  } else if (estimator %in% c("ML", "catML") && lavmodel@conditional.x &&
     lavdata@nlevels == 1L) {
     if (type != "free") {
-      if (is.null(Delta)) {
+      if (is.null(delta)) {
         lav_msg_fixme("Delta should be given if type != free")
       }
       # stop("FIXME: WLS gradient with type != free needs fixing!")
     } else {
-      Delta <- lav_model_delta(
-        lavmodel = lavmodel, GLIST. = GLIST,
-        ceq.simple = ceq.simple
-      )
+      delta <- lav_model_delta(lavmodel = lavmodel, glist = glist)
     }
 
     for (g in 1:lavmodel@nblocks) {
+      # missing data (FIML)?
+      if (lavsamplestats@missing.flag) {
+        sigma_1 <- sigma_hat[[g]]
+        sigma_inv <- attr(sigma_1, "inv")
+
+        # dlogl with respect to (vec(Beta), vech(res.cov)) -- the same
+        # stat order as the conditional.x DELTA rows
+        post <- c(
+          lav_mvreg_mi_dlogl_dbeta_samp(
+            yp = lavsamplestats@missing[[g]],
+            res_int = mu_hat[[g]], res_slopes = pi0[[g]],
+            res_cov = sigma_1, res_cov_inv = sigma_inv
+          ),
+          lav_mvreg_mi_dlogl_dvechrescov_samp(
+            yp = lavsamplestats@missing[[g]],
+            res_int = mu_hat[[g]], res_slopes = pi0[[g]],
+            res_cov = sigma_1, res_cov_inv = sigma_inv
+          )
+        )
+
+        # the objective is sum_g (nobs_g/ntotal) * 0.5 * (-2*logl_g/nobs_g
+        # - h1_g), so dF/dtheta = -(1/ntotal) * sum_g dlogl_g/dtheta;
+        # note: as in the unconditional missing-data path, the 1/ntotal
+        # factor is applied here directly and group_w is NOT used (for
+        # missing data, the callers -- optimization, hessian -- use
+        # group_weight = FALSE)
+        group_dx <- as.numeric(
+          -1 / lavsamplestats@ntotal * crossprod(delta[[g]], post)
+        )
+
+        if (g == 1) {
+          dx <- group_dx
+        } else {
+          dx <- dx + group_dx
+        }
+        next
+      }
+
       # augmented mean.x + cov.x matrix
-      mean.x <- lavsamplestats@mean.x[[g]]
-      cov.x <- lavsamplestats@cov.x[[g]]
-      C3 <- rbind(
-        c(1, mean.x),
-        cbind(mean.x, cov.x + tcrossprod(mean.x))
+      mean_x <- lavsamplestats@mean.x[[g]]
+      cov_x <- lavsamplestats@cov.x[[g]]
+      c3 <- rbind(
+        c(1, mean_x),
+        cbind(mean_x, cov_x + tcrossprod(mean_x))
       )
 
-      Sigma <- Sigma.hat[[g]]
-      Mu.g <- Mu.hat[[g]]
-      PI.g <- PI[[g]]
-      Sigma.inv <- attr(Sigma, "inv")
-      nvar <- NROW(Sigma)
-      S <- lavsamplestats@res.cov[[g]]
+      sigma_1 <- sigma_hat[[g]]
+      mu_g <- mu_hat[[g]]
+      pi_g <- pi0[[g]]
+      sigma_inv <- attr(sigma_1, "inv")
+      nvar <- NROW(sigma_1)
+      s <- lavsamplestats@res.cov[[g]]
 
       # beta
-      OBS <- t(cbind(
+      obs <- t(cbind(
         lavsamplestats@res.int[[g]],
         lavsamplestats@res.slopes[[g]]
       ))
-      EST <- t(cbind(Mu.g, PI.g))
+      est <- t(cbind(mu_g, pi_g))
       # obs.beta <- c(lavsamplestats@res.int[[g]],
-      #              lav_matrix_vec(lavsamplestats@res.slopes[[g]]))
-      # est.beta <- c(Mu.g,  lav_matrix_vec(PI.g))
+      #              lav_mat_vec(lavsamplestats@res.slopes[[g]]))
+      # est.beta <- c(Mu.g,  lav_mat_vec(PI.g))
       # beta.COV <- C3 %x% Sigma.inv
 
       # a <- t(obs.beta - est.beta)
       # b <- as.matrix(obs.beta - est.beta)
-      # K <- lav_matrix_commutation(m = nvar, n = nvar)
+      # K <- lav_mat_com(m = nvar, n = nvar)
       # AB <- (K %x% diag(NROW(C3)*NROW(C3))) %*%
-      #          (diag(nvar) %x% lav_matrix_vec(C3) %x% diag(nvar))
-      # K <- lav_matrix_commutation(m = nvar, n = NROW(C3))
+      #          (diag(nvar) %x% lav_mat_vec(C3) %x% diag(nvar))
+      # K <- lav_mat_com(m = nvar, n = NROW(C3))
       # AB <- ( diag(NROW(C3)) %x% K %x% diag(nvar) ) %*%
-      #        (lav_matrix_vec(C3) %x% diag( nvar * nvar) )
+      #        (lav_mat_vec(C3) %x% diag( nvar * nvar) )
 
       # POST.beta <- 2 *  beta.COV %*% (obs.beta - est.beta)
-      d.BETA <- C3 %*% (OBS - EST) %*% Sigma.inv
+      d_beta <- c3 %*% (obs - est) %*% sigma_inv
       # NOTE: the vecr here, unlike lav_mvreg_dlogl_beta
       #       this is because DELTA has used vec(t(BETA)),
       #       instead of vec(BETA)
-      # POST.beta <- 2 * lav_matrix_vecr(d.BETA)
+      # POST.beta <- 2 * lav_mat_vecr(d.BETA)
       # NOT any longer, since 0.6-1!!!
-      POST.beta <- 2 * lav_matrix_vec(d.BETA)
+      post_beta <- 2 * lav_mat_vec(d_beta)
 
-      # POST.sigma1 <- lav_matrix_duplication_pre(
+      # POST.sigma1 <- lav_mat_dup_pre(
       #        (Sigma.inv %x% Sigma.inv)  %*% t(AB)  %*% (t(a) %x% b) )
 
       # Sigma
-      # POST.sigma2 <- lav_matrix_duplication_pre(
-      #                 matrix( lav_matrix_vec(
+      # POST.sigma2 <- lav_mat_dup_pre(
+      #                 matrix( lav_mat_vec(
       #          Sigma.inv %*% (S - Sigma) %*% t(Sigma.inv)), ncol = 1L))
-      W.tilde <- S + t(OBS - EST) %*% C3 %*% (OBS - EST)
-      d.SIGMA <- (Sigma.inv - Sigma.inv %*% W.tilde %*% Sigma.inv)
-      d.vechSigma <- as.numeric(lav_matrix_duplication_pre(
-        as.matrix(lav_matrix_vec(d.SIGMA))
+      w_tilde <- s + t(obs - est) %*% c3 %*% (obs - est)
+      d_sigma <- (sigma_inv - sigma_inv %*% w_tilde %*% sigma_inv)
+      d_vech_sigma <- as.numeric(lav_mat_dup_pre(
+        as.matrix(lav_mat_vec(d_sigma))
       ))
-      POST.sigma <- -1 * d.vechSigma
+      post_sigma <- -1 * d_vech_sigma
 
       # POST <- c(POST.beta, POST.sigma1 + POST.sigma2)
-      POST <- c(POST.beta, POST.sigma)
+      post <- c(post_beta, post_sigma)
 
-      group.dx <- as.numeric(-1 * crossprod(Delta[[g]], POST))
+      group_dx <- as.numeric(-1 * crossprod(delta[[g]], post))
 
       # because we still use obj/2, we need to divide by 2!
-      group.dx <- group.dx / 2 # fixed in 0.6-1
+      group_dx <- group_dx / 2 # fixed in 0.6-1
 
-      group.dx <- group.w[g] * group.dx
+      group_dx <- group_w[g] * group_dx
       if (g == 1) {
-        dx <- group.dx
+        dx <- group_dx
       } else {
-        dx <- dx + group.dx
+        dx <- dx + group_dx
       }
     } # g
 
@@ -440,48 +664,53 @@ lav_model_gradient <- function(lavmodel = NULL,
       # make a GLIST
       dx <- lav_model_x2glist(
         lavmodel = lavmodel, x = dx,
-        type = "custom", setDelta = FALSE,
-        m.el.idx = m.el.idx,
-        x.el.idx = x.el.idx
+        type = "custom", set_delta = FALSE,
+        m_el_idx = m_el_idx,
+        x_el_idx = x_el_idx
       )
     }
-  } # ML + conditional.x
 
-  else if (estimator == "ML" && lavdata@nlevels > 1L) {
+  # ML + conditional.x
+  } else if (estimator == "ML" && lavdata@nlevels > 1L) {
     if (type != "free") {
-      lav_msg_fixme("type != free in lav_model_gradient for
+      lav_msg_fixme("type != free in lav_model_grad for
                     estimator ML for nlevels > 1")
     } else {
-      Delta <- lav_model_delta(
-        lavmodel = lavmodel, GLIST. = GLIST,
-        ceq.simple = ceq.simple
-      )
+      delta <- lav_model_delta(lavmodel = lavmodel, glist = glist)
     }
 
     # for each upper-level group....
     for (g in 1:lavmodel@ngroups) {
       if (!lavsamplestats@missing.flag) { # complete data
         if (lavmodel@conditional.x) {
-          DX <- lav_mvreg_cluster_dlogl_2l_samplestats(
-            YLp = lavsamplestats@YLp[[g]],
-            Lp = lavdata@Lp[[g]],
-            Res.Sigma.W = Sigma.hat[[(g - 1) * 2 + 1]],
-            Res.Int.W = Mu.hat[[(g - 1) * 2 + 1]],
-            Res.Pi.W = PI[[(g - 1) * 2 + 1]],
-            Res.Sigma.B = Sigma.hat[[(g - 1) * 2 + 2]],
-            Res.Int.B = Mu.hat[[(g - 1) * 2 + 2]],
-            Res.Pi.B = PI[[(g - 1) * 2 + 2]],
-            Sinv.method = "eigen"
+          dx_1 <- lav_mvreg_cl_dlogl_2l_samp(
+            ylp = lavsamplestats@YLp[[g]],
+            lp = lavdata@Lp[[g]],
+            res_sigma_w = sigma_hat[[(g - 1) * 2 + 1]],
+            res_int_w = mu_hat[[(g - 1) * 2 + 1]],
+            res_pi_w = pi0[[(g - 1) * 2 + 1]],
+            res_sigma_b = sigma_hat[[(g - 1) * 2 + 2]],
+            res_int_b = mu_hat[[(g - 1) * 2 + 2]],
+            res_pi_b = pi0[[(g - 1) * 2 + 2]],
+            sinv_method = "eigen"
           )
+          # reorder from the kernel statistic order to the Delta row order
+          perm <- lav_mvreg_cl_stat_perm(
+            res_int_w = mu_hat[[(g - 1) * 2 + 1]],
+            res_pi_w = pi0[[(g - 1) * 2 + 1]],
+            res_int_b = mu_hat[[(g - 1) * 2 + 2]],
+            res_pi_b = pi0[[(g - 1) * 2 + 2]]
+          )
+          dx_1 <- dx_1[perm]
         } else {
-          DX <- lav_mvnorm_cluster_dlogl_2l_samplestats(
-            YLp = lavsamplestats@YLp[[g]],
-            Lp = lavdata@Lp[[g]],
-            Mu.W = Mu.hat[[(g - 1) * 2 + 1]],
-            Sigma.W = Sigma.hat[[(g - 1) * 2 + 1]],
-            Mu.B = Mu.hat[[(g - 1) * 2 + 2]],
-            Sigma.B = Sigma.hat[[(g - 1) * 2 + 2]],
-            Sinv.method = "eigen"
+          dx_1 <- lav_mvn_cl_dlogl_2l_samp(
+            ylp = lavsamplestats@YLp[[g]],
+            lp = lavdata@Lp[[g]],
+            mu_w = mu_hat[[(g - 1) * 2 + 1]],
+            sigma_w = sigma_hat[[(g - 1) * 2 + 1]],
+            mu_b = mu_hat[[(g - 1) * 2 + 2]],
+            sigma_b = sigma_hat[[(g - 1) * 2 + 2]],
+            sinv_method = "eigen"
           )
         }
       } else {
@@ -490,52 +719,58 @@ lav_model_gradient <- function(lavmodel = NULL,
           lav_msg_stop(gettext("gradient for twolevel + conditional.x + fiml
                   is not ready; use optim.gradient = \"numerical\""))
         } else {
-          DX <- lav_mvnorm_cluster_missing_dlogl_2l_samplestats(
-            Y1 = lavdata@X[[g]],
-            Y2 = lavsamplestats@YLp[[g]][[2]]$Y2,
-            Lp = lavdata@Lp[[g]],
-            Mp = lavdata@Mp[[g]],
-            Mu.W = Mu.hat[[(g - 1) * 2 + 1]],
-            Sigma.W = Sigma.hat[[(g - 1) * 2 + 1]],
-            Mu.B = Mu.hat[[(g - 1) * 2 + 2]],
-            Sigma.B = Sigma.hat[[(g - 1) * 2 + 2]],
-            Sinv.method = "eigen"
+          dx_1 <- lav_mvn_cl_mi_dlogl_2l_samp(
+            y1 = lavdata@X[[g]],
+            y2 = lavsamplestats@YLp[[g]][[2]]$Y2,
+            lp = lavdata@Lp[[g]],
+            mp = lavdata@Mp[[g]],
+            mu_w = mu_hat[[(g - 1) * 2 + 1]],
+            sigma_w = sigma_hat[[(g - 1) * 2 + 1]],
+            mu_b = mu_hat[[(g - 1) * 2 + 2]],
+            sigma_b = sigma_hat[[(g - 1) * 2 + 2]],
+            sinv_method = "eigen"
           )
         }
       }
 
-      group.dx <- as.numeric(DX %*% Delta[[g]])
+      group_dx <- as.numeric(dx_1 %*% delta[[g]])
 
       # group weights (if any)
-      group.dx <- group.w[g] * group.dx
+      group_dx <- group_w[g] * group_dx
       if (g == 1) {
-        dx <- group.dx
+        dx <- group_dx
       } else {
-        dx <- dx + group.dx
+        dx <- dx + group_dx
       }
     } # g
 
     # divide by 2 * N
     dx <- dx / (2 * lavsamplestats@ntotal)
 
-    # cat("dx1 (numerical) = \n"); print( zapsmall(dx1) )
-    # cat("dx  (analytic)  = \n"); print( zapsmall(dx ) )
-  } # ML + two-level
+    # Delta has one column per *unconstrained* parameter (nx.unco); with
+    # simple equality constraints (ceq.simple, e.g. across-level/across-group
+    # equal loadings) reduce the gradient to the free parameters (nx.free),
+    # exactly as the single-level paths above. Without this the gradient is too
+    # long and breaks the optimizer (parscale length mismatch) for ceq.simple
+    # multilevel models.
+    if (lavmodel@ceq.simple.only && ceq_simple) {
+      dx <- drop(crossprod(lavmodel@ceq.simple.K, dx))
+    }
 
-  else if (estimator == "PML" || estimator == "FML" ||
+  # cat("dx1 (numerical) = \n"); print( zapsmall(dx1) )
+  # cat("dx  (analytic)  = \n"); print( zapsmall(dx ) )
+  # ML + two-level
+  } else if (estimator == "PML" || estimator == "FML" ||
     estimator == "MML") {
     if (type != "free") {
-      lav_msg_fixme("type != free in lav_model_gradient for estimator PML")
+      lav_msg_fixme("type != free in lav_model_grad for estimator PML")
     } else {
-      Delta <- lav_model_delta(
-        lavmodel = lavmodel, GLIST. = GLIST,
-        ceq.simple = ceq.simple
-      )
+      delta <- lav_model_delta(lavmodel = lavmodel, glist = glist)
     }
 
     for (g in 1:lavmodel@nblocks) {
       # print(GLIST)
-      # print(lav_model_get_parameters(lavmodel = lavmodel, GLIST = GLIST))
+      # print(lav_model_get_parameters(lavmodel = lavmodel, glist = GLIST))
       # print(Sigma.hat[[g]])
       # print(TH[[g]])
       # cat("*****\n")
@@ -547,75 +782,85 @@ lav_model_gradient <- function(lavmodel = NULL,
           lav_msg_stop(gettext(
             "PL gradient + multilevel not implemented;
             try optim.gradient = \"numerical\""))
-        } else if (conditional.x) {
+        } else if (conditional_x) {
           d1 <- lav_pml_dploglik_dimplied(
-            Sigma.hat = Sigma.hat[[g]],
-            Mu.hat = Mu.hat[[g]],
-            TH = TH[[g]],
-            th.idx = th.idx[[g]],
-            num.idx = num.idx[[g]],
-            X = lavdata@X[[g]],
+            sigma_hat = sigma_hat[[g]],
+            mu_hat = mu_hat[[g]],
+            th = th[[g]],
+            th_idx = th_idx[[g]],
+            num_idx = num_idx[[g]],
+            x = lavdata@X[[g]],
             lavcache = lavcache[[g]],
-            eXo = lavdata@eXo[[g]],
+            exo = lavdata@eXo[[g]],
             wt = lavdata@weights[[g]],
-            PI = PI[[g]],
+            pi0 = pi0[[g]],
             missing = lavdata@missing
           )
         } else {
           d1 <- lav_pml_dploglik_dimplied(
-            Sigma.hat = Sigma.hat[[g]],
-            Mu.hat = Mu.hat[[g]],
-            TH = TH[[g]],
-            th.idx = th.idx[[g]],
-            num.idx = num.idx[[g]],
-            X = lavdata@X[[g]],
+            sigma_hat = sigma_hat[[g]],
+            mu_hat = mu_hat[[g]],
+            th = th[[g]],
+            th_idx = th_idx[[g]],
+            num_idx = num_idx[[g]],
+            x = lavdata@X[[g]],
             lavcache = lavcache[[g]],
-            eXo = NULL,
+            exo = NULL,
             wt = lavdata@weights[[g]],
-            PI = NULL,
+            pi0 = NULL,
             missing = lavdata@missing
           )
         } # not conditional.x
 
         # chain rule (fmin)
-        group.dx <-
-          as.numeric(t(d1) %*% Delta[[g]])
-      } # PML
-
-      else if (estimator == "FML") {
+        group_dx <-
+          as.numeric(t(d1) %*% delta[[g]])
+    # PML
+    } else if (estimator == "FML") {
         d1 <- lav_pml_fml_dploglik_dimplied(
-          Sigma.hat = Sigma.hat[[g]],
-          TH = TH[[g]],
-          th.idx = th.idx[[g]],
-          num.idx = num.idx[[g]],
-          X = lavdata@X[[g]],
+          sigma_hat = sigma_hat[[g]],
+          th = th[[g]],
+          th_idx = th_idx[[g]],
+          num_idx = num_idx[[g]],
+          x = lavdata@X[[g]],
           lavcache = lavcache[[g]]
         )
 
         # chain rule (fmin)
-        group.dx <-
-          as.numeric(t(d1) %*% Delta[[g]]) / lavsamplestats@nobs[[g]]
+        group_dx <-
+          as.numeric(t(d1) %*% delta[[g]]) / lavsamplestats@nobs[[g]]
       } else if (estimator == "MML") {
-        group.dx <-
-          lav_model_gradient_mml(
+        group_dx <-
+          lav_model_grad_mml(
             lavmodel = lavmodel,
-            GLIST = GLIST,
-            THETA = THETA[[g]],
-            TH = TH[[g]],
+            glist = glist,
+            mm_theta = mm_theta[[g]],
+            th = th[[g]],
             group = g,
             lavdata = lavdata,
-            sample.mean = lavsamplestats@mean[[g]],
-            sample.mean.x = lavsamplestats@mean.x[[g]],
+            sample_mean = lavsamplestats@mean[[g]],
+            sample_mean_x = lavsamplestats@mean.x[[g]],
             lavcache = lavcache
           )
       }
 
       # group weights (if any)
-      group.dx <- group.w[g] * group.dx
+      # note (fixed July 2026): NOT for PML. The PML objective is the plain
+      # SUM of the group objectives (each -logPL_g already carries its own
+      # N_g; see lav_model_objective(): "no weighting needed!"), so the
+      # gradient must be the plain sum of the (total) group gradients as
+      # well. The n_g/N weighting made the analytic gradient inconsistent
+      # with the objective for multigroup PML and -- through the
+      # hessian-based information -- inflated all multigroup PML standard
+      # errors by a factor sqrt(N/n_g). Single-group fits are unaffected
+      # (group_w = 1).
+      if (estimator != "PML") {
+        group_dx <- group_w[g] * group_dx
+      }
       if (g == 1) {
-        dx <- group.dx
+        dx <- group_dx
       } else {
-        dx <- dx + group.dx
+        dx <- dx + group_dx
       }
     } # g
   } else {
@@ -633,19 +878,19 @@ lav_model_gradient <- function(lavmodel = NULL,
     # dx.GW <- - (obs.prop - est.prop)
 
     # poisson version
-    est.freq <- exp(unlist(lav_model_gw(lavmodel = lavmodel, GLIST = GLIST)))
-    obs.freq <- unlist(lavsamplestats@group.w) * lavsamplestats@ntotal
-    dx.GW <- -(obs.freq - est.freq)
+    est_freq <- exp(unlist(lav_model_gw(lavmodel = lavmodel, glist = glist)))
+    obs_freq <- unlist(lavsamplestats@group.w) * lavsamplestats@ntotal
+    dx_gw <- -(obs_freq - est_freq)
     # divide by N (to be consistent with the rest of lavaan)
-    dx.GW <- dx.GW / lavsamplestats@ntotal
+    dx_gw <- dx_gw / lavsamplestats@ntotal
 
     # remove last element (fixed LAST group to zero)
     # dx.GW <- dx.GW[-length(dx.GW)]
 
     # fill in in dx
-    gw.mat.idx <- which(names(lavmodel@GLIST) == "gw")
-    gw.x.idx <- unlist(lavmodel@x.free.idx[gw.mat.idx])
-    dx[gw.x.idx] <- dx.GW
+    gw_mat_idx <- which(names(lavmodel@GLIST) == "gw")
+    gw_x_idx <- unlist(lavmodel@x.free.idx[gw_mat_idx])
+    dx[gw_x_idx] <- dx_gw
   }
 
   # dx is 1xnpar matrix of LIST (type != "free")
@@ -657,489 +902,151 @@ lav_model_gradient <- function(lavmodel = NULL,
 }
 
 # for testing purposes only
-lav_model_delta_numerical <- function(lavmodel = NULL, GLIST = NULL, g = 1L) {
+lav_model_delta_numerical <- function(lavmodel = NULL, glist = NULL, g = 1L) {
 
   # state or final?
-  if(is.null(GLIST)) GLIST <- lavmodel@GLIST
+  if (is.null(glist)) glist <- lavmodel@GLIST
 
-  compute.moments <- function(x) {
-    GLIST <- lav_model_x2glist(lavmodel = lavmodel, x = x, type = "free")
-    Sigma.hat <- lav_model_sigma(lavmodel = lavmodel, GLIST = GLIST)
-    S.vec <- lav_matrix_vech(Sigma.hat[[g]])
-    if(lavmodel@meanstructure) {
-      Mu.hat <- lav_model_mu(lavmodel = lavmodel, GLIST=GLIST)
-      out <- c(Mu.hat[[g]], S.vec)
+  compute_moments <- function(x) {
+    glist <- lav_model_x2glist(lavmodel = lavmodel, x = x, type = "free")
+    sigma_hat <- lav_model_sigma(lavmodel = lavmodel, glist = glist)
+    s_vec <- lav_mat_vech(sigma_hat[[g]])
+    if (lavmodel@meanstructure) {
+      mu_hat <- lav_model_mu(lavmodel = lavmodel, glist = glist)
+      out <- c(mu_hat[[g]], s_vec)
     } else {
-      out <- S.vec
+      out <- s_vec
     }
     out
   }
 
   x <- lav_model_get_parameters(lavmodel = lavmodel,
-                                GLIST = GLIST, type = "free")
-  Delta <- lav_func_jacobian_complex(func = compute.moments, x = x)
+                                glist = glist, type = "free")
+  delta <- lav_func_jacobian_complex(func = compute_moments, x = x)
 
-  Delta
+  delta
 }
 
 
-### FIXME: should we here also:
-###        - weight for groups? (no, for now)
-###        - handle equality constraints? (yes, for now)
-lav_model_delta <- function(lavmodel = NULL, GLIST. = NULL,
-                         m.el.idx. = NULL, x.el.idx. = NULL,
-                         ceq.simple = FALSE,
-                         force.conditional.x.false = FALSE) {
-  representation <- lavmodel@representation
-  categorical <- lavmodel@categorical
-  correlation <- lavmodel@correlation
-  conditional.x <- lavmodel@conditional.x
-  group.w.free <- lavmodel@group.w.free
-  nmat <- lavmodel@nmat
-  nblocks <- lavmodel@nblocks
-  nvar <- lavmodel@nvar
-  num.idx <- lavmodel@num.idx
-  th.idx <- lavmodel@th.idx
-  nexo <- lavmodel@nexo
-  parameterization <- lavmodel@parameterization
-
-  # number of thresholds per group (if any)
-  nth <- sapply(th.idx, function(x) sum(x > 0L))
-
+lav_model_ddelta_dx <- function(lavmodel = NULL, glist = NULL,
+   target = "lambda", ceq_simple = FALSE) {
   # state or final?
-  if (is.null(GLIST.)) {
-    GLIST <- lavmodel@GLIST
-  } else {
-    GLIST <- GLIST.
-  }
-
-  # type = "free" or something else?
-  type <- "nonfree"
-  m.el.idx <- m.el.idx.
-  x.el.idx <- x.el.idx.
-  if (is.null(m.el.idx) && is.null(x.el.idx)) {
-    type <- "free"
-  }
-
-  # number of rows in DELTA.group
-  pstar <- integer(nblocks)
-  for (g in 1:nblocks) {
-    pstar[g] <- as.integer(nvar[g] * (nvar[g] + 1) / 2)
-    if (lavmodel@meanstructure) {
-      pstar[g] <- nvar[g] + pstar[g] # first the means, then sigma
-    }
-    if (categorical) {
-      pstar[g] <- pstar[g] - nvar[g] # remove variances
-      pstar[g] <- pstar[g] - nvar[g] # remove means
-
-      pstar[g] <- pstar[g] + nth[g] # add thresholds
-      pstar[g] <- pstar[g] + length(num.idx[[g]]) # add num means
-      pstar[g] <- pstar[g] + length(num.idx[[g]]) # add num vars
-    } else if (correlation) {
-      pstar[g] <- pstar[g] - nvar[g] # remove variances
-    }
-    if (conditional.x && nexo[g] > 0L) {
-      pstar[g] <- pstar[g] + (nvar[g] * nexo[g]) # add slopes
-    }
-    if (group.w.free) {
-      pstar[g] <- pstar[g] + 1L # add group weight
-    }
-  }
-
-
-  # number of columns in DELTA + m.el.idx/x.el.idx
-  if (type == "free") {
-    if (lavmodel@ceq.simple.only) {
-      NCOL <- lavmodel@nx.unco
-    } else {
-      NCOL <- lavmodel@nx.free
-    }
-    m.el.idx <- x.el.idx <- vector("list", length = length(GLIST))
-    for (mm in 1:length(GLIST)) {
-      m.el.idx[[mm]] <- lavmodel@m.free.idx[[mm]]
-      if (lavmodel@ceq.simple.only) {
-        x.el.idx[[mm]] <- lavmodel@x.unco.idx[[mm]]
-      } else {
-        x.el.idx[[mm]] <- lavmodel@x.free.idx[[mm]]
-      }
-      # handle symmetric matrices
-      if (lavmodel@isSymmetric[mm]) {
-        # since we use 'x.free.idx', only symmetric elements
-        # are duplicated (not the equal ones, only in x.free.free)
-        dix <- duplicated(x.el.idx[[mm]])
-        if (any(dix)) {
-          m.el.idx[[mm]] <- m.el.idx[[mm]][!dix]
-          x.el.idx[[mm]] <- x.el.idx[[mm]][!dix]
-        }
-      }
-    }
-  } else {
-    ## FIXME: this does *not* take into account symmetric
-    ##        matrices; hence NCOL will be too large, and empty
-    ##        columns will be added
-    ##        this is ugly, but it doesn't hurt
-    ## alternative could be:
-    ## NCOL <- sum(unlist(lapply(x.el.idx, function(x) length(unique(x)))))
-    # NCOL <- sum(unlist(lapply(m.el.idx, length)))
-    NCOL <- sum(unlist(lapply(x.el.idx, function(x) length(unique(x)))))
-    # sanity check
-    # nx <- sum(unlist(lapply(x.el.idx, length)))
-    # stopifnot(NCOL == nx)
-  }
-
-
-  # compute Delta
-  Delta <- vector("list", length = nblocks)
-  for (g in 1:nblocks) {
-    Delta.group <- matrix(0, nrow = pstar[g], ncol = NCOL)
-
-    # which mm belong to group g?
-    mm.in.group <- 1:nmat[g] + cumsum(c(0, nmat))[g]
-
-    # label rows of Delta.group --- FIXME!!!
-    # if(categorical) {
-    #    # 1. th (means interleaved?)
-    #    # 2. pi
-    #    # 3. var num + cor
-    # } else {
-    #    if(meanstructure) {
-    #    }
-    # }
-    # if(group.w.free) {
-    # }
-
-    # if theta, do some preparation
-    if (representation == "LISREL" && parameterization == "theta") {
-      sigma.hat <- lav_lisrel_sigma(
-        MLIST = GLIST[mm.in.group],
-        delta = FALSE
-      )
-      dsigma <- diag(sigma.hat)
-      # dcor/dcov for sigma
-      R <- lav_deriv_cov2cor(sigma.hat, num.idx = lavmodel@num.idx[[g]])
-      theta.var.idx <- lav_matrix_diagh_idx(nvar[g])
-    }
-
-    for (mm in mm.in.group) {
-      mname <- names(lavmodel@GLIST)[mm]
-
-      # skip empty ones
-      if (!length(m.el.idx[[mm]])) next
-
-      # get Delta columns for this model matrix
-      if (representation == "LISREL") {
-        # Sigma
-        DELTA <- dxSigma <-
-          lav_lisrel_dsigma_dx(
-            MLIST = GLIST[mm.in.group],
-            m = mname,
-            idx = m.el.idx[[mm]],
-            delta = parameterization == "delta"
-          )
-        if (categorical && parameterization == "theta") {
-          DELTA <- R %*% DELTA
-        }
-
-        if (categorical) {
-          # reorder: first variances (of numeric), then covariances
-          cov.idx <- lav_matrix_vech_idx(nvar[g])
-          covd.idx <- lav_matrix_vech_idx(nvar[g], diagonal = FALSE)
-
-          var.idx <- which(is.na(match(
-            cov.idx,
-            covd.idx
-          )))[num.idx[[g]]]
-          cor.idx <- match(covd.idx, cov.idx)
-
-          DELTA <- rbind(
-            DELTA[var.idx, , drop = FALSE],
-            DELTA[cor.idx, , drop = FALSE]
-          )
-        }
-
-        # correlation structure?
-        if (!categorical && correlation) {
-          rm.idx <- lav_matrix_diagh_idx(nvar[g])
-          DELTA <- DELTA[-rm.idx, , drop = FALSE]
-        }
-
-        if (!categorical) {
-          if (conditional.x) {
-            # means/intercepts
-            DELTA.mu <- lav_lisrel_dmu_dx(
-              MLIST = GLIST[mm.in.group],
-              m = mname,
-              idx = m.el.idx[[mm]]
-            )
-
-            # slopes
-            if (lavmodel@nexo[g] > 0L) {
-              DELTA.pi <- lav_lisrel_dpi_dx(
-                 MLIST = GLIST[mm.in.group],
-                m = mname,
-                idx = m.el.idx[[mm]]
-              )
-
-              if (lavmodel@multilevel) {
-                DELTA <- rbind(DELTA.mu, DELTA.pi, DELTA)
-              } else {
-                # ATTENTION: we need to change the order here
-                # lav_mvreg_scores_* uses 'Beta' where the
-                # the intercepts are just the first row
-                # using the col-major approach, we need to
-                # interweave the intercepts with the slopes!
-
-                nEls <- NROW(DELTA.mu) + NROW(DELTA.pi)
-                # = (nexo + 1 int) * nvar
-
-                # intercepts on top
-                tmp <- rbind(DELTA.mu, DELTA.pi)
-                # change row index
-                row.idx <- lav_matrix_vec(matrix(seq.int(nEls),
-                  nrow = lavmodel@nexo[g] + 1L,
-                  ncol = lavmodel@nvar[g], byrow = TRUE
-                ))
-                DELTA.beta <- tmp[row.idx, , drop = FALSE]
-                DELTA <- rbind(DELTA.beta, DELTA)
-              }
-            } else {
-              DELTA <- rbind(DELTA.mu, DELTA)
-            }
-          } else if (!conditional.x && lavmodel@meanstructure) {
-            DELTA.mu <- lav_lisrel_dmu_dx(
-               MLIST = GLIST[mm.in.group],
-              m = mname,
-              idx = m.el.idx[[mm]]
-            )
-            DELTA <- rbind(DELTA.mu, DELTA)
-          }
-        } else if (categorical) {
-          DELTA.th <- lav_lisrel_dth_dx(
-            MLIST = GLIST[mm.in.group],
-            m = mname,
-            idx = m.el.idx[[mm]],
-            th.idx = th.idx[[g]],
-            delta = TRUE
-          )
-          if (parameterization == "theta") {
-            # dy/ddsigma = -0.5/(ddsigma*sqrt(ddsigma))
-            dDelta.dx <-
-              (dxSigma[theta.var.idx, , drop = FALSE] *
-                -0.5 / (dsigma * sqrt(dsigma)))
-            dth.dDelta <-
-              lav_lisrel_dth_dx(
-                MLIST = GLIST[mm.in.group],
-                m = "delta",
-                idx = 1:nvar[g],
-                th.idx = th.idx[[g]]
-              )
-            # add dth.dDelta %*% dDelta.dx
-            no.num.idx <- which(th.idx[[g]] > 0)
-            DELTA.th[no.num.idx, ] <-
-              DELTA.th[no.num.idx, , drop = FALSE] +
-              (dth.dDelta %*% dDelta.dx)[no.num.idx, , drop = FALSE]
-          }
-          if (conditional.x && lavmodel@nexo[g] > 0L) {
-            DELTA.pi <-
-              lav_lisrel_dpi_dx(
-                MLIST = GLIST[mm.in.group],
-                m = mname,
-                idx = m.el.idx[[mm]]
-              )
-            if (parameterization == "theta") {
-              dpi.dDelta <-
-                lav_lisrel_dpi_dx(
-                  MLIST = GLIST[mm.in.group],
-                  m = "delta",
-                  idx = 1:nvar[g]
-                )
-              # add dpi.dDelta %*% dDelta.dx
-              no.num.idx <-
-                which(!seq.int(1L, nvar[g]) %in% num.idx[[g]])
-              no.num.idx <- rep(seq.int(0, nexo[g] - 1) * nvar[g],
-                each = length(no.num.idx)
-              ) + no.num.idx
-              DELTA.pi[no.num.idx, ] <-
-                DELTA.pi[no.num.idx, , drop = FALSE] +
-                (dpi.dDelta %*% dDelta.dx)[no.num.idx, , drop = FALSE]
-            }
-            DELTA <- rbind(DELTA.th, DELTA.pi, DELTA)
-          } else {
-            DELTA <- rbind(DELTA.th, DELTA)
-          }
-        }
-        if (group.w.free) {
-          DELTA.gw <- lav_lisrel_dgw_dx(
-            MLIST = GLIST[mm.in.group],
-            m = mname,
-            idx = m.el.idx[[mm]]
-          )
-          DELTA <- rbind(DELTA.gw, DELTA)
-        }
-      } else if (representation == "RAM") {
-        DELTA <- dxSigma <-
-          lav_ram_dsigma(
-            m = mname,
-            idx = m.el.idx[[mm]],
-            MLIST = GLIST[mm.in.group]
-          )
-        if (lavmodel@meanstructure) {
-          DELTA.mu <- lav_ram_dmu(
-            m = mname,
-            idx = m.el.idx[[mm]],
-            MLIST = GLIST[mm.in.group]
-          )
-          DELTA <- rbind(DELTA.mu, DELTA)
-        }
-      } else {
-        lav_msg_stop(gettextf("representation %s not implemented yet",
-                              representation))
-      }
-      Delta.group[, x.el.idx[[mm]]] <- DELTA
-    } # mm
-
-    # if type == "free" take care of equality constraints
-    if (type == "free" && ceq.simple && lavmodel@ceq.simple.only) {
-      Delta.group <- Delta.group %*% lavmodel@ceq.simple.K
-    }
-
-    Delta[[g]] <- Delta.group
-  } # g
-
-  # if multilevel, rbind levels within group
-  if (lavmodel@multilevel) {
-    DELTA <- vector("list", length = lavmodel@ngroups)
-    for (g in 1:lavmodel@ngroups) {
-      DELTA[[g]] <- rbind(
-        Delta[[(g - 1) * 2 + 1]],
-        Delta[[(g - 1) * 2 + 2]]
-      )
-    }
-    Delta <- DELTA
-  }
-
-  Delta
-}
-
-lav_model_ddelta_dx <- function(lavmodel = NULL, GLIST = NULL, target = "lambda",
-                           ceq.simple = FALSE) {
-  # state or final?
-  if (is.null(GLIST)) GLIST <- lavmodel@GLIST
+  if (is.null(glist)) glist <- lavmodel@GLIST
 
   representation <- lavmodel@representation
   nmat <- lavmodel@nmat
   nblocks <- lavmodel@nblocks
-  th.idx <- lavmodel@th.idx
+  th_idx <- lavmodel@th.idx
 
   # number of columns in DELTA + m.el.idx/x.el.idx
   type <- "free"
   # if(type == "free") {
   if (lavmodel@ceq.simple.only) {
-    NCOL <- lavmodel@nx.unco
+    n_col <- lavmodel@nx.unco
   } else {
-    NCOL <- lavmodel@nx.free
+    n_col <- lavmodel@nx.free
   }
-  m.el.idx <- x.el.idx <- vector("list", length = length(GLIST))
-  for (mm in 1:length(GLIST)) {
-    m.el.idx[[mm]] <- lavmodel@m.free.idx[[mm]]
+  m_el_idx <- x_el_idx <- vector("list", length = length(glist))
+  for (mm in seq_along(glist)) {
+    m_el_idx[[mm]] <- lavmodel@m.free.idx[[mm]]
     if (lavmodel@ceq.simple.only) {
-      x.el.idx[[mm]] <- lavmodel@x.unco.idx[[mm]]
+      x_el_idx[[mm]] <- lavmodel@x.unco.idx[[mm]]
     } else {
-      x.el.idx[[mm]] <- lavmodel@x.free.idx[[mm]]
+      x_el_idx[[mm]] <- lavmodel@x.free.idx[[mm]]
     }
     # handle symmetric matrices
     if (lavmodel@isSymmetric[mm]) {
       # since we use 'x.free.idx', only symmetric elements
       # are duplicated (not the equal ones, only in x.free.free)
-      dix <- duplicated(x.el.idx[[mm]])
+      dix <- duplicated(x_el_idx[[mm]])
       if (any(dix)) {
-        m.el.idx[[mm]] <- m.el.idx[[mm]][!dix]
-        x.el.idx[[mm]] <- x.el.idx[[mm]][!dix]
+        m_el_idx[[mm]] <- m_el_idx[[mm]][!dix]
+        x_el_idx[[mm]] <- x_el_idx[[mm]][!dix]
       }
     }
   }
   # } else {
-  #    NCOL <- sum(unlist(lapply(x.el.idx, function(x) length(unique(x)))))
+  #    n_col <- sum(unlist(lapply(x.el.idx, function(x) length(unique(x)))))
   # }
 
   # compute Delta per group
-  Delta <- vector("list", length = nblocks)
+  delta <- vector("list", length = nblocks)
   for (g in 1:nblocks) {
-    mm.in.group <- 1:nmat[g] + cumsum(c(0, nmat))[g]
-    Delta.group <- NULL
-    for (mm in mm.in.group) {
+    mm_in_group <- 1:nmat[g] + cumsum(c(0, nmat))[g]
+    delta_group <- NULL
+    for (mm in mm_in_group) {
       mname <- names(lavmodel@GLIST)[mm]
 
       # skip empty ones
-      if (!length(m.el.idx[[mm]])) next
+      if (!length(m_el_idx[[mm]])) next
 
       # get Delta columns for this model matrix
       if (representation == "LISREL") {
         if (target == "lambda") {
-         DELTA <- lav_lisrel_dlambda_dx(
-            MLIST = GLIST[mm.in.group],
+         mm_delta <- lav_lisrel_dlambda_dx(
+            mlist = glist[mm_in_group],
             m = mname,
-            idx = m.el.idx[[mm]]
+            idx = m_el_idx[[mm]]
           )
         } else if (target == "th") {
-          DELTA <- lav_lisrel_dth_dx(
-             MLIST = GLIST[mm.in.group], m = mname, th.idx = th.idx[[g]],
-            idx = m.el.idx[[mm]],
+          mm_delta <- lav_lisrel_dth_dx(
+             mlist = glist[mm_in_group], m = mname, th_idx = th_idx[[g]],
+            idx = m_el_idx[[mm]],
             delta = TRUE
           )
         } else if (target == "mu") {
-          DELTA <- lav_lisrel_dmu_dx(
-            MLIST = GLIST[mm.in.group],
+          mm_delta <- lav_lisrel_dmu_dx(
+            mlist = glist[mm_in_group],
             m = mname,
-            idx = m.el.idx[[mm]]
+            idx = m_el_idx[[mm]]
           )
         } else if (target == "nu") {
-          DELTA <- lav_lisrel_dnu_dx(
-            MLIST = GLIST[mm.in.group],
+          mm_delta <- lav_lisrel_dnu_dx(
+            mlist = glist[mm_in_group],
             m = mname,
-            idx = m.el.idx[[mm]]
+            idx = m_el_idx[[mm]]
           )
         } else if (target == "tau") {
-          DELTA <- lav_lisrel_dtau_dx(
-            MLIST = GLIST[mm.in.group],
+          mm_delta <- lav_lisrel_dtau_dx(
+            mlist = glist[mm_in_group],
             m = mname,
-            idx = m.el.idx[[mm]]
+            idx = m_el_idx[[mm]]
           )
         } else if (target == "theta") {
-          DELTA <- lav_lisrel_dtheta_dx(
-            MLIST = GLIST[mm.in.group],
+          mm_delta <- lav_lisrel_dtheta_dx(
+            mlist = glist[mm_in_group],
             m = mname,
-            idx = m.el.idx[[mm]]
+            idx = m_el_idx[[mm]]
           )
         } else if (target == "gamma") {
-          DELTA <- lav_lisrel_dgamma_dx(
-            MLIST = GLIST[mm.in.group],
+          mm_delta <- lav_lisrel_dgamma_dx(
+            mlist = glist[mm_in_group],
             m = mname,
-            idx = m.el.idx[[mm]]
+            idx = m_el_idx[[mm]]
           )
         } else if (target == "beta") {
-          DELTA <- lav_lisrel_dbeta_dx(
-            MLIST = GLIST[mm.in.group],
+          mm_delta <- lav_lisrel_dbeta_dx(
+            mlist = glist[mm_in_group],
             m = mname,
-            idx = m.el.idx[[mm]]
+            idx = m_el_idx[[mm]]
           )
         } else if (target == "alpha") {
-          DELTA <- lav_lisrel_dalpha_dx(
-            MLIST = GLIST[mm.in.group],
+          mm_delta <- lav_lisrel_dalpha_dx(
+            mlist = glist[mm_in_group],
             m = mname,
-            idx = m.el.idx[[mm]]
+            idx = m_el_idx[[mm]]
           )
         } else if (target == "psi") {
-          DELTA <- lav_lisrel_dpsi_dx(
-            MLIST = GLIST[mm.in.group],
+          mm_delta <- lav_lisrel_dpsi_dx(
+            mlist = glist[mm_in_group],
             m = mname,
-            idx = m.el.idx[[mm]]
+            idx = m_el_idx[[mm]]
           )
         } else if (target == "sigma") {
-          DELTA <- lav_lisrel_dsigma_dx(
-            MLIST = GLIST[mm.in.group],
+          mm_delta <- lav_lisrel_dsigma_dx(
+            mlist = glist[mm_in_group],
             m = mname,
-            idx = m.el.idx[[mm]],
+            idx = m_el_idx[[mm]],
             delta = TRUE
           )
         } else {
@@ -1147,232 +1054,424 @@ lav_model_ddelta_dx <- function(lavmodel = NULL, GLIST = NULL, target = "lambda"
         }
 
         # initialize?
-        if (is.null(Delta.group)) {
-          Delta.group <- matrix(0, nrow = nrow(DELTA), ncol = NCOL)
+        if (is.null(delta_group)) {
+          delta_group <- matrix(0, nrow = nrow(mm_delta), ncol = n_col)
         }
-        Delta.group[, x.el.idx[[mm]]] <- DELTA
+        delta_group[, x_el_idx[[mm]]] <- mm_delta
       }
     } # mm
 
-    if (type == "free" && ceq.simple && lavmodel@ceq.simple.only) {
-      Delta.group <- Delta.group %*% lavmodel@ceq.simple.K
+    if (type == "free" && ceq_simple && lavmodel@ceq.simple.only) {
+      delta_group <- delta_group %*% lavmodel@ceq.simple.K
     }
 
-    Delta[[g]] <- Delta.group
+    delta[[g]] <- delta_group
   } # g
 
-  Delta
+  delta
 }
 
-lav_model_omega <- function(Sigma.hat = NULL, Mu.hat = NULL,
-                         lavsamplestats = NULL, estimator = "ML",
-                         meanstructure = FALSE, conditional.x = FALSE,
-						 correlation = FALSE) {
-  # nblocks
-  nblocks <- length(Sigma.hat)
 
-  Omega <- vector("list", length = nblocks)
-  Omega.mu <- vector("list", length = nblocks)
+# Compute the Delta matrix: Jacobian of the model-implied moments wrt the
+# free parameters, per block.
+#
+# Supported:
+#   - LISREL representation, full surface: continuous + categorical +
+#     correlation, conditional.x on/off, parameterization "delta" or
+#     "theta", composites, group.w.free. Both the standard "free" indexing
+#     and caller-supplied m.el.idx./x.el.idx. (e.g. lav_pml_test_plrt(),
+#     modindices()) are handled.
+#   - RAM representation, classical mean- and covariance structures only.
+#     RAM with categorical / correlation / conditional.x / composites is
+#     not supported and produces an error.
+#
+# This is the housekeeping wrapper: it loops over blocks, extracts the
+# block-specific MLIST and free-element indices, and dispatches the actual
+# computation to the representation-specific worker.
+lav_model_delta <- function(lavmodel = NULL, glist = NULL,
+                            m_el_idx = NULL, x_el_idx = NULL,
+                            ceq_simple = FALSE) {
+
+  # two-level + categorical: custom standardized Jacobian, stacked per
+  # group (see lav_model_wls_2l_cat.R); 'free' parameters only
+  if (lavmodel@multilevel && lavmodel@categorical &&
+    is.null(m_el_idx)) {
+    return(lav_m07_delta(lavmodel = lavmodel, glist = glist))
+  }
+
+  representation <- lavmodel@representation
+  if (representation == "RAM") {
+    if (lavmodel@conditional.x || lavmodel@categorical ||
+        lavmodel@correlation   || lavmodel@composites) {
+      lav_msg_stop(gettext(
+        "lav_model_delta(): RAM representation does not support
+         conditional.x, categorical, correlation, or composites."))
+    }
+  } else if (representation != "LISREL") {
+    lav_msg_stop(gettextf(
+      "lav_model_delta(): representation %s not supported.",
+      representation))
+  }
+
+  # state or final?
+  if (is.null(glist)) {
+    glist_1 <- lavmodel@GLIST
+  } else {
+    glist_1 <- glist
+  }
+
+  # which (model element, x column) lists do we use?
+  #  - 'free' (default): use lavmodel@m.free.idx + x.free.idx (or x.unco.idx
+  #     when ceq.simple.only); n_col = nx.free (or nx.unco). The worker writes
+  #     Delta with nx.unco columns when ceq.simple.only; the caller maps to
+  #     nx.free via ceq.simple.K.
+  #  - 'custom': caller passes m.el.idx./x.el.idx. directly (e.g. modindices
+  #     after lav_object_extended()); n_col = max column index.
+  use_custom <- !is.null(m_el_idx) || !is.null(x_el_idx)
+  if (use_custom) {
+    m_idx <- m_el_idx
+    x_idx <- x_el_idx
+    nx    <- max(unlist(x_idx), 0L)
+  } else if (lavmodel@ceq.simple.only) {
+    m_idx <- lavmodel@m.free.idx
+    x_idx <- lavmodel@x.unco.idx
+    nx    <- lavmodel@nx.unco
+  } else {
+    m_idx <- lavmodel@m.free.idx
+    x_idx <- lavmodel@x.free.idx
+    nx    <- lavmodel@nx.free
+  }
+
+  delta <- vector("list", length = lavmodel@nblocks)
+  for (b in seq_len(lavmodel@nblocks)) {
+    mm_in_group <-
+      seq_len(lavmodel@nmat[b]) + cumsum(c(0, lavmodel@nmat))[b]
+
+    if (representation == "LISREL") {
+      delta[[b]] <- lav_lisrel_dimplied_dx(
+        mlist            = glist_1[mm_in_group],
+        m_free_idx       = m_idx[mm_in_group],
+        x_free_idx       = x_idx[mm_in_group],
+        nx_free          = nx,
+        meanstructure    = lavmodel@meanstructure,
+        categorical      = lavmodel@categorical,
+        correlation      = lavmodel@correlation,
+        conditional_x    = lavmodel@conditional.x,
+        num_idx          = lavmodel@num.idx[[b]],
+        th_idx           = lavmodel@th.idx[[b]],
+        group_w_free     = lavmodel@group.w.free,
+        parameterization = lavmodel@parameterization
+      )
+    } else { # RAM
+      delta[[b]] <- lav_ram_dimplied_dx(
+        mlist         = glist_1[mm_in_group],
+        m_free_idx    = m_idx[mm_in_group],
+        x_free_idx    = x_idx[mm_in_group],
+        nx_free       = nx,
+        meanstructure = lavmodel@meanstructure,
+        group_w_free  = lavmodel@group.w.free
+      )
+    }
+  }
+
+  # if multilevel, rbind levels within group
+  if (lavmodel@multilevel) {
+    delta_tmp <- vector("list", length = lavmodel@ngroups)
+    for (g in 1:lavmodel@ngroups) {
+      delta_tmp[[g]] <- rbind(
+        delta[[(g - 1) * 2 + 1]],
+        delta[[(g - 1) * 2 + 2]]
+      )
+    }
+    delta <- delta_tmp
+  }
+
+  delta
+}
+
+
+
+lav_model_omega <- function(sigma_hat = NULL, mu_hat = NULL,
+                         lavsamplestats = NULL, estimator = "ML",
+                         estimator_args = list(),
+                         meanstructure = FALSE, conditional_x = FALSE,
+             correlation = FALSE, num_idx = NULL) {
+  # nblocks
+  nblocks <- length(sigma_hat)
+
+  omega <- vector("list", length = nblocks)
+  omega_mu <- vector("list", length = nblocks)
 
   for (g in 1:nblocks) {
     # ML
     if (estimator %in% c("ML", "REML", "catML")) {
-      if (attr(Sigma.hat[[g]], "po") == FALSE) {
+      if (attr(sigma_hat[[g]], "po") == FALSE) {
         # FIXME: WHAT IS THE BEST THING TO DO HERE??
         # CURRENTLY: stop
         lav_msg_warn(gettext(
-          "lav_model_gradient: Sigma.hat is not positive definite\n"))
-        Sigma.hat.inv <- MASS::ginv(Sigma.hat[[g]])
+          "lav_model_grad: Sigma.hat is not positive definite\n"))
+        sigma_hat_inv <- MASS::ginv(sigma_hat[[g]])
       } else {
-        Sigma.hat.inv <- attr(Sigma.hat[[g]], "inv")
+        sigma_hat_inv <- attr(sigma_hat[[g]], "inv")
       }
 
       if (!lavsamplestats@missing.flag) { # complete data
         if (meanstructure) {
-          if (conditional.x) {
-            diff <- lavsamplestats@res.int[[g]] - Mu.hat[[g]]
-            W.tilde <- lavsamplestats@res.cov[[g]] + tcrossprod(diff)
+          if (conditional_x) {
+            diff <- lavsamplestats@res.int[[g]] - mu_hat[[g]]
+            w_tilde <- lavsamplestats@res.cov[[g]] + tcrossprod(diff)
           } else {
-            diff <- lavsamplestats@mean[[g]] - Mu.hat[[g]]
-            W.tilde <- lavsamplestats@cov[[g]] + tcrossprod(diff)
+            diff <- lavsamplestats@mean[[g]] - mu_hat[[g]]
+            w_tilde <- lavsamplestats@cov[[g]] + tcrossprod(diff)
           }
           # Browne 1995 eq 4.55
-          Omega.mu[[g]] <- t(t(diff) %*% Sigma.hat.inv)
-          Omega[[g]] <-
-            (Sigma.hat.inv %*% (W.tilde - Sigma.hat[[g]]) %*%
-              Sigma.hat.inv)
+          omega_mu[[g]] <- t(t(diff) %*% sigma_hat_inv)
+          omega[[g]] <-
+            (sigma_hat_inv %*% (w_tilde - sigma_hat[[g]]) %*%
+              sigma_hat_inv)
         } else {
-          if (conditional.x) {
-            W.tilde <- lavsamplestats@res.cov[[g]]
+          if (conditional_x) {
+            w_tilde <- lavsamplestats@res.cov[[g]]
           } else {
-            W.tilde <- lavsamplestats@cov[[g]]
+            w_tilde <- lavsamplestats@cov[[g]]
           }
-          Omega[[g]] <-
-            (Sigma.hat.inv %*% (W.tilde - Sigma.hat[[g]]) %*%
-              Sigma.hat.inv)
+          omega[[g]] <-
+            (sigma_hat_inv %*% (w_tilde - sigma_hat[[g]]) %*%
+              sigma_hat_inv)
         }
       } else { # missing data
-        M <- lavsamplestats@missing[[g]]
+        m <- lavsamplestats@missing[[g]]
 
         nvar <- ncol(lavsamplestats@cov[[g]])
-        OMEGA <- matrix(0, nvar, nvar)
-        OMEGA.MU <- matrix(0, nvar, 1)
+        omega_1 <- matrix(0, nvar, nvar)
+        omega_mu_1 <- matrix(0, nvar, 1)
 
-        for (p in 1:length(M)) {
-          SX <- M[[p]][["SY"]]
-          MX <- M[[p]][["MY"]]
-          nobs <- M[[p]][["freq"]]
-          var.idx <- M[[p]][["var.idx"]]
+        for (p in seq_along(m)) {
+          sx <- m[[p]][["SY"]]
+          mx <- m[[p]][["MY"]]
+          nobs <- m[[p]][["freq"]]
+          var_idx <- m[[p]][["var.idx"]]
 
-          Sigma.inv <- chol2inv(chol(Sigma.hat[[g]][var.idx, var.idx]))
-          Mu <- Mu.hat[[g]][var.idx]
-          W.tilde <- SX + tcrossprod(MX - Mu)
+          sigma_inv <- try(chol2inv(chol(
+                          sigma_hat[[g]][var_idx, var_idx, drop = FALSE])),
+                          silent = TRUE)
+          if (inherits(sigma_inv, "try-error")) {
+            sigma_inv <- MASS::ginv(
+                          sigma_hat[[g]][var_idx, var_idx, drop = FALSE])
+          }
+          mu <- mu_hat[[g]][var_idx]
+          w_tilde <- sx + tcrossprod(mx - mu)
 
-          OMEGA.MU[var.idx, 1] <-
-            (OMEGA.MU[var.idx, 1] + nobs / lavsamplestats@ntotal *
-              t(t(MX - Mu) %*% Sigma.inv))
+          omega_mu_1[var_idx, 1] <-
+            (omega_mu_1[var_idx, 1] + nobs / lavsamplestats@ntotal *
+              t(t(mx - mu) %*% sigma_inv))
 
-          OMEGA[var.idx, var.idx] <-
-            (OMEGA[var.idx, var.idx] + nobs / lavsamplestats@ntotal *
-              (Sigma.inv %*%
-                (W.tilde - Sigma.hat[[g]][var.idx, var.idx]) %*%
-                Sigma.inv))
+          omega_1[var_idx, var_idx] <-
+            (omega_1[var_idx, var_idx] + nobs / lavsamplestats@ntotal *
+              (sigma_inv %*%
+                (w_tilde - sigma_hat[[g]][var_idx, var_idx, drop = FALSE]) %*%
+                sigma_inv))
         }
-        Omega.mu[[g]] <- OMEGA.MU
-        Omega[[g]] <- OMEGA
+        omega_mu[[g]] <- omega_mu_1
+        omega[[g]] <- omega_1
       } # missing
 
       # GLS
     } else if (estimator == "GLS") {
-      W.inv <- lavsamplestats@icov[[g]]
-      W <- lavsamplestats@cov[[g]]
-      Omega[[g]] <- (lavsamplestats@nobs[[g]] - 1) / lavsamplestats@nobs[[g]] *
-        (W.inv %*% (W - Sigma.hat[[g]]) %*% W.inv)
+      # rides the same 'POST' convention as ML; the caller weights each
+      # group by (nobs - 1)/ntotal (see group_w in lav_model_grad), so
+      # omega itself is the unweighted S.inv (S - Sigma) S.inv
+      w_inv <- lavsamplestats@icov[[g]]
+      m_w <- lavsamplestats@cov[[g]]
+      omega[[g]] <- w_inv %*% (m_w - sigma_hat[[g]]) %*% w_inv
       if (meanstructure) {
-        diff <- as.matrix(lavsamplestats@mean[[g]] - Mu.hat[[g]])
-        Omega.mu[[g]] <- t(t(diff) %*% W.inv)
+        diff <- as.matrix(lavsamplestats@mean[[g]] - mu_hat[[g]])
+        omega_mu[[g]] <- w_inv %*% diff
+        if (isTRUE(estimator_args$gls.v11.mplus)) {
+          # V11 was rescaled by n/(n-1) (see lav_samp_from_data)
+          omega_mu[[g]] <- omega_mu[[g]] * lavsamplestats@nobs[[g]] /
+            (lavsamplestats@nobs[[g]] - 1)
+        }
+      }
+
+      # ULS
+    } else if (estimator == "ULS") {
+      # identity weight matrix: the 'POST' convention requires
+      # 0.5 t(D) vec(omega) == vech(S - Sigma), so double the diagonal
+      omega[[g]] <- lavsamplestats@cov[[g]] - sigma_hat[[g]]
+      diag(omega[[g]]) <- 2 * diag(omega[[g]])
+      if (meanstructure) {
+        omega_mu[[g]] <- as.matrix(
+          lavsamplestats@mean[[g]] - mu_hat[[g]])
+      }
+
+      # DWLS (continuous)
+    } else if (estimator == "DWLS") {
+      # diagonal weight matrix (the @WLS.VD vector): the 'POST'
+      # convention requires 0.5 t(D) vec(omega) == WLS.VD * vech(S -
+      # Sigma), so weight the residuals elementwise and double the
+      # diagonal; this also reproduces the structural zero weights of
+      # the x/x combinations when fixed.x = TRUE
+      vd <- lavsamplestats@WLS.VD[[g]]
+      nvar <- NCOL(sigma_hat[[g]])
+      if (meanstructure) {
+        vd_mean <- vd[seq_len(nvar)]
+        vd_cov <- vd[-seq_len(nvar)]
+      } else {
+        vd_cov <- vd
+      }
+      omega[[g]] <- lav_mat_vech_rev(vd_cov) *
+        (lavsamplestats@cov[[g]] - sigma_hat[[g]])
+      diag(omega[[g]]) <- 2 * diag(omega[[g]])
+      if (meanstructure) {
+        omega_mu[[g]] <- as.matrix(
+          vd_mean * (lavsamplestats@mean[[g]] - mu_hat[[g]]))
       }
     }
 
     # new in 0.6-18
-	if(correlation) {
-	    diag(Omega[[g]]) <- 0
-	}
+    # the diagonal of omega is the gradient wrt the (fixed) unit variances;
+    # zero it out for the correlation variables only. For a 'partial'
+    # correlation structure, num_idx holds the non-correlation variables
+    # (which keep a free residual variance), so we zero the complement.
+    if (correlation) {
+      ni <- num_idx[[g]]
+      if (length(ni) > 0L) {
+        cor_idx <- seq_len(nrow(omega[[g]]))[-ni]
+      } else {
+        cor_idx <- seq_len(nrow(omega[[g]]))
+      }
+      diag(omega[[g]])[cor_idx] <- 0
+    }
   } # g
 
-  if (meanstructure) attr(Omega, "mu") <- Omega.mu
+  if (meanstructure) attr(omega, "mu") <- omega_mu
 
-  Omega
+  omega
 }
 
-lav_model_gradient_DD <- function(lavmodel, GLIST = NULL, group = 1L) {
-  if (is.null(GLIST)) GLIST <- lavmodel@GLIST
+lav_model_grad_dd <- function(lavmodel, g_list = NULL, group = 1L) {
+  if (is.null(g_list)) g_list <- lavmodel@GLIST
 
   #### FIX th + mu!!!!!
-  Delta.lambda <- lav_model_ddelta_dx(lavmodel, GLIST = GLIST, target = "lambda")[[group]]
-  Delta.tau <- lav_model_ddelta_dx(lavmodel, GLIST = GLIST, target = "tau")[[group]]
-  Delta.nu <- lav_model_ddelta_dx(lavmodel, GLIST = GLIST, target = "nu")[[group]]
-  Delta.theta <- lav_model_ddelta_dx(lavmodel, GLIST = GLIST, target = "theta")[[group]]
-  Delta.beta <- lav_model_ddelta_dx(lavmodel, GLIST = GLIST, target = "beta")[[group]]
-  Delta.psi <- lav_model_ddelta_dx(lavmodel, GLIST = GLIST, target = "psi")[[group]]
-  Delta.alpha <- lav_model_ddelta_dx(lavmodel, GLIST = GLIST, target = "alpha")[[group]]
-  Delta.gamma <- lav_model_ddelta_dx(lavmodel, GLIST = GLIST, target = "gamma")[[group]]
+  delta_lambda <-
+    lav_model_ddelta_dx(lavmodel, glist = g_list, target = "lambda")[[group]]
+  delta_tau <-
+    lav_model_ddelta_dx(lavmodel, glist = g_list, target = "tau")[[group]]
+  delta_nu <-
+    lav_model_ddelta_dx(lavmodel, glist = g_list, target = "nu")[[group]]
+  delta_theta <-
+    lav_model_ddelta_dx(lavmodel, glist = g_list, target = "theta")[[group]]
+  delta_beta <-
+    lav_model_ddelta_dx(lavmodel, glist = g_list, target = "beta")[[group]]
+  delta_psi <-
+    lav_model_ddelta_dx(lavmodel, glist = g_list, target = "psi")[[group]]
+  delta_alpha <-
+    lav_model_ddelta_dx(lavmodel, glist = g_list, target = "alpha")[[group]]
+  delta_gamma <-
+    lav_model_ddelta_dx(lavmodel, glist = g_list, target = "gamma")[[group]]
 
-  ov.y.dummy.ov.idx <- lavmodel@ov.y.dummy.ov.idx[[group]]
-  ov.x.dummy.ov.idx <- lavmodel@ov.x.dummy.ov.idx[[group]]
-  ov.y.dummy.lv.idx <- lavmodel@ov.y.dummy.lv.idx[[group]]
-  ov.x.dummy.lv.idx <- lavmodel@ov.x.dummy.lv.idx[[group]]
-  ov.dummy.idx <- c(ov.y.dummy.ov.idx, ov.x.dummy.ov.idx)
-  lv.dummy.idx <- c(ov.y.dummy.lv.idx, ov.x.dummy.lv.idx)
-  th.idx <- lavmodel@th.idx[[group]]
-  num.idx <- lavmodel@num.idx[[group]]
-  ord.idx <- unique(th.idx[th.idx > 0L])
+  ov_y_dummy_ov_idx <- lavmodel@ov.y.dummy.ov.idx[[group]]
+  ov_x_dummy_ov_idx <- lavmodel@ov.x.dummy.ov.idx[[group]]
+  ov_y_dummy_lv_idx <- lavmodel@ov.y.dummy.lv.idx[[group]]
+  ov_x_dummy_lv_idx <- lavmodel@ov.x.dummy.lv.idx[[group]]
+  ov_dummy_idx <- c(ov_y_dummy_ov_idx, ov_x_dummy_ov_idx)
+  lv_dummy_idx <- c(ov_y_dummy_lv_idx, ov_x_dummy_lv_idx)
+  num_idx <- lavmodel@num.idx[[group]]
 
   # fix Delta's...
-  mm.in.group <- 1:lavmodel@nmat[group] + cumsum(c(0, lavmodel@nmat))[group]
-  MLIST <- GLIST[mm.in.group]
+  mm_in_group <- 1:lavmodel@nmat[group] + cumsum(c(0, lavmodel@nmat))[group]
+  m_list <- g_list[mm_in_group]
 
-  DD <- list()
+  dd <- list()
   nvar <- lavmodel@nvar
-  nfac <- ncol(MLIST$lambda) - length(lv.dummy.idx)
+  nfac <- ncol(m_list$lambda) - length(lv_dummy_idx)
 
-  # DD$theta
-  theta.idx <- lav_matrix_diagh_idx(nvar)
-  DD$theta <- Delta.theta[theta.idx, , drop = FALSE]
-  if (length(ov.dummy.idx) > 0L) {
-    psi.idx <- lav_matrix_diagh_idx(ncol(MLIST$psi))[lv.dummy.idx]
-    DD$theta[ov.dummy.idx, ] <- Delta.psi[psi.idx, , drop = FALSE]
+  # dd$theta
+  theta_idx <- lav_mat_diagh_idx(nvar)
+  dd$theta <- delta_theta[theta_idx, , drop = FALSE]
+  if (length(ov_dummy_idx) > 0L) {
+    psi_idx <- lav_mat_diagh_idx(ncol(m_list$psi))[lv_dummy_idx]
+    dd$theta[ov_dummy_idx, ] <- delta_psi[psi_idx, , drop = FALSE]
   }
   # num only? FIXME or just all of them?
-  DD$theta <- DD$theta[num.idx, , drop = FALSE]
+  dd$theta <- dd$theta[num_idx, , drop = FALSE]
 
-  # DD$nu
-  DD$nu <- Delta.nu
-  if (length(ov.dummy.idx) > 0L) {
-    DD$nu[ov.dummy.idx, ] <- Delta.alpha[lv.dummy.idx, ]
+  # dd$nu
+  dd$nu <- delta_nu
+  if (length(ov_dummy_idx) > 0L) {
+    dd$nu[ov_dummy_idx, ] <- delta_alpha[lv_dummy_idx, ]
   }
-  DD$nu <- DD$nu[num.idx, , drop = FALSE] # needed?
+  dd$nu <- dd$nu[num_idx, , drop = FALSE] # needed?
 
-  # DD$lambda
+  # dd$lambda
   nr <- nvar
   nc <- nfac
-  lambda.idx <- nr * ((1:nc) - 1L) + rep(1:nvar, each = nc)
-  DD$lambda <- Delta.lambda[lambda.idx, , drop = FALSE]
-  if (length(ov.dummy.idx) > 0L) {
-    nr <- nrow(MLIST$beta)
+  lambda_idx <- nr * ((1:nc) - 1L) + rep(1:nvar, each = nc)
+  dd$lambda <- delta_lambda[lambda_idx, , drop = FALSE]
+  if (length(ov_dummy_idx) > 0L) {
+    nr <- nrow(m_list$beta)
     nc <- nfac # only the first 1:nfac columns
-    # beta.idx <- rep(nr*((1:nc) - 1L), each=length(lv.dummy.idx)) + rep(lv.dummy.idx, times=nc) ## FIXME
-    beta.idx <- rep(nr * ((1:nc) - 1L), times = length(lv.dummy.idx)) + rep(lv.dummy.idx, each = nc)
+    # beta_idx <- rep(nr*((1:nc) - 1L), each=length(lv_dummy_idx)) +
+    #                                 rep(lv_dummy_idx, times=nc) ## FIXME
+    beta_idx <- rep(nr * ((1:nc) - 1L),
+           times = length(lv_dummy_idx)) + rep(lv_dummy_idx, each = nc)
 
-    # l.idx <- inr*((1:nc) - 1L) + rep(ov.dummy.idx, each=nc) ## FIXME
-    # l.idx <- rep(nr*((1:nc) - 1L), each=length(ov.dummy.idx)) + rep(ov.dummy.idx, times=nc)
-    l.idx <- rep(nr * ((1:nc) - 1L), times = length(ov.dummy.idx)) + rep(ov.dummy.idx, each = nc)
-    DD$lambda[match(l.idx, lambda.idx), ] <- Delta.beta[beta.idx, , drop = FALSE]
+    # l_idx <- inr*((1:nc) - 1L) + rep(ov_dummy_idx, each=nc) ## FIXME
+    # l_idx <- rep(nr*((1:nc) - 1L), each=length(ov_dummy_idx)) +
+    #                                rep(ov_dummy_idx, times=nc)
+    l_idx <- rep(nr * ((1:nc) - 1L),
+                times = length(ov_dummy_idx)) + rep(ov_dummy_idx, each = nc)
+    dd$lambda[match(l_idx, lambda_idx), ] <-
+                delta_beta[beta_idx, , drop = FALSE]
   }
 
-  # DD$KAPPA
-  DD$kappa <- Delta.gamma
-  if (length(ov.dummy.idx) > 0L) {
-    nr <- nrow(MLIST$gamma)
-    nc <- ncol(MLIST$gamma)
-    kappa.idx <- nr * ((1:nc) - 1L) + rep(lv.dummy.idx, each = nc)
-    DD$kappa <- DD$kappa[kappa.idx, , drop = FALSE]
+  # dd$KAPPA
+  dd$kappa <- delta_gamma
+  if (length(ov_dummy_idx) > 0L) {
+    nr <- nrow(m_list$gamma)
+    nc <- ncol(m_list$gamma)
+    kappa_idx <- nr * ((1:nc) - 1L) + rep(lv_dummy_idx, each = nc)
+    dd$kappa <- dd$kappa[kappa_idx, , drop = FALSE]
   }
 
-  # DD$GAMMA
-  if (!is.null(MLIST$gamma)) {
-    nr <- nrow(MLIST$gamma)
-    nc <- ncol(MLIST$gamma)
-    lv.idx <- 1:nfac
+  # dd$GAMMA
+  if (!is.null(m_list$gamma)) {
+    nr <- nrow(m_list$gamma)
+    nc <- ncol(m_list$gamma)
+    lv_idx <- 1:nfac
     # MUST BE ROWWISE!
-    gamma.idx <- rep(nr * ((1:nc) - 1L), times = length(lv.idx)) + rep(lv.idx, each = nc)
-    DD$gamma <- Delta.gamma[gamma.idx, , drop = FALSE]
+    gamma_idx <- rep(nr * ((1:nc) - 1L),
+                 times = length(lv_idx)) + rep(lv_idx, each = nc)
+    dd$gamma <- delta_gamma[gamma_idx, , drop = FALSE]
   }
 
-  # DD$BETA
-  if (!is.null(MLIST$beta)) {
-    nr <- nc <- nrow(MLIST$beta)
-    lv.idx <- 1:nfac
+  # dd$BETA
+  if (!is.null(m_list$beta)) {
+    nr <- nc <- nrow(m_list$beta)
+    lv_idx <- 1:nfac
     # MUST BE ROWWISE!
-    beta.idx <- rep(nr * ((1:nfac) - 1L), times = nfac) + rep(lv.idx, each = nfac)
-    DD$beta <- Delta.beta[beta.idx, , drop = FALSE]
+    beta_idx <- rep(nr * ((1:nfac) - 1L),
+                times = nfac) + rep(lv_idx, each = nfac)
+    dd$beta <- delta_beta[beta_idx, , drop = FALSE]
   }
 
-  ## DD$psi
-  DD$psi <- Delta.psi
-  if (length(lv.dummy.idx) > 0L) {
-    nr <- nc <- nrow(MLIST$psi)
-    lv.idx <- 1:nfac
+  ## dd$psi
+  dd$psi <- delta_psi
+  if (length(lv_dummy_idx) > 0L) {
+    nr <- nc <- nrow(m_list$psi)
+    lv_idx <- 1:nfac
     # MUST BE ROWWISE!
-    psi.idx <- rep(nr * ((1:nfac) - 1L), times = nfac) + rep(lv.idx, each = nfac)
+    psi_idx <- rep(nr * ((1:nfac) - 1L),
+               times = nfac) + rep(lv_idx, each = nfac)
 
-    DD$psi <- DD$psi[psi.idx, , drop = FALSE]
+    dd$psi <- dd$psi[psi_idx, , drop = FALSE]
   }
 
-  ## DD$tau
-  if (!is.null(MLIST$tau)) {
-    DD$tau <- Delta.tau
+  ## dd$tau
+  if (!is.null(m_list$tau)) {
+    dd$tau <- delta_tau
   }
 
-  DD
+  dd
 }

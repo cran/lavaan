@@ -1,12 +1,11 @@
 # keep 'old' names for some function names that have been used
 # (or are still being used) by external packages
-# rsem
-computeExpectedInformation <- lav_model_information_expected      # nolint start
-# only for simsem ....
-getParameterLabels <- lav_partable_labels
+# rsem ==> tools::testinstalledpackages successful without next line
+# computeExpectedInformation <- lav_model_information_expected
+# only for simsem ==> tools::testinstalledpackages successful without next line
 
 # standardize function names in lav_utils.R / 31 Oct 2025
-getCov <- function(x, lower = TRUE, diagonal = TRUE, sds = NULL,
+getCov <- function(x, lower = TRUE, diagonal = TRUE, sds = NULL,  # nolint start
                    names = paste("V", 1:nvar, sep = "")) {
   lav_deprecated("lav_getcov")
   if (diagonal) {
@@ -25,7 +24,7 @@ char2num <- function(s = "") {
     sc[[1L]] <- quote(lavaan::lav_char2num)
     eval(sc, parent.frame())
 }
-cor2cov <- function(R, sds, names = NULL) {
+cor2cov <- function(r, sds, names = NULL, ...) {
     lav_deprecated("lav_cor2cov")
     sc <- sys.call()
     sc[[1L]] <- quote(lavaan::lav_cor2cov)
@@ -54,59 +53,73 @@ lavaanNames <- function(object, type = "ov", ...) {
     eval(sc, parent.frame())
 }
 
-# standardize function names in lav_simulate_old.R / 9 December 2025
+# standardize function names in lav_data_simulate.R / 9 December 2025
 simulateData <- function(
                          model = NULL,
-                         model.type = "sem",
+                         model_type = "sem",
                          meanstructure = FALSE,
-                         int.ov.free = TRUE,
-                         int.lv.free = FALSE,
-                         marker.int.zero = FALSE,
-                         conditional.x = FALSE,
+                         int_ov_free = TRUE,
+                         int_lv_free = FALSE,
+                         marker_int_zero = FALSE,
+                         conditional_x = FALSE,
                          composites = TRUE,
-                         fixed.x = FALSE,
+                         fixed_x = FALSE,
                          orthogonal = FALSE,
-                         std.lv = TRUE,
-                         auto.fix.first = FALSE,
-                         auto.fix.single = FALSE,
-                         auto.var = TRUE,
-                         auto.cov.lv.x = TRUE,
-                         auto.cov.y = TRUE,
+                         std_lv = TRUE,
+                         auto_fix_first = FALSE,
+                         auto_fix_single = FALSE,
+                         auto_var = TRUE,
+                         auto_cov_lv_x = TRUE,
+                         auto_cov_y = TRUE,
                          ...,
-                         sample.nobs = 500L,
-                         ov.var = NULL,
-                         group.label = paste("G", 1:ngroups, sep = ""),
+                         sample_nobs = 500L,
+                         ov_var = NULL,
+                         group_label = NULL,
                          skewness = NULL,
                          kurtosis = NULL,
+                         cluster_idx = NULL,
                          seed = NULL,
                          empirical = FALSE,
-                         return.type = "data.frame",
-                         return.fit = FALSE,
+                         mass = FALSE,
+                         ordered_center = TRUE,
+                         return_type = "data.frame",
+                         return_fit = FALSE,
                          debug = FALSE,
                          standardized = FALSE) {
   lav_deprecated("lavSimulateData", times = 0L)   #--> for now no warning
-  if (is.list(model)) {
-    ngroups <- lav_partable_ngroups(model)
-  } else {
-    ngroups <- sample.nobs
-  }
   sc <- sys.call()
+  # rename any old dotted argument names to their snake_case equivalents
+  # (e.g. 'group.label' -> 'group_label') at the *name* level, without
+  # evaluating the argument expressions. this routes such arguments to the
+  # matching formal of the new function instead of into '...', where
+  # 'list(...)' would eagerly force them. it preserves backward compatibility
+  # for callers that copied lavaan's historical (and unused) default idiom
+  # 'group.label = paste("G", 1:ngroups, sep = "")', where 'ngroups' only
+  # ever existed inside lavaan: as long as such an argument is never used, it
+  # stays a lazy promise and is never evaluated (as it was before 0.6-19).
+  nms <- names(sc)
+  if (!is.null(nms)) {
+    named <- which(nzchar(nms))
+    if (length(named) > 0L) {
+      names(sc)[named] <- lav_snake_case(nms[named])
+    }
+  }
   # call new function
   sc[[1L]] <- quote(lavaan::lavSimulateData)
   eval(sc, parent.frame())
 }
 # standardize function names in lav_bootstrap.R / 9 December 2025
 bootstrapLavaan <- function(object,
-                            R = 1000L,
+                            r = 1000L,
                             type = "ordinary",
                             verbose = FALSE,
-                            FUN = "coef",
-                            keep.idx = FALSE,
+                            fun = "coef",
+                            keep_idx = FALSE,
                             parallel = c("no", "multicore", "snow"),
-                            ncpus = max(1L, parallel::detectCores() - 2L),
+                            ncpus = min(2L, max(1L, parallel::detectCores() - 2L, na.rm = TRUE)),
                             cl = NULL,
                             iseed = NULL,
-                            h0.rmsea = NULL,
+                            h0_rmsea = NULL,
                             ...) {
     lav_deprecated("lavBootstrap", times = 0L) #--> for now no warning
     sc <- sys.call()
@@ -127,20 +140,20 @@ inspectSampleCov <- function(model, data, ...) {
 #                                se = TRUE, zstat = TRUE, pvalue = TRUE,
 #                                ci = TRUE, standardized = FALSE,
 #                                fmi = FALSE, plabel = FALSE,
-#                                level = 0.95, boot.ci.type = "perc",
-#                                cov.std = TRUE, fmi.options = list(),
+#                                level = 0.95, boot_ci_type = "perc",
+#                                cov_std = TRUE, fmi_options = list(),
 #                                rsquare = FALSE,
-#                                remove.system.eq = TRUE, remove.eq = TRUE,
-#                                remove.ineq = TRUE, remove.def = FALSE,
-#                                remove.nonfree = FALSE, remove.step1 = TRUE,
-#                                remove.unused = FALSE, add.attributes = FALSE,
+#                                remove_system_eq = TRUE, remove_eq = TRUE,
+#                                remove_ineq = TRUE, remove_def = FALSE,
+#                                remove_nonfree = FALSE, remove_step1 = TRUE,
+#                                remove_unused = FALSE, add_attributes = FALSE,
 #                                output = "data.frame", header = FALSE) {
 #   lav_deprecated("lavParameterEstimates", times = 1L) #--> for now no warning
 #   sc <- sys.call()
 #   sc[[1L]] <- quote(lavaan::lavParameterEstimates)
 #   eval(sc, parent.frame())
 # }
-parameterestimates <- parameterEstimates # alias
+parameterestimates <- lav_alias("lavParameterEstimates") # alias
 
-# for tidySEM
-vnames <- lav_partable_vnames
+# for tidySEM in 0.6-21 only
+# vnames <- lav_partable_vnames

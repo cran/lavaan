@@ -1,11 +1,11 @@
-lav_lavaan_step16_rotation <- function(lavoptions = NULL,
+lav_step16_rotation <- function(lavoptions = NULL,
                                        lavmodel = NULL,
                                        lavpartable = NULL,
                                        lavh1 = NULL,
                                        lavdata = NULL,
                                        x = NULL,
                                        lavvcov = NULL,
-                                       VCOV = NULL, # nolint
+                                       vcov = NULL,
                                        lavcache = NULL,
                                        lavimplied = NULL,
                                        lavsamplestats = NULL) {
@@ -26,6 +26,10 @@ lav_lavaan_step16_rotation <- function(lavoptions = NULL,
   #
   # (*) code too complicated to summarize here
 
+  # bootstrap results for the rotated solution (filled in below if
+  # se = "bootstrap"); NULL means 'use whatever step 13 produced'
+  lavboot <- NULL
+
   if (lavmodel@nefa > 0L &&
     (lavoptions$rotation != "none")) {
     # store unrotated solution in partable
@@ -39,9 +43,12 @@ lav_lavaan_step16_rotation <- function(lavoptions = NULL,
         toupper(lavoptions$rotation), "..."
       )
     }
-    x.unrotated <- as.numeric(x)
-    lavmodel.unrot <- lavmodel
-    efa.out <- lav_model_efa_rotate(
+    x_unrotated <- as.numeric(x)
+    lavmodel_unrot <- lavmodel
+    # keep an unrotated copy of the parameter table: the bootstrap (if any)
+    # refits each sample from the unrotated model and rotates it (see #376)
+    lavpartable_unrotated <- lavpartable
+    efa_out <- lav_model_efa_rotate(
       lavmodel = lavmodel,
       lavoptions = lavoptions
     )
@@ -50,40 +57,62 @@ lav_lavaan_step16_rotation <- function(lavoptions = NULL,
     # - change 'free' column to reflect that user = 7/77 parameters are free
     # - save unrotated free column in free.unrotated
     lavpartable$free.unrotated <- lavpartable$free
-    user7.idx <- which((lavpartable$user == 7L | lavpartable$user == 77L) &
+    user7_idx <- which((lavpartable$user == 7L | lavpartable$user == 77L) &
       lavpartable$free == 0L)
-    lavpartable$free[user7.idx] <- 1L
+    lavpartable$free[user7_idx] <- 1L
     lavpartable$free[lavpartable$free > 0L] <-
       seq_len(sum(lavpartable$free > 0L))
     # avoid cin.simple entries for these user=7 parameters
     if (!is.null(lavpartable$lower)) {
-      lavpartable$lower[user7.idx] <- -Inf
+      lavpartable$lower[user7_idx] <- -Inf
     }
     if (!is.null(lavpartable$upper)) {
-      lavpartable$upper[user7.idx] <- +Inf
+      lavpartable$upper[user7_idx] <- +Inf
     }
 
     # create 'rotated' lavmodel, reflecting the 'new' free parameters
     lavmodel <- lav_model(
       lavpartable = lavpartable,
       lavoptions = lavoptions,
-      th.idx = lavmodel@th.idx
+      th_idx = lavmodel@th.idx
     )
 
     # add rotated information
-    lavmodel@H <- efa.out$H
-    lavmodel@lv.order <- efa.out$lv.order
-    lavmodel@GLIST <- efa.out$GLIST
+    lavmodel@H <- efa_out$H
+    lavmodel@lv.order <- efa_out$lv.order
+    lavmodel@GLIST <- efa_out$GLIST
 
     # add con.jac information (if any)
-    lavmodel@con.lambda <- lavmodel.unrot@con.lambda
-    if (nrow(lavmodel.unrot@con.jac) > 0L) {
-      con.jac <- rbind(lavmodel@ceq.JAC, lavmodel@cin.JAC)
-      attr(con.jac, "inactive.idx") <-
-        attr(lavmodel.unrot@con.jac, "inactive.idx")
-      attr(con.jac, "cin.idx") <- attr(lavmodel.unrot@con.jac, "cin.idx")
-      attr(con.jac, "ceq.idx") <- attr(lavmodel.unrot@con.jac, "ceq.idx")
-      lavmodel@con.jac <- con.jac
+    lavmodel@con.lambda <- lavmodel_unrot@con.lambda
+    if (nrow(lavmodel_unrot@con.jac) > 0L) {
+      # the re-parsed constraint set of the ROTATED model may have MORE
+      # equality rows than the unrotated one (equality rows involving the
+      # temporarily-fixed user=7 EFA identification parameters were
+      # removed as zero rows by lav_con_parse, and reappear here), so the
+      # cin/inactive indices and con.lambda of the unrotated fit -- which
+      # are aligned with the unrotated row layout -- must be rebuilt for
+      # the new layout, not copied verbatim (copying left con.lambda
+      # shorter than con.jac, and the cin/inactive indices off by the
+      # difference in equality rows)
+      nceq_new <- nrow(lavmodel@ceq.JAC)
+      ncin <- nrow(lavmodel@cin.JAC)
+      con_jac <- rbind(lavmodel@ceq.JAC, lavmodel@cin.JAC)
+      old_cin_idx <- attr(lavmodel_unrot@con.jac, "cin.idx")
+      old_ina_idx <- attr(lavmodel_unrot@con.jac, "inactive.idx")
+      old_lambda <- lavmodel_unrot@con.lambda
+      attr(con_jac, "ceq.idx") <- seq_len(nceq_new)
+      attr(con_jac, "cin.idx") <- nceq_new + seq_len(ncin)
+      # inactive rows are inequality rows; re-express their positions
+      attr(con_jac, "inactive.idx") <-
+        nceq_new + which(old_cin_idx %in% old_ina_idx)
+      lavmodel@con.jac <- con_jac
+      # equality multipliers of the rotated fit are unknown (and unused:
+      # they only enter the decoupled lambda block of the bordered
+      # matrix); the inequality rows keep their multipliers
+      lavmodel@con.lambda <- c(
+        numeric(nceq_new),
+        old_lambda[old_cin_idx]
+      )
     }
 
     # overwrite parameters in @ParTable$est
@@ -93,6 +122,66 @@ lav_lavaan_step16_rotation <- function(lavoptions = NULL,
     )
     if (lav_verbose()) {
       cat(" done.\n")
+    }
+
+    # bootstrap standard errors for the rotated solution (see github #376).
+    # We cannot reuse the analytic machinery below: each bootstrap sample is
+    # refit from the unrotated model, rotated, and its factors aligned (sign +
+    # order) to the original rotated solution before its variability is used.
+    if (lavoptions$se == "bootstrap") {
+      if (lav_verbose()) {
+        cat("computing bootstrap VCOV for rotated solution ...")
+      }
+
+      # reference rotated loadings (per block, per set) for factor alignment,
+      # plus the rotated free-parameter layout
+      ref_lambda <- lav_efa_bootstrap_lambda_list(lavmodel = lavmodel)
+      free_idx <- which(lavpartable$free > 0L & !duplicated(lavpartable$free))
+      efa_ref <- list(
+        ref_lambda = ref_lambda,
+        npar = length(free_idx),
+        names = lav_pt_labels(lavpartable, type = "free")
+      )
+
+      # run the bootstrap on the unrotated model
+      coef_boot <- lav_efa_bootstrap_run(
+        lavmodel = lavmodel_unrot, lavpartable = lavpartable_unrotated,
+        lavsamplestats = lavsamplestats, lavoptions = lavoptions,
+        lavdata = lavdata, efa_ref = efa_ref
+      )
+
+      # always warn for failed / nonadmissible runs
+      nfailed <- length(attr(coef_boot, "error.idx"))
+      if (nfailed > 0L) {
+        lav_msg_warn(gettextf(
+          "%s bootstrap runs failed or did not converge.", nfailed))
+      }
+      notok <- length(attr(coef_boot, "nonadmissible"))
+      if (notok > 0L) {
+        lav_msg_warn(gettextf(
+          "%s bootstrap runs resulted in nonadmissible solutions.", notok))
+      }
+
+      # vcov + se for the rotated parameters
+      tmp_boot <- lav_efa_bootstrap_vcov(
+        coef_boot = coef_boot, lavmodel = lavmodel, lavpartable = lavpartable,
+        lavoptions = lavoptions
+      )
+      lavpartable$se <- tmp_boot$se
+      lavboot <- list(coef = tmp_boot$coef)
+
+      # store the rotated bootstrap vcov (strip attributes but 'dim')
+      vcov1 <- tmp_boot$vcov
+      attributes(vcov1) <- attributes(vcov1)["dim"]
+      lavvcov <- list(
+        se = lavoptions$se,
+        information = lavoptions$information[1],
+        vcov = vcov1
+      )
+
+      if (lav_verbose()) {
+        cat(" done.\n")
+      }
     }
 
     # VCOV rotated parameters
@@ -107,53 +196,53 @@ lav_lavaan_step16_rotation <- function(lavoptions = NULL,
       # use delta rule to recompute vcov
       if (lavoptions$rotation.se == "delta") {
         # Jacobian
-        JAC <- numDeriv::jacobian( # nolint
+        jac <- numDeriv::jacobian(
           func = lav_model_efa_rotate_x,
-          x = x.unrotated, lavmodel = lavmodel.unrot,
-          init.rot = lavmodel@H, lavoptions = lavoptions,
+          x = x_unrotated, lavmodel = lavmodel_unrot,
+          init_rot = lavmodel@H, lavoptions = lavoptions,
           type = "user", extra = FALSE,
           method.args = list(eps = 0.0050),
           method = "simple"
         ) # important!
 
         # force VCOV to be pd, before we transform (not very elegant)
-        VCOV.in <- lav_matrix_symmetric_force_pd(lavvcov$vcov, # nolint
+        vcov_in <- lav_mat_sym_force_pd(lavvcov$vcov,
           tol = 1e-10
         )
         # apply Delta rule
-        VCOV.user <- JAC %*% VCOV.in %*% t(JAC) # nolint
+        vcov_user <- jac %*% vcov_in %*% t(jac)
 
         # re-compute SE and store them in lavpartable
-        tmp <- diag(VCOV.user)
-        min.idx <- which(tmp < 0)
-        if (length(min.idx) > 0L) {
-          tmp[min.idx] <- as.numeric(NA)
+        tmp <- diag(vcov_user)
+        min_idx <- which(tmp < 0)
+        if (length(min_idx) > 0L) {
+          tmp[min_idx] <- as.numeric(NA)
         }
         tmp <- sqrt(tmp)
         # catch near-zero SEs  (was ^(1/2) < 0.6)
-        zero.idx <- which(tmp < .Machine$double.eps^(1 / 3))
-        if (length(zero.idx) > 0L) {
-          tmp[zero.idx] <- 0.0
+        zero_idx <- which(tmp < .Machine$double.eps^(1 / 3))
+        if (length(zero_idx) > 0L) {
+          tmp[zero_idx] <- 0.0
         }
         lavpartable$se <- tmp
 
         # store rotated VCOV
         # lavvcov$vcov.unrotated <- lavvcov$vcov
         if (lavmodel@ceq.simple.only) {
-          free.idx <- which(lavpartable$free > 0L &&
+          free_idx <- which(lavpartable$free > 0L &
             !duplicated(lavpartable$free))
         } else {
-          free.idx <- which(lavpartable$free > 0L)
+          free_idx <- which(lavpartable$free > 0L)
         }
-        lavvcov$vcov <- VCOV.user[free.idx, free.idx, drop = FALSE]
+        lavvcov$vcov <- vcov_user[free_idx, free_idx, drop = FALSE]
 
         # rotation.se = "bordered" is the default
       } else if (lavoptions$rotation.se == "bordered") {
         # create 'border' for augmented information matrix
-        x.rot <- lav_model_get_parameters(lavmodel)
-        JAC <- numDeriv::jacobian( # nolint
+        x_rot <- lav_model_get_parameters(lavmodel)
+        jac <- numDeriv::jacobian(
           func = lav_model_efa_rotate_border_x,
-          x = x.rot, lavmodel = lavmodel,
+          x = x_rot, lavmodel = lavmodel,
           lavoptions = lavoptions,
           lavpartable = lavpartable,
           # method.args = list(eps = 0.0005),
@@ -161,36 +250,47 @@ lav_lavaan_step16_rotation <- function(lavoptions = NULL,
           method = "Richardson"
         )
         # store JAC
-        lavmodel@ceq.efa.JAC <- JAC
+        lavmodel@ceq.efa.JAC <- jac
 
         # no other constraints
         if (nrow(lavmodel@con.jac) == 0L) {
-          lavmodel@con.jac <- JAC
+          lavmodel@con.jac <- jac
           attr(lavmodel@con.jac, "inactive.idx") <- integer(0L)
-          attr(lavmodel@con.jac, "ceq.idx") <- seq_len(nrow(JAC))
+          attr(lavmodel@con.jac, "ceq.idx") <- seq_len(nrow(jac))
           attr(lavmodel@con.jac, "cin.idx") <- integer(0L)
-          lavmodel@con.lambda <- rep(0, nrow(JAC))
+          lavmodel@con.lambda <- rep(0, nrow(jac))
 
           # other constraints
         } else {
-          inactive.idx <- attr(lavmodel@con.jac, "inactive.idx")
-          ceq.idx <- attr(lavmodel@con.jac, "ceq.idx")
-          cin.idx <- attr(lavmodel@con.jac, "cin.idx")
+          old_jac <- lavmodel@con.jac
+          inactive_idx <- attr(old_jac, "inactive.idx")
+          ceq_idx <- attr(old_jac, "ceq.idx")
+          cin_idx <- attr(old_jac, "cin.idx")
           lambda <- lavmodel@con.lambda
-          nbord <- nrow(JAC)
+          nbord <- nrow(jac)
 
-          # reconstruct con.jac
-          CON.JAC <- rbind(JAC, lavmodel@ceq.JAC, lavmodel@cin.JAC) # nolint
-          attr(CON.JAC, "cin.idx") <- cin.idx + nbord # nolint
-          attr(CON.JAC, "ceq.idx") <- c(1:nbord, ceq.idx + nbord) # nolint
-          attr(CON.JAC, "inactive.idx") <- inactive.idx + nbord # nolint
+          # prepend the rotation border to the EXISTING con.jac rows (NOT
+          # to rbind(ceq.JAC, cin.JAC)): since 0.6-19 the con.jac of a
+          # ceq.simple/bounds model is SYNTHESIZED (eg the orthogonal
+          # complement of ceq.simple.K), so its rows -- which is what the
+          # ceq.idx/cin.idx/inactive.idx attributes and con.lambda are
+          # aligned with -- do not correspond to ceq.JAC/cin.JAC rows;
+          # the old rbind left con.lambda (and the offset attributes)
+          # misaligned with the merged matrix. For nonlinear constraints
+          # the existing con.jac is also the at-the-solution Jacobian,
+          # which is the correct linearization (ceq.JAC/cin.JAC are
+          # evaluated at parse time).
+          con_jac_1 <- rbind(jac, old_jac)
+          attr(con_jac_1, "cin.idx") <- cin_idx + nbord
+          attr(con_jac_1, "ceq.idx") <- c(seq_len(nbord), ceq_idx + nbord)
+          attr(con_jac_1, "inactive.idx") <- inactive_idx + nbord
 
-          lavmodel@con.jac <- CON.JAC
+          lavmodel@con.jac <- con_jac_1
           lavmodel@con.lambda <- c(rep(0, nbord), lambda)
         }
 
         # compute VCOV, taking 'rotation constraints' into account
-        VCOV <- lav_model_vcov( # nolint
+        vcov <- lav_model_vcov(
           lavmodel = lavmodel,
           lavsamplestats = lavsamplestats,
           lavoptions = lavoptions,
@@ -204,16 +304,17 @@ lav_lavaan_step16_rotation <- function(lavoptions = NULL,
         # compute SE and store them in lavpartable
         tmp <- lav_model_vcov_se(
           lavmodel = lavmodel,
-          lavpartable = lavpartable, VCOV = VCOV
+          lavpartable = lavpartable, vcov = vcov,
+          lavoptions = lavoptions
         )
         lavpartable$se <- tmp
 
         # store rotated VCOV in lavvcov
-        tmp.attr <- attributes(VCOV)
-        VCOV1 <- VCOV # nolint
-        attributes(VCOV1) <- tmp.attr["dim"] # nolint
+        tmp_attr <- attributes(vcov)
+        vcov1 <- vcov
+        attributes(vcov1) <- tmp_attr["dim"]
         # lavvcov$vcov.unrotated <- lavvcov$vcov
-        lavvcov$vcov <- VCOV1
+        lavvcov$vcov <- vcov1
       } # bordered
 
       if (lav_verbose()) {
@@ -225,6 +326,7 @@ lav_lavaan_step16_rotation <- function(lavoptions = NULL,
   list(
     lavpartable = lavpartable,
     lavmodel    = lavmodel,
-    lavvcov     = lavvcov
+    lavvcov     = lavvcov,
+    lavboot     = lavboot
   )
 }

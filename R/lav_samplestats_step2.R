@@ -1,92 +1,98 @@
-lav_samplestats_step2 <- function(UNI = NULL,
-                                  wt = NULL,
-                                  ov.names = NULL, # error message only
-                                  # polychoric and empty cells
-                                  zero.add = c(0.5, 0.0),
-                                  zero.keep.margins = TRUE,
-                                  zero.cell.warn = FALSE,
-                                  # keep track of tables with zero cells?
-                                  zero.cell.tables = TRUE) {
-  nvar <- length(UNI)
-  COR <- diag(nvar)
+# STEP 2 of the Muthen (1984) three-stage estimator: correlations
+#
+# given the univariate fits of step 1, estimate the correlation of each
+# variable pair (pearson, polyserial or polychoric) with the univariate
+# parameters held fixed at their step-1 values ('twostep')
+#
+# YR/LDW 2026: refactored; fixed the swapped y1_name/y2_name in the
+#              polychoric branch (affected warning messages only)
 
-  if (zero.cell.tables) {
-    zero.var1 <- character(0L)
-    zero.var2 <- character(0L)
+lav_samp_step2 <- function(uni = NULL,
+                                  wt = NULL,
+                                  ov_names = NULL, # error message only
+                                  # polychoric and empty cells
+                                  zero_add = c(0.5, 0.0),
+                                  zero_keep_margins = TRUE,
+                                  zero_cell_warn = FALSE,
+                                  # keep track of tables with zero cells?
+                                  zero_cell_tables = TRUE) {
+  nvar <- length(uni)
+  cor_1 <- diag(nvar)
+
+  if (zero_cell_tables) {
+    zero_var1 <- character(0L)
+    zero_var2 <- character(0L)
   }
 
   # one-by-one (for now)
   for (j in seq_len(nvar - 1L)) {
     for (i in (j + 1L):nvar) {
-      if (is.null(UNI[[i]]$th.idx) &&
-        is.null(UNI[[j]]$th.idx)) {
+      ord_i <- !is.null(uni[[i]]$th_idx)
+      ord_j <- !is.null(uni[[j]]$th_idx)
+      if (!ord_i && !ord_j) {
+        # pearson correlation
         rho <- lav_bvreg_cor_twostep_fit(
-          fit.y1 = UNI[[i]], # linear
-          fit.y2 = UNI[[j]], # linear
+          fit_y1 = uni[[i]], # linear
+          fit_y2 = uni[[j]], # linear
           wt = wt,
-          Y1.name = ov.names[i],
-          Y2.name = ov.names[j]
+          y1_name = ov_names[i],
+          y2_name = ov_names[j]
         )
-        COR[i, j] <- COR[j, i] <- rho
-      } else if (is.null(UNI[[i]]$th.idx) &&
-        !is.null(UNI[[j]]$th.idx)) {
+      } else if (!ord_i && ord_j) {
         # polyserial
         rho <- lav_bvmix_cor_twostep_fit(
-          fit.y1 = UNI[[i]], # linear
-          fit.y2 = UNI[[j]], # ordinal
+          fit_y1 = uni[[i]], # linear
+          fit_y2 = uni[[j]], # ordinal
           wt = wt,
-          Y1.name = ov.names[i],
-          Y2.name = ov.names[j]
+          y1_name = ov_names[i],
+          y2_name = ov_names[j]
         )
-        COR[i, j] <- COR[j, i] <- rho
-      } else if (is.null(UNI[[j]]$th.idx) &&
-        !is.null(UNI[[i]]$th.idx)) {
+      } else if (!ord_j && ord_i) {
         # polyserial
         rho <- lav_bvmix_cor_twostep_fit(
-          fit.y1 = UNI[[j]], # linear
-          fit.y2 = UNI[[i]], # ordinal
+          fit_y1 = uni[[j]], # linear
+          fit_y2 = uni[[i]], # ordinal
           wt = wt,
-          Y1.name = ov.names[j],
-          Y2.name = ov.names[i]
+          y1_name = ov_names[j],
+          y2_name = ov_names[i]
         )
-        COR[i, j] <- COR[j, i] <- rho
-      } else if (!is.null(UNI[[i]]$th.idx) &&
-        !is.null(UNI[[j]]$th.idx)) {
+      } else {
         # polychoric correlation
         rho <- lav_bvord_cor_twostep_fit(
-          fit.y1 = UNI[[j]], # ordinal
-          fit.y2 = UNI[[i]], # ordinal
+          fit_y1 = uni[[j]], # ordinal
+          fit_y2 = uni[[i]], # ordinal
           wt = wt,
-          zero.add = zero.add,
-          zero.keep.margins = zero.keep.margins,
-          zero.cell.warn = zero.cell.warn,
-          zero.cell.flag = zero.cell.tables,
-          Y1.name = ov.names[i],
-          Y2.name = ov.names[j]
+          zero_add = zero_add,
+          zero_keep_margins = zero_keep_margins,
+          zero_cell_warn = zero_cell_warn,
+          zero_cell_flag = zero_cell_tables,
+          y1_name = ov_names[j],
+          y2_name = ov_names[i]
         )
-        if (zero.cell.tables) {
+        if (zero_cell_tables) {
           if (attr(rho, "zero.cell.flag")) {
-            zero.var1 <- c(zero.var1, ov.names[j])
-            zero.var2 <- c(zero.var2, ov.names[i])
+            zero_var1 <- c(zero_var1, ov_names[j])
+            zero_var2 <- c(zero_var2, ov_names[i])
           }
           attr(rho, "zero.cell.flag") <- NULL
         }
-        COR[i, j] <- COR[j, i] <- rho
       }
+      cor_1[i, j] <- cor_1[j, i] <- rho
+
       # check for near 1.0 correlations
-      if (abs(COR[i, j]) > 0.99) {
+      if (abs(cor_1[i, j]) > 0.99) {
         lav_msg_warn(gettextf(
           "correlation between variables %1$s and %2$s is (nearly) 1.0",
-          ov.names[i], ov.names[j]))
+          ov_names[i], ov_names[j]))
       }
     }
   }
 
   # keep track of tables with zero cells
-  if (zero.cell.tables) {
-    zero.cell.tables <- cbind(zero.var1, zero.var2)
-    attr(COR, "zero.cell.tables") <- zero.cell.tables
+  if (zero_cell_tables) {
+    zero_cell_tables <- cbind(zero_var1, zero_var2)
+    attr(cor_1, "zero.cell.tables") <- zero_cell_tables
   }
 
-  COR
+  cor_1
 }

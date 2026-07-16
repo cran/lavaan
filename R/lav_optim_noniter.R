@@ -4,13 +4,15 @@
 
 
 lav_optim_noniter <- function(lavmodel = NULL, lavsamplestats = NULL,
-                              lavpartable = NULL,
+                              lavpartable = NULL, lavh1 = NULL,
                               lavdata = NULL, lavoptions = NULL) {
-  lavpta <- lav_partable_attributes(lavpartable)
-  lavpartable <- lav_partable_set_cache(lavpartable, lavpta)
+  lavpta <- lav_pt_attributes(lavpartable)
+  lavpartable <- lav_pt_set_cache(lavpartable, lavpta)
 
   # no support for many things:
-  if (lavmodel@ngroups > 1L) {
+  # (the IV estimator supports multiple groups, including cross-group equality
+  # constraints for measurement invariance)
+  if (lavmodel@ngroups > 1L && !identical(lavoptions$estimator, "IV")) {
     lav_msg_stop(gettext(
       "multiple groups not supported (yet) with optim.method = 'NONITER'."))
   }
@@ -21,11 +23,11 @@ lav_optim_noniter <- function(lavmodel = NULL, lavsamplestats = NULL,
   }
 
   # no support (yet) for nonlinear constraints
-  nonlinear.idx <- c(
+  nonlinear_idx <- c(
     lavmodel@ceq.nonlinear.idx,
     lavmodel@cin.nonlinear.idx
   )
-  if (length(nonlinear.idx) > 0L) {
+  if (length(nonlinear_idx) > 0L) {
     lav_msg_stop(gettext(
       "nonlinear constraints not supported (yet) with optim.method = 'NONITER'."
       ))
@@ -38,20 +40,23 @@ lav_optim_noniter <- function(lavmodel = NULL, lavsamplestats = NULL,
     ))
   }
 
-  # no support (yet) for equality constraints
-  if (length(lavmodel@ceq.linear.idx) > 0L) {
+  # linear equality constraints are supported by the IV estimator (handled by
+  # a constrained system solve); other noniterative estimators do not (yet)
+  # support them
+  if (length(lavmodel@ceq.linear.idx) > 0L &&
+      !identical(lavoptions$estimator, "IV")) {
     lav_msg_stop(gettext(
       "equality constraints not supported (yet) with optim.method = 'NONITER'."
       ))
   }
 
   # extract current set of free parameters
-  x.old <- lav_model_get_parameters(lavmodel)
-  npar <- length(x.old)
+  x_old <- lav_model_get_parameters(lavmodel)
+  # npar <- length(x_old)
 
 
   # fabin?
-  ok.flag <- FALSE
+  ok_flag <- FALSE
   if (lavoptions$estimator %in% c("FABIN2", "FABIN3")) {
     x <- try(lav_cfa_fabin_internal(
       lavmodel = lavmodel,
@@ -83,9 +88,9 @@ lav_optim_noniter <- function(lavmodel = NULL, lavsamplestats = NULL,
       lavsamplestats = lavsamplestats, lavpartable = lavpartable,
       lavoptions = lavoptions
     ), silent = TRUE)
-  } else if (lavoptions$estimator == "MIIV") {
+  } else if (lavoptions$estimator == "IV") {
     x <- try(lav_sem_miiv_internal(
-      lavmodel = lavmodel,
+      lavmodel = lavmodel, lavdata = lavdata, lavh1 = lavh1,
       lavsamplestats = lavsamplestats, lavpartable = lavpartable,
       lavoptions = lavoptions
     ), silent = TRUE)
@@ -96,15 +101,15 @@ lav_optim_noniter <- function(lavmodel = NULL, lavsamplestats = NULL,
     )
   }
   if (inherits(x, "try-error")) {
-    x <- x.old
+    x <- x_old
   } else {
-    ok.flag <- TRUE
+    ok_flag <- TRUE
   }
 
   # closing
   fx <- 0
   attr(fx, "fx.group") <- rep(0, lavmodel@ngroups)
-  if (ok.flag) {
+  if (ok_flag) {
     attr(x, "converged") <- TRUE
     attr(x, "warn.txt") <- ""
   } else {
