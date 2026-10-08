@@ -192,6 +192,117 @@ lav_start <- function(start_method = "default",
   # group values
   group_values <- lav_pt_group_values(lavpartable)
 
+  # Delta-augmented ML mode for correlation structures (FREE ~*~ scaling
+  # parameters): the scales start at the sample standard deviations, and
+  # all other starting values live in the CORRELATION metric -- so
+  # standardize the (local copies of the) sample moments first, and let
+  # the regular machinery below run on those
+  if (!categorical &&
+      any(lavpartable$op == "~*~" & lavpartable$free > 0L)) {
+    if (conditional_x &&
+        length(lavsamplestats@res.cov) > 0L &&
+        !is.null(lavsamplestats@res.cov[[1]])) {
+      # conditional.x variant: the scales are the MARGINAL y sds
+      # (res.cov + slopes cov.x slopes'); standardize the local copies
+      # of the residual moments accordingly (including res.int: the
+      # mean parameters live in the standardized metric)
+      for (g in seq_len(ngroups)) {
+        ov_names_g <- lav_pt_vnames(lavpartable, "ov.nox",
+                                    group = group_values[g])
+        ov_names_g <- unique(unlist(ov_names_g))
+        res_cov <- lavsamplestats@res.cov[[g]]
+        res_slopes <- lavsamplestats@res.slopes[[g]]
+        cov_x <- lavsamplestats@cov.x[[g]]
+        marg <- res_cov
+        if (!is.null(res_slopes) && length(cov_x) > 0L) {
+          marg <- marg + res_slopes %*% cov_x %*% t(res_slopes)
+        }
+        s_y <- sqrt(diag(marg))
+        free_delta_idx <- which(lavpartable$group == group_values[g] &
+          lavpartable$op == "~*~" &
+          (lavpartable$free > 0L | is.na(lavpartable$ustart)) &
+          lavpartable$lhs %in% ov_names_g)
+        if (length(free_delta_idx) > 0L) {
+          sample_sd_idx <- match(lavpartable$lhs[free_delta_idx],
+                                 ov_names_g)
+          start[free_delta_idx] <- s_y[sample_sd_idx]
+        }
+        # standardize the local copies used for the remaining starts
+        lavsamplestats@res.cov[[g]] <- res_cov / tcrossprod(s_y)
+        if (!is.null(res_slopes)) {
+          lavsamplestats@res.slopes[[g]] <- res_slopes / s_y
+        }
+        if (length(lavsamplestats@res.int) >= g &&
+            length(lavsamplestats@res.int[[g]]) > 0L) {
+          lavsamplestats@res.int[[g]] <-
+            lavsamplestats@res.int[[g]] / s_y
+        }
+        if (length(lavh1) > 0L &&
+            length(lavh1$implied[["res.cov"]]) >= g &&
+            !is.null(lavh1$implied[["res.cov"]][[g]])) {
+          lavh1$implied[["res.cov"]][[g]] <-
+            lavh1$implied[["res.cov"]][[g]] / tcrossprod(s_y)
+          if (!is.null(lavh1$implied[["res.slopes"]][[g]])) {
+            lavh1$implied[["res.slopes"]][[g]] <-
+              lavh1$implied[["res.slopes"]][[g]] / s_y
+          }
+          if (length(lavh1$implied[["res.int"]]) >= g &&
+              !is.null(lavh1$implied[["res.int"]][[g]])) {
+            lavh1$implied[["res.int"]][[g]] <-
+              lavh1$implied[["res.int"]][[g]] / s_y
+          }
+        }
+      }
+    } else if (!conditional_x &&
+               length(lavsamplestats@cov) > 0L &&
+               !is.null(lavsamplestats@cov[[1]])) {
+    for (g in seq_len(ngroups)) {
+      ov_names_g <- lav_pt_vnames(lavpartable, "ov",
+                                  group = group_values[g])
+      ov_names_g <- unique(unlist(ov_names_g))
+      # include the FIXED (ustart = NA) scaling rows: under fixed.x =
+      # TRUE the exogenous x scales are fixed at their sample sds
+      s_y <- sqrt(diag(lavsamplestats@cov[[g]]))
+      free_delta_idx <- which(lavpartable$group == group_values[g] &
+        lavpartable$op == "~*~" &
+        (lavpartable$free > 0L | is.na(lavpartable$ustart)) &
+        lavpartable$lhs %in% ov_names_g)
+      if (length(free_delta_idx) > 0L) {
+        sample_sd_idx <- match(lavpartable$lhs[free_delta_idx],
+                               ov_names_g)
+        start[free_delta_idx] <- s_y[sample_sd_idx]
+      }
+      # standardize the sample moments used for the remaining starts
+      # (including the means: the mean parameters live in the
+      # standardized metric, Mu = Delta mu*)
+      lavsamplestats@cov[[g]] <- cov2cor(lavsamplestats@cov[[g]])
+      lavsamplestats@var[[g]] <- diag(lavsamplestats@cov[[g]])
+      if (length(lavsamplestats@mean) >= g &&
+          length(lavsamplestats@mean[[g]]) > 0L) {
+        lavsamplestats@mean[[g]] <- lavsamplestats@mean[[g]] / s_y
+      }
+      if (length(lavsamplestats@missing.h1) >= g &&
+          !is.null(lavsamplestats@missing.h1[[g]]$mu)) {
+        lavsamplestats@missing.h1[[g]]$mu <-
+          lavsamplestats@missing.h1[[g]]$mu / s_y
+        lavsamplestats@missing.h1[[g]]$sigma <-
+          cov2cor(lavsamplestats@missing.h1[[g]]$sigma)
+      }
+      if (length(lavh1) > 0L &&
+          length(lavh1$implied[["cov"]]) >= g &&
+          !is.null(lavh1$implied[["cov"]][[g]])) {
+        lavh1$implied[["cov"]][[g]] <-
+          cov2cor(lavh1$implied[["cov"]][[g]])
+        if (length(lavh1$implied[["mean"]]) >= g &&
+            !is.null(lavh1$implied[["mean"]][[g]])) {
+          lavh1$implied[["mean"]][[g]] <-
+            lavh1$implied[["mean"]][[g]] / s_y
+        }
+      }
+    }
+    }
+  }
+
   for (g in 1:ngroups) {
 
     # info from user model for this group

@@ -126,6 +126,16 @@ lav_model_est <- function(lavmodel = NULL,
     lavoptions$optim.parscale <- "none"
   }
 
+  # stopgap: the scaling layer below imposes the constraints on the SCALED
+  # parameters, which is only harmless for box bounds and simple (a == b)
+  # equality constraints; refuse to rescale in all other cases
+  # (safety net only: lav_step11_estoptim() already does this, and warns)
+  if (lavoptions$optim.parscale != "none" &&
+      !lav_con_parscale_safe(lavmodel = lavmodel,
+                             lavpartable = lavpartable)) {
+    lavoptions$optim.parscale <- "none"
+  }
+
   if (lavoptions$optim.parscale == "none") {
     # do nothing, but still set SCALE, as before
 
@@ -180,22 +190,60 @@ lav_model_est <- function(lavmodel = NULL,
         cov_x = lavsamplestats@cov.x
       )
     } else {
-      # needs good estimates for lv variances!
-      # if there is a single 'marker' indicator, we could use
-      # its observed variance as an upper bound
-
-      # for the moment, set them to 1.0 (instead of 0.05)
-
-      # TODO: USE Bentler's 1982 approach to get an estimate of
-      # VETA; use those diagonal elements...
-      # but only if we have 'marker' indicators for each LV
+      # needs good estimates for lv variances! under the marker
+      # (fixed-1 loading) convention, a latent variable inherits the
+      # SCALE of its marker indicator, so the marker's observed
+      # variance is the right order of magnitude (an upper bound);
+      # higher-order factors follow their marker chain; lv's without a
+      # marker fall back to 1.0 (the old guess -- which used to be
+      # applied to ALL lv's, making the scaling factors useless
+      # whenever the marker variables were far from unit variance)
       lv_var <- vector("list", lavmodel@ngroups)
+      group_values <- lav_pt_group_values(lavpartable)
       for (g in seq_len(lavmodel@ngroups)) {
         mm_in_group <- 1:lavmodel@nmat[g] + cumsum(c(0, lavmodel@nmat))[g]
         mlist <- lavmodel@GLIST[mm_in_group]
         mm_lambda <- mlist$lambda
         n_lv <- ncol(mm_lambda)
         lv_var[[g]] <- rep(1.0, n_lv)
+        lv_names_g <- lav_pt_vnames(lavpartable, "lv",
+                                    group = group_values[g])
+        lv_names_g <- unique(unlist(lv_names_g))
+        ov_names_g <- lav_pt_vnames(lavpartable, "ov",
+                                    group = group_values[g])
+        ov_names_g <- unique(unlist(ov_names_g))
+        if (length(lv_names_g) > 0L && n_lv > 0L) {
+          s2 <- setNames(rep(NA_real_, length(lv_names_g)), lv_names_g)
+          # a few passes to resolve higher-order marker chains
+          for (rep_i in 1:4) {
+            for (l in lv_names_g) {
+              if (!is.na(s2[[l]])) next
+              m_idx <- which(lavpartable$op == "=~" &
+                lavpartable$lhs == l &
+                lavpartable$group == group_values[g] &
+                lavpartable$free == 0L &
+                !is.na(lavpartable$ustart) &
+                lavpartable$ustart != 0)
+              if (length(m_idx) == 0L) next
+              mk <- lavpartable$rhs[m_idx[1]]
+              if (mk %in% ov_names_g) {
+                pos <- match(mk, ov_names_g)
+                if (!is.na(pos) && pos <= length(ov_var[[g]])) {
+                  s2[[l]] <- ov_var[[g]][pos]
+                }
+              } else if (mk %in% lv_names_g && !is.na(s2[[mk]])) {
+                s2[[l]] <- s2[[mk]]
+              }
+            }
+            if (!anyNA(s2)) break
+          }
+          s2[is.na(s2)] <- 1.0
+          pos <- match(lv_names_g, colnames(mm_lambda))
+          ok_pos <- which(!is.na(pos))
+          if (length(ok_pos) > 0L) {
+            lv_var[[g]][pos[ok_pos]] <- s2[ok_pos]
+          }
+        }
       }
 
       parscale <- lav_standardize_all(
@@ -211,12 +259,12 @@ lav_model_est <- function(lavmodel = NULL,
       )
     }
 
-    # in addition, take sqrt for variance parameters
-    var_idx <- which(lavpartable$op == "~~" &
-      lavpartable$lhs == lavpartable$rhs)
-    if (length(var_idx) > 0L) {
-      parscale[var_idx] <- sqrt(abs(parscale[var_idx]))
-    }
+    # note: up to 0.7-1, the variance rows took the square root of
+    # their standardization factor -- an empirical damping for the
+    # (then) crude lv-variance guess of 1.0; with the marker-based lv
+    # scales above, the full factor is the correct one (the z-metric
+    # variance then has the same order of magnitude as a standardized
+    # variance), so the sqrt tweak is gone
 
     if (lavmodel@ceq.simple.only) {
       parscale <- parscale[lavpartable$free > 0 &
@@ -238,6 +286,28 @@ lav_model_est <- function(lavmodel = NULL,
     cat("parscale = ", parscale, "\n")
   }
   z_unpack <- x_unpack * parscale
+
+  # scale-aware repair of degenerate variance starts (only when
+  # parameter scaling is active): some starting values are absolute
+  # raw-metric constants (e.g., the 0.05 default for latent variances);
+  # transported into the z metric they can collapse to ~0, which puts
+  # the start on the boundary of the positive-definite region and can
+  # derail the optimizer. give those a sane z-metric start (0.05, the
+  # standardized-world default).
+  if (lavoptions$optim.parscale != "none" &&
+      length(z_unpack) == length(parscale)) {
+    if (lavmodel@ceq.simple.only) {
+      keep <- lavpartable$free > 0L & !duplicated(lavpartable$free)
+    } else {
+      keep <- lavpartable$free > 0L
+    }
+    is_var <- (lavpartable$op == "~~" &
+      lavpartable$lhs == lavpartable$rhs)[keep]
+    small_idx <- which(is_var & abs(z_unpack) < 0.01)
+    if (length(small_idx) > 0L) {
+      z_unpack[small_idx] <- 0.05
+    }
+  }
 
   # 2. pack (apply equality constraints)
   if (lavmodel@eq.constraints && ncol(lavmodel@eq.constraints.K) > 0L) {
@@ -303,6 +373,22 @@ lav_model_est <- function(lavmodel = NULL,
       upper <- +Inf
     } else {
       upper <- lavpartable$upper[lavpartable$free > 0L]
+    }
+  }
+
+  # parameter scaling: the optimizer iterates in the z = x * parscale
+  # metric, so the box constraints must be transformed as well (up to
+  # 0.7-1 they were applied to the z values as if they were raw
+  # values, silently distorting any bounds when optim.parscale was
+  # active)
+  if (lavoptions$optim.parscale != "none" &&
+      length(parscale) > 0L && all(is.finite(parscale)) &&
+      all(parscale > 0)) {
+    if (length(lower) %in% c(1L, length(parscale))) {
+      lower <- lower * parscale
+    }
+    if (length(upper) %in% c(1L, length(parscale))) {
+      upper <- upper * parscale
     }
   }
 
@@ -554,11 +640,9 @@ lav_model_est <- function(lavmodel = NULL,
   # current strategy: if startx > 1.0, we rescale by using
   # 1/startx
   scale_1 <- rep(1.0, length(start_x))
-  if (lavoptions$optim.parscale == "none") {
-    idx <- which(abs(start_x) > 1.0)
-    if (length(idx) > 0L) {
-      scale_1[idx] <- abs(1.0 / start_x[idx])
-    }
+  idx <- which(abs(start_x) > 1.0)
+  if (length(idx) > 0L) {
+    scale_1[idx] <- abs(1.0 / start_x[idx])
   }
   if (debug) {
     cat("SCALE = ", scale_1, "\n")
@@ -1084,10 +1168,14 @@ lav_model_est <- function(lavmodel = NULL,
     # check.gradient
     if (!is.null(gradient) &&
       optimizer %in% c("NLMINB", "BFGS", "L.BFGS.B")) {
-      # compute unscaled gradient
+      # gradient in the z (optimizer) metric: when parameter scaling is
+      # active, this is the right metric for an absolute tolerance --
+      # the z parameters live on a standardized-world scale, while the
+      # RAW gradient components of (say) a variance of order 1e-6 are
+      # amplified by the inverse scale and could never pass a fixed
+      # cutoff, even at a machine-precision optimum
       dx <- gradient(x)
 
-      # NOTE: unscaled gradient!!!
       if (converged && lavoptions$check.gradient &&
         any(abs(dx) > lavoptions$optim.dx.tol)) {
         # ok, identify the non-zero elements
@@ -1150,7 +1238,31 @@ lav_model_est <- function(lavmodel = NULL,
   # 1. unscale
   x <- x / parscale
 
+  # runaway solution? (residual variance far more negative than the
+  # observed variance: a drift towards an infimum at infinity, not a
+  # stationary point); the caller may decide to try again
+  runaway <- NULL
+  if (converged && lavoptions$estimator != "PML") {
+    runaway <- lav_model_est_runaway(
+      x = x, lavpartable = lavpartable, lavsamplestats = lavsamplestats,
+      lavh1 = lavh1, lavdata = lavdata, lavoptions = lavoptions
+    )
+    if (!is.null(runaway)) {
+      warn_txt <- paste0(
+        gettextf("the optimizer (%s) claimed the model converged,\n", optimizer),
+        gettext("       but the solution seems to have run away:\n"),
+        paste0("       ", gettextf(
+          "the estimated residual variance of %1$s is %2$s, while its observed variance is only %3$s",
+          runaway$name, formatC(runaway$est, digits = 4, format = "g"),
+          formatC(runaway$obs, digits = 4, format = "g")
+        ), collapse = ";\n"),
+        gettext(";\n       the objective function may not have a minimum (an over-factored or otherwise unidentified model?); consider adding bounds (e.g., bounds = \"pos.var\").")
+      )
+    }
+  }
+
   attr(x, "converged") <- converged
+  attr(x, "runaway") <- !is.null(runaway)
   attr(x, "start") <- start_x
   attr(x, "warn.txt") <- warn_txt
   attr(x, "iterations") <- iterations
@@ -1307,4 +1419,95 @@ lav_model_est_h1_saturated <- function(lavmodel = NULL,
   } # groups
 
   list(x.idx = x_idx, value = value)
+}
+
+
+# detect a 'runaway' solution
+#
+# the optimizer may report convergence at a point that is not a stationary
+# point at all, but lies on a path towards an infimum at infinity; the
+# classic case is an over-factored (efa) block where a factor collapses
+# onto a single indicator: its loading grows without bound, the residual
+# variance of that indicator goes to minus infinity (so that the implied
+# variance stays put), and the objective creeps towards a limit it never
+# reaches; because the drift is so slow, nlminb eventually satisfies its
+# relative tolerance, and at a rather arbitrary point
+#
+# we flag a solution as 'runaway' when a free residual variance of a
+# (continuous) observed variable is more negative than the observed
+# variance of that variable itself (ratio < -tol); a proper local minimum
+# with a mild Heywood case (a slightly negative residual variance) is not
+# affected
+#
+# returns NULL if nothing is wrong, otherwise a data.frame with the
+# offending variables, their estimated residual variances, and their
+# observed variances
+lav_model_est_runaway <- function(x = NULL, lavpartable = NULL,
+                                  lavsamplestats = NULL, lavh1 = NULL,
+                                  lavdata = NULL, lavoptions = NULL,
+                                  tol = 1) {
+  # only single-level (multilevel: TODO)
+  if (is.null(lavdata) || lavdata@nlevels > 1L || is.null(lavsamplestats) ||
+      is.null(lavpartable$free)) {
+    return(NULL)
+  }
+
+  if (is.null(lavpartable$group)) {
+    lavpartable$group <- rep(1L, length(lavpartable$lhs))
+  }
+  group_values <- lav_pt_group_values(lavpartable)
+  ngroups <- length(group_values)
+  if (ngroups != lavsamplestats@ngroups) {
+    return(NULL)
+  }
+
+  # continuous observed variables only
+  ov_cont <- lavdata@ov$name[lavdata@ov$type == "numeric"]
+
+  out <- NULL
+  for (g in seq_len(ngroups)) {
+    ov_names <- lavdata@ov.names[[g]]
+
+    # observed variances for this group (same ordering as ov.names)
+    ov_var <- NULL
+    if (lavsamplestats@missing.flag) {
+      if (!is.null(lavh1$implied$cov[[g]])) {
+        ov_var <- diag(lavh1$implied$cov[[g]])
+      } else if (!is.null(lavsamplestats@missing.h1[[g]]$sigma)) {
+        ov_var <- diag(lavsamplestats@missing.h1[[g]]$sigma)
+      }
+    } else if (isTRUE(lavoptions$conditional.x)) {
+      ov_var <- diag(lavsamplestats@res.cov[[g]])
+    } else {
+      ov_var <- diag(lavsamplestats@cov[[g]])
+    }
+    if (is.null(ov_var) || length(ov_var) != length(ov_names)) {
+      next
+    }
+
+    # free residual variances of continuous observed variables
+    row_idx <- which(lavpartable$op == "~~" &
+                     lavpartable$lhs == lavpartable$rhs &
+                     lavpartable$free > 0L &
+                     lavpartable$group == group_values[g] &
+                     lavpartable$lhs %in% ov_names &
+                     lavpartable$lhs %in% ov_cont)
+    if (length(row_idx) == 0L) {
+      next
+    }
+    est <- x[lavpartable$free[row_idx]]
+    obs <- ov_var[match(lavpartable$lhs[row_idx], ov_names)]
+    bad <- which(is.finite(est) & is.finite(obs) & obs > 0 & est < -tol * obs)
+    if (length(bad) > 0L) {
+      out <- rbind(out, data.frame(
+        name = lavpartable$lhs[row_idx[bad]],
+        group = rep(g, length(bad)),
+        est = est[bad],
+        obs = obs[bad],
+        stringsAsFactors = FALSE
+      ))
+    }
+  }
+
+  out
 }

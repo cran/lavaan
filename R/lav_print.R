@@ -93,8 +93,11 @@ lav_mat_sym_print <- function(x, ..., nd = 3L, shift = 0L,
 
 lav_mat_print <- function(x, ..., nd = 3L, shift = 0L) {
   x <- as.matrix(x) # just in case
+  # keep only dim/dimnames: all other attributes (header/footer, but also the
+  # bookkeeping attributes of eg fitMeasures()) are not to be printed
   y <- unclass(x)
-  attributes(y)[c("header", "footer")] <- NULL
+  y_attr <- attributes(y)
+  attributes(y) <- y_attr[intersect(c("dim", "dimnames"), names(y_attr))]
   if (!is.null(colnames(x))) {
     colnames(y) <- abbreviate(colnames(x), minlength = nd + 3L)
   }
@@ -120,8 +123,12 @@ lav_mat_print <- function(x, ..., nd = 3L, shift = 0L) {
 }
 
 lav_vector_print <- function(x, ..., nd = 3L, shift = 0L) {
+  # keep only the names: all other attributes (header/footer, but also the
+  # bookkeeping attributes of eg fitMeasures()) are not to be printed
   y <- unclass(x)
-  attributes(y)[c("header", "footer")] <- NULL
+  y_names <- names(y)
+  attributes(y) <- NULL
+  names(y) <- y_names
   # if(!is.null(names(x))) {
   #    names(y) <- abbreviate(names(x), minlength = nd + 3)
   # }
@@ -160,12 +167,13 @@ lav_parameterestimates_print <- function(x, ..., nd = 3L) {
     "Intercepts",
     "Thresholds",
     "Variances",
-    "Scales y*",
+    "Scaling Parameters",
     "Group Weight",
     "R-Square"
   )
   asections <- c(
     "Defined Parameters",
+    "Data-Defined Parameters",
     "Constraints"
   )
 
@@ -216,97 +224,117 @@ lav_parameterestimates_print <- function(x, ..., nd = 3L) {
       c1 <- c2 <- character(0L)
 
       # which type of standard errors?
-      c1 <- c(c1, "Standard errors")
-      if (attr(x, "se") == "robust.huber.white") {
-        tmp_txt <- "sandwich" # since 0.6-6
-      } else if (identical(attr(x, "estimator"), "IV") &&
-                 attr(x, "se") != "bootstrap") {
-        tmp_txt <- "two-stage" # estimator = "IV"
+      if (!is.null(attr(x, "se_rows"))) {
+        # noniterative estimators (MGM, JS/JSA, IV): delta-method standard
+        # errors over the sample moments; print the pre-assembled rows
+        # (see lav_noniter_se_rows) instead of the information block
+        se_rows <- attr(x, "se_rows")
+        c1 <- c(c1, names(se_rows))
+        c2 <- c(c2, unname(se_rows))
       } else {
-        tmp_txt <- attr(x, "se")
-      }
-      c2 <- c(c2, paste(toupper(substring(tmp_txt, 1, 1)),
-        substring(tmp_txt, 2),
-        sep = ""
-      ))
-      # information
-      if (attr(x, "se") != "bootstrap" &&
-          identical(attr(x, "estimator"), "IV")) {
-        # estimator = "IV": report the two-stage vcov methods and the type of
-        # Gamma matrix instead of the information matrix
-        c1 <- c(c1, "Standard errors stage 1")
-        c2 <- c(c2, attr(x, "iv.vcov.stage1"))
-        c1 <- c(c1, "Standard errors stage 2")
-        c2 <- c(c2, attr(x, "iv.vcov.stage2"))
-        if (!is.null(attr(x, "iv.gamma"))) {
-          c1 <- c(c1, "Gamma matrix")
-          c2 <- c(c2, attr(x, "iv.gamma"))
-        }
-      } else if (attr(x, "se") != "bootstrap") {
-        # type for information
+        c1 <- c(c1, "Standard errors")
         if (attr(x, "se") == "robust.huber.white") {
-          c1 <- c(c1, "Information bread")
+          tmp_txt <- "sandwich" # since 0.6-6
         } else {
-          c1 <- c(c1, "Information")
+          tmp_txt <- attr(x, "se")
         }
-        tmp_txt <- attr(x, "information")
         c2 <- c(c2, paste(toupper(substring(tmp_txt, 1, 1)),
           substring(tmp_txt, 2),
           sep = ""
         ))
-
-        # if observed, which type? (hessian of h1)
-        if (attr(x, "information") == "observed") {
-          c1 <- c(c1, "Observed information based on")
-          tmp_txt <- attr(x, "observed.information")
-          c2 <- c(c2, paste(toupper(substring(tmp_txt, 1, 1)),
-            substring(tmp_txt, 2),
-            sep = ""
-          ))
-        }
-
-        # if h1 is involved, structured or unstructured?
-        if (attr(x, "information") %in% c("expected", "first.order") ||
-          attr(x, "observed.information") == "h1") {
-          if (attr(x, "se") == "robust.huber.white" &&
-            attr(x, "h1.information") !=
-              attr(x, "h1.information.meat")) {
-            c1 <- c(c1, "Information bread saturated (h1) model")
+        # information
+        if (attr(x, "se") != "bootstrap") {
+          # information.bread: bread-only override; only shown when it
+          # deviates from information[1] (new in 0.7-2)
+          info_bread <- attr(x, "information.bread")
+          has_bread <- (!is.null(info_bread) &&
+            info_bread != "default" &&
+            info_bread != attr(x, "information"))
+          # type for information
+          if (attr(x, "se") == "robust.huber.white" && !has_bread) {
+            # the bread == information[1] here, so label it as such
+            c1 <- c(c1, "Information bread")
           } else {
-            c1 <- c(c1, "Information saturated (h1) model")
+            c1 <- c(c1, "Information")
           }
-          tmp_txt <- attr(x, "h1.information")
+          tmp_txt <- attr(x, "information")
           c2 <- c(c2, paste(toupper(substring(tmp_txt, 1, 1)),
             substring(tmp_txt, 2),
             sep = ""
           ))
-        }
 
-        # if sandwich, which information for the meat? (first.order)
-        # only print if it is NOT first.order
-        if (attr(x, "se") == "robust.huber.white" &&
-          attr(x, "information.meat") != "first.order") {
-          c1 <- c(c1, "Information meat")
-          tmp_txt <- attr(x, "information.meat")
-          c2 <- c(c2, paste(toupper(substring(tmp_txt, 1, 1)),
-            substring(tmp_txt, 2),
-            sep = ""
-          ))
-        }
+          # if observed, which type? (hessian of h1)
+          if (attr(x, "information") == "observed") {
+            c1 <- c(c1, "Observed information based on")
+            tmp_txt <- attr(x, "observed.information")
+            c2 <- c(c2, paste(toupper(substring(tmp_txt, 1, 1)),
+              substring(tmp_txt, 2),
+              sep = ""
+            ))
+          }
 
-        # if sandwich, structured or unstructured for the meat?
-        # only print if it is not the same as h1.information
-        if (attr(x, "se") == "robust.huber.white" &&
-          attr(x, "h1.information.meat") !=
-            attr(x, "h1.information")) {
-          c1 <- c(c1, "Information meat saturated (h1) model")
-          tmp_txt <- attr(x, "h1.information.meat")
-          c2 <- c(c2, paste(toupper(substring(tmp_txt, 1, 1)),
-            substring(tmp_txt, 2),
-            sep = ""
-          ))
-        }
-      } # no bootstrap
+          # deviating bread? show it on its own line
+          if (has_bread) {
+            c1 <- c(c1, "Information bread")
+            c2 <- c(c2, paste(toupper(substring(info_bread, 1, 1)),
+              substring(info_bread, 2),
+              sep = ""
+            ))
+          }
+
+          # if h1 is involved, structured or unstructured?
+          if (attr(x, "information") %in% c("expected", "first.order") ||
+            attr(x, "observed.information") == "h1") {
+            if (attr(x, "se") == "robust.huber.white" &&
+              attr(x, "h1.information") !=
+                attr(x, "h1.information.meat")) {
+              c1 <- c(c1, "Information bread saturated (h1) model")
+            } else {
+              c1 <- c(c1, "Information saturated (h1) model")
+            }
+            tmp_txt <- attr(x, "h1.information")
+            c2 <- c(c2, paste(toupper(substring(tmp_txt, 1, 1)),
+              substring(tmp_txt, 2),
+              sep = ""
+            ))
+          }
+
+          # if sandwich, which information for the meat? (first.order)
+          # only print if it is NOT first.order
+          if (attr(x, "se") == "robust.huber.white" &&
+            attr(x, "information.meat") != "first.order") {
+            c1 <- c(c1, "Information meat")
+            tmp_txt <- attr(x, "information.meat")
+            c2 <- c(c2, paste(toupper(substring(tmp_txt, 1, 1)),
+              substring(tmp_txt, 2),
+              sep = ""
+            ))
+          }
+
+          # if sandwich, structured or unstructured for the meat?
+          # only print if it is not the same as h1.information
+          if (attr(x, "se") == "robust.huber.white" &&
+            attr(x, "h1.information.meat") !=
+              attr(x, "h1.information")) {
+            c1 <- c(c1, "Information meat saturated (h1) model")
+            tmp_txt <- attr(x, "h1.information.meat")
+            c2 <- c(c2, paste(toupper(substring(tmp_txt, 1, 1)),
+              substring(tmp_txt, 2),
+              sep = ""
+            ))
+          }
+
+          # small-sample correction of the sandwich meat (new in 0.7-3);
+          # only shown when it deviates from HC0
+          hc <- attr(x, "information.meat.hc")
+          if (!is.null(hc) && hc != "HC0" &&
+            attr(x, "se") %in% c("robust.huber.white", "robust.sem",
+                                 "local", "twostep.huber.white")) {
+            c1 <- c(c1, "Information meat small-sample correction")
+            c2 <- c(c2, hc)
+          }
+        } # no bootstrap
+      } # no se_rows
 
       #TDJ: Pooling options for lavaan.mi-class objects (which NEVER bootstrap)
       if (isTRUE(attr(x, "pooled"))) {
@@ -706,7 +734,7 @@ lav_parameterestimates_print <- function(x, ..., nd = 3L) {
           prefix[x$rhs[row_idx] %in% y_names] <- "  ."
           m[row_idx, 1] <- lav_print_format_names(x$rhs[row_idx],
                                  x$label[row_idx], prefix = prefix)
-        } else if (s == "Scales y*") {
+        } else if (s == "Scaling Parameters") {
           row_idx <- which(x$op == "~*~" & x$block == b)
           if (length(row_idx) == 0L) next
           m[row_idx, 1] <- lav_print_format_names(x$rhs[row_idx],
@@ -817,6 +845,27 @@ lav_parameterestimates_print <- function(x, ..., nd = 3L) {
       m[row_idx, 1] <- lav_print_format_names(x$lhs[row_idx], "")
       m_1 <- m[row_idx, , drop = FALSE]
       colnames(m_1) <- colnames(m)
+    } else if (s == "Data-Defined Parameters") {
+      # data-defined (":~") parameters: show the definitions, followed by
+      # a table with their (free) component parameters; the "lhs :~" part
+      # is aligned with the parameter-name column of the table below, and
+      # the rhs expression starts under the "Estimate" column
+      dv_row_idx <- which(x$op == ":~")
+      if (length(dv_row_idx) == 0L) next
+      cat("\n", s, ":\n\n", sep = "")
+      for (i in dv_row_idx) {
+        cat(sprintf("%4s%-14s :~ %s\n", "", x$lhs[i], x$rhs[i]))
+      }
+      cat("\n")
+      row_idx <- which(x$op == "dp")
+      if (length(row_idx) > 0L) {
+        m[row_idx, 1] <- lav_print_format_names(x$lhs[row_idx], "")
+        m_1 <- m[row_idx, , drop = FALSE]
+        colnames(m_1) <- colnames(m)
+        rownames(m_1) <- rep("", NROW(m_1))
+        print(m_1, quote = FALSE)
+      }
+      next
     } else if (s == "Constraints") {
       row_idx <- which(x$op %in% c("==", "<", ">"))
       if (length(row_idx) == 0) next
@@ -971,7 +1020,7 @@ lav_summary_print <- function(x, ..., nd = 3L) {
           cat("** WARNING ** Estimates below are most likely unreliable\n")
         }
       } else {
-        cat("did not run (perhaps do.fit = FALSE)?\n")
+        cat("did not run (perhaps do_fit = FALSE)?\n")
         cat("** WARNING ** Estimates below are simply the starting values\n")
       }
     }
@@ -1000,14 +1049,14 @@ lav_summary_print <- function(x, ..., nd = 3L) {
     tmp_est <- toupper(estimator)
     if (tmp_est == "DLS") {
       dls_first_letter <- substr(
-        estimator_args$dls.GammaNT,
+        estimator_args$dls_gamma_nt,
         1L, 1L
       )
       tmp_est <- paste("DLS-", toupper(dls_first_letter), sep = "")
     }
     # reduced-bias M-estimation: show IRBM / ERBM (estimator is ML internally)
-    if (!is.null(estimator_args$rbm.method)) {
-      tmp_est <- switch(estimator_args$rbm.method,
+    if (!is.null(estimator_args$rbm_method)) {
+      tmp_est <- switch(estimator_args$rbm_method,
         implicit = "IRB-ML",
         explicit = "ERB-ML",
         none = "ML",
@@ -1021,7 +1070,7 @@ lav_summary_print <- function(x, ..., nd = 3L) {
       length(estimator_args) > 0L) {
       if (estimator == "DLS") {
         c1 <- c(c1, "Estimator DLS value for a")
-        c2 <- c(c2, estimator_args$dls.a)
+        c2 <- c(c2, estimator_args$dls_a)
       }
     }
 
@@ -1079,7 +1128,7 @@ lav_summary_print <- function(x, ..., nd = 3L) {
     # options
     if (sam_method == "local") {
       c1 <- c(c1, "Mapping matrix M method")
-      c2 <- c(c2, sam_local_options$M.method)
+      c2 <- c(c2, sam_local_options$m_method)
       # TODo: more!
     }
 
@@ -1268,6 +1317,77 @@ lav_summary_print <- function(x, ..., nd = 3L) {
           tmp <- data.frame(as.list(sam_mm_rel[[g]]))
           class(tmp) <- c("lavaan.data.frame", "data.frame")
           print(tmp, row.names = rep(" ", nrow(tmp)), nd = nd)
+        }
+      }
+
+      # engaged lambda truncation: the structural estimates are shrunken
+      # (see the lambda1_floor/lambda2_floor entries in ?sam); the full
+      # per-coefficient bias approximation is stored in
+      # object@internal$sam_trunc$bias
+      sam_trunc <- y$sam$sam_trunc
+      if (!is.null(sam_trunc)) {
+        ls_txt <- paste(sprintf("%.3f",
+                                sam_trunc$lambda_star[sam_trunc$engaged]),
+                        collapse = " ")
+        # the note is proportional (see lav_sam_trunc_bias_se()): if both
+        # the approximate shrinkage bias and the exact shift away from the
+        # historical-rule estimates are at most half a standard error, the
+        # truncation is of little practical consequence -> a neutral,
+        # informative note; larger, or unknown -> the full warning
+        fmt <- function(v, v_se) {
+          if (is.null(v) || !is.finite(v)) {
+            return(NULL)
+          }
+          out <- if (v < 5e-4) "< 0.001" else sprintf("%.3f", v)
+          if (!is.null(v_se) && is.finite(v_se)) {
+            out <- paste0(out, sprintf(" (at most %.2f SE)", v_se))
+          }
+          out
+        }
+        bias_max <- sam_trunc$bias_max
+        if (is.null(bias_max) && !is.null(sam_trunc$bias)) {
+          # summary object without the bias_max entry
+          bias_max <- max(abs(sam_trunc$bias))
+        }
+        bias_txt <- fmt(bias_max, sam_trunc$bias_se_max)
+        move_txt <- fmt(sam_trunc$move_max, sam_trunc$move_se_max)
+        is_minor <- function(v_se) {
+          !is.null(v_se) && is.finite(v_se) && v_se <= 0.5
+        }
+        minor_flag <- is_minor(sam_trunc$bias_se_max) &&
+          is_minor(sam_trunc$move_se_max)
+        cat("\n")
+        if (minor_flag) {
+          cat("  Note: the lambda truncation engaged (lambda.star = ",
+              ls_txt, "), with little\n", sep = "")
+          cat("  practical consequence for the regression coefficients:\n")
+        } else {
+          cat("  Note: the lambda truncation engaged (lambda.star = ",
+              ls_txt, "):\n", sep = "")
+          cat("  the structural estimates are biased (typically",
+              "attenuated), and large\n")
+          cat("  coefficients may have undercovering confidence",
+              "intervals.\n")
+        }
+        if (!is.null(bias_txt)) {
+          cat("    max. approximate shrinkage bias : ", bias_txt, "\n",
+              sep = "")
+        }
+        if (!is.null(move_txt)) {
+          cat("    max. shift from historical rule : ", move_txt, "\n",
+              sep = "")
+        }
+        # information.meat.hc requested but not applied (see
+        # lav_sam_step2_se()): the local standard errors are already
+        # conservative under an engaged truncation
+        if (isTRUE(sam_trunc$hc_gated)) {
+          cat("  The small-sample correction information_meat_hc = \"",
+              sam_trunc$hc_requested, "\" was not applied\n", sep = "")
+          cat("  to the structural standard errors (HC0 used): under an",
+              "engaged lambda\n")
+          cat("  truncation the local standard errors are already",
+              "conservative, and the\n")
+          cat("  correction would stack on top of that.\n")
         }
       }
 
@@ -1495,7 +1615,7 @@ R2 regression factor scores (= squared correlations):\n\n")
       lav_msg_note(gettext(
         "Standard errors and confidence intervals of the (nonlinear) defined
          (:=) parameters are based on the first-order delta method; for
-         strongly nonlinear definitions, se.def = \"mc\" (Monte Carlo) or
+         strongly nonlinear definitions, se_def = \"mc\" (Monte Carlo) or
          se = \"bootstrap\" may be more accurate."))
     }
   }

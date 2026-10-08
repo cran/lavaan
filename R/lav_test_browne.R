@@ -58,21 +58,24 @@ lav_test_browne <- function(lavobject = NULL,
   }
 
   if (lavmodel@categorical) {
+    if (model_based) {
+      lav_msg_stop(gettext("the model-based version of Browne's residual
+        test is not available in the categorical setting."))
+    }
     if (!adf) {
       lav_msg_warn(gettext("normal theory version of Browne's residual test
         not available in the categorical setting; switching to ADF."))
       adf <- TRUE
     }
-    if (model_based) {
-      lav_msg_stop(gettext("model-based version of Browne's residual test not
-        available in the categorical setting; switching to sample-based."))
-      model_based <- FALSE
-    }
+  }
+  if (lavdata@missing == "pairwise") {
+    lav_msg_stop(gettext("Browne's residual test is not available when
+      missing = \"pairwise\"."))
   }
   if (lavdata@missing != "listwise" && !model_based) {
-    lav_msg_stop(gettext("sample-based version of Browne's test is not
-      available when data is missing; switching to model-based."))
-    model_based <- TRUE
+    lav_msg_stop(gettext("the sample-based version of Browne's residual test
+      is not available when data is incomplete; please use the model-based
+      version instead (e.g., test = \"browne.residual.nt.model\")."))
   }
   if (lavdata@nlevels > 1L) {
     lav_msg_stop(gettext("Browne's test is not available when data is
@@ -100,9 +103,20 @@ lav_test_browne <- function(lavobject = NULL,
   lineq_flag <- !is.null(eq_basis)
 
   # can we use the fast version?
+  # note: not with fixed.x: the kronecker shortcut cannot express the
+  # fixed-x NT Gamma (Gamma(Sigma) - Gamma(Sigma - Sigma.res)); zeroing
+  # the x rows/cols of Sigma.inv would (wrongly) also annihilate the
+  # y-x cross-block residual contributions, forcing the statistic to
+  # zero whenever the y-block is saturated
+  # note: not with incomplete data either: the kronecker shortcut is the
+  # complete-data NT Gamma; under missing = "ml" the correct Gamma is the
+  # inverted missing-data information (as computed by lav_object_gamma),
+  # and ignoring the information loss badly inflates the statistic
+  fixed_x_flag <- length(unlist(lavsamplestats@x.idx)) > 0L
   fast_flag <- FALSE
   if (!adf && !lineq_flag && !lavmodel@conditional.x &&
-      !lavmodel@group.w.free) {
+      !lavmodel@group.w.free && !fixed_x_flag &&
+      lavdata@missing == "listwise") {
     fast_flag <- TRUE
     if (model_based) {
       implied <- lavimplied
@@ -194,18 +208,68 @@ lav_test_browne <- function(lavobject = NULL,
         stat_group[g] <- lav_test_browne_nt_fast(
           res = res, delta = delta_g,
           sample_cov = implied$cov[[g]], sample_nobs = ng,
-          meanstructure = lavmodel@meanstructure,
-          x_idx = lavsamplestats@x.idx[[g]]
+          meanstructure = lavmodel@meanstructure
         )
       } else {
         # naive formula base computation (slow!)
-        delta_c <- lav_mat_ortho_complement(delta_g)
-        t_dgd <- crossprod(delta_c, gamma_1[[g]]) %*% delta_c
-        # if fixed.x = TRUE, gamma_1[[g]] may contain zero col/rows
-        t_dgd_inv <- lav_mat_sym_inverse(t_dgd)
-        t_res_delta_c <- crossprod(res, delta_c)
-        stat_group[g] <-
-          ng * drop(t_res_delta_c %*% t_dgd_inv %*% t(t_res_delta_c))
+        gamma_g <- gamma_1[[g]]
+        if (!lavmodel@conditional.x &&
+            length(lavsamplestats@x.idx[[g]]) > 0L) {
+          # fixed.x: remove the x-only moments; their residuals, delta
+          # rows and Gamma rows/cols are all (structurally) zero, but
+          # keeping them leaves exact-zero eigenvalues in the projected
+          # information (NaN/noise in the pseudo-inverse)
+          nvar_g <- length(lavdata@ov.names[[g]])
+          is_x <- seq_len(nvar_g) %in% lavsamplestats@x.idx[[g]]
+          drop_flag <- lav_mat_vech(outer(is_x, is_x, "&"))
+          if (lavmodel@meanstructure) {
+            drop_flag <- c(is_x, drop_flag)
+          }
+          if (lavmodel@group.w.free) {
+            drop_flag <- c(FALSE, drop_flag)
+          }
+          # only if the moment vector has the expected layout (e.g.,
+          # not for correlation structures)
+          if (length(drop_flag) == length(res)) {
+            drop_idx <- which(drop_flag)
+            if (length(drop_idx) > 0L) {
+              res <- res[-drop_idx]
+              delta_g <- delta_g[-drop_idx, , drop = FALSE]
+              gamma_g <- gamma_g[-drop_idx, -drop_idx, drop = FALSE]
+            }
+          }
+        }
+        # Gamma-inverse form (see top of file): stat = res' Gi res -
+        # b' A^{-1} b with b = Delta' Gi res, A = Delta' Gi Delta; a
+        # single Cholesky of Gamma replaces the (much more expensive)
+        # inversion in the orthogonal-complement space
+        stat_g <- as.numeric(NA)
+        gamma_chol <- tryCatch(chol(gamma_g), error = function(e) NULL)
+        if (!is.null(gamma_chol)) {
+          gi_res <- backsolve(gamma_chol,
+                              forwardsolve(t(gamma_chol), res))
+          gi_delta <- backsolve(gamma_chol,
+                                forwardsolve(t(gamma_chol), delta_g))
+          a <- crossprod(delta_g, gi_delta)
+          b <- crossprod(delta_g, gi_res)
+          ab <- tryCatch(solve(a, b),
+                         error = function(e) MASS::ginv(a) %*% b)
+          stat_g <- drop(crossprod(res, gi_res) - crossprod(b, ab))
+          if (is.finite(stat_g) && stat_g < 0 && stat_g > -1e-8) {
+            stat_g <- 0
+          }
+        }
+        if (!is.finite(stat_g) || stat_g < 0) {
+          # fallback: orthogonal-complement form (handles a singular
+          # Gamma)
+          delta_c <- lav_mat_ortho_complement(delta_g)
+          t_dgd <- crossprod(delta_c, gamma_g) %*% delta_c
+          t_dgd_inv <- lav_mat_sym_inverse(t_dgd)
+          t_res_delta_c <- crossprod(res, delta_c)
+          stat_g <- drop(t_res_delta_c %*% t_dgd_inv %*%
+                           t(t_res_delta_c))
+        }
+        stat_group[g] <- ng * stat_g
       }
     }
     stat <- sum(stat_group)
@@ -276,24 +340,30 @@ lav_test_browne <- function(lavobject = NULL,
       label <- "Browne's residual-based (NT) test"
     }
   }
+  # same convention as the standard test: no p-value if df == 0
+  if (df_1 == 0L) {
+    pvalue <- as.numeric(NA)
+  } else {
+    pvalue <- 1 - pchisq(stat, df_1)
+  }
+
   out <- list(
     test = name,
     stat = stat,
     stat.group = stat_group,
     df = df_1,
     refdistr = "chisq",
-    pvalue = 1 - pchisq(stat, df_1),
+    pvalue = pvalue,
     label = label
   )
   out
 }
 
 
-# faster version for the NT setting with no constraints
+# faster version for the NT setting with no constraints (and no fixed.x)
 lav_test_browne_nt_fast <- function(res = NULL, delta = NULL,
                                     sample_cov = NULL, sample_nobs = NULL,
-                                    meanstructure = FALSE,
-                                    x_idx = integer(0L)) {
+                                    meanstructure = FALSE) {
   nvar <- nrow(sample_cov)
   pstar <- nvar * (nvar + 1L) / 2L
   q <- ncol(delta)
@@ -302,12 +372,6 @@ lav_test_browne_nt_fast <- function(res = NULL, delta = NULL,
 
   # only once
   s_inv <- solve(sample_cov)
-
-  # handle fixed.x = TRUE
-  if (length(x_idx) > 0L) {
-    s_inv[x_idx, ] <- 0.0
-    s_inv[, x_idx] <- 0.0
-  }
 
   # vech
   diag_idx <- lav_mat_diagh_idx(nvar)

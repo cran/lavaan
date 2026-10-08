@@ -16,9 +16,71 @@ lav_with_local_seed <- function(expr, seed = 1234L) {
   force(expr)
 }
 
+# Build the constraint function and exact Jacobian for box bounds.
+lav_con_box_bounds <- function(partable = NULL, theta = NULL,
+                               npar = NULL) {
+  upper_idx <- integer(0L)
+  lower_idx <- integer(0L)
+  if (!is.null(partable$upper)) {
+    upper_idx <- which(partable$free > 0L & is.finite(partable$upper))
+  }
+  if (!is.null(partable$lower)) {
+    lower_idx <- which(partable$free > 0L & is.finite(partable$lower))
+  }
+  # Bound functions index free rows, even when simple equalities share ids.
+  pos <- integer(length(partable$free))
+  pos[partable$free > 0L] <- seq_along(partable$free[partable$free > 0L])
+  upper_pos <- pos[upper_idx]
+  lower_pos <- pos[lower_idx]
+  upper_val <- partable$upper[upper_idx]
+  lower_val <- partable$lower[lower_idx]
+  n_up <- length(upper_idx)
+  n_lo <- length(lower_idx)
+  n_bound <- n_up + n_lo
+
+  # Match the generated function: upper rows precede lower rows.
+  cin_function <- function(.x., ...) {
+    out <- numeric(n_bound)
+    if (n_up > 0L) {
+      out[seq_len(n_up)] <- upper_val - .x.[upper_pos]
+    }
+    if (n_lo > 0L) {
+      out[n_up + seq_len(n_lo)] <- .x.[lower_pos] - lower_val
+    }
+    out[is.na(out)] <- Inf
+    if (n_bound > 0L) {
+      # the generated function builds this as c(1, 2, ...), i.e. double
+      attr(out, "bound.idx") <- as.numeric(seq_len(n_bound))
+    }
+    out
+  }
+  attr(cin_function, "box_bounds") <- list(
+    upper_pos = upper_pos, upper_val = upper_val,
+    lower_pos = lower_pos, lower_val = lower_val
+  )
+
+  cin_jac <- matrix(0, nrow = n_bound, ncol = npar)
+  if (n_up > 0L) {
+    cin_jac[cbind(seq_len(n_up), upper_pos)] <- -1
+  }
+  if (n_lo > 0L) {
+    cin_jac[cbind(n_up + seq_len(n_lo), lower_pos)] <- 1
+  }
+
+  list(
+    cin.function = cin_function,
+    cin.JAC = cin_jac,
+    cin.rhs = -1 * cin_function(numeric(npar)),
+    cin.theta = cin_function(theta),
+    cin.linear.idx = seq_len(n_bound),
+    cin.nonlinear.idx = integer(0L)
+  )
+}
+
 lav_con_parse <- function(partable = NULL, constraints = NULL,
                                   theta = NULL,
-                                  debug = FALSE) {
+                                  debug = FALSE,
+                                  box_fast = NULL) {
   if (!missing(debug)) {
     current_debug <- lav_debug()
     if (lav_debug(debug))
@@ -121,20 +183,30 @@ lav_con_parse <- function(partable = NULL, constraints = NULL,
   )
 
   # inequalities
-  cin_function <- lav_pt_con_ciq(partable,
-    con = list_1,
-    debug = debug
-  )
+  cin_box <- NULL
+  box_fast_use <- cin_simple && (is.null(box_fast) || isTRUE(box_fast))
+  if (box_fast_use) {
+    cin_box <- lav_con_box_bounds(partable = partable, theta = theta,
+                                  npar = npar)
+    cin_function <- cin_box$cin.function
+    cin_linear_idx <- cin_box$cin.linear.idx
+    cin_nonlinear_idx <- cin_box$cin.nonlinear.idx
+  } else {
+    cin_function <- lav_pt_con_ciq(partable,
+      con = list_1,
+      debug = debug
+    )
 
-  # linear or nonlinear?
-  cin_linear_idx <- lav_con_linear_idx(
-    func = cin_function,
-    npar = npar
-  )
-  cin_nonlinear_idx <- lav_con_nonlinear_idx(
-    func = cin_function,
-    npar = npar
-  )
+    # linear or nonlinear?
+    cin_linear_idx <- lav_con_linear_idx(
+      func = cin_function,
+      npar = npar
+    )
+    cin_nonlinear_idx <- lav_con_nonlinear_idx(
+      func = cin_function,
+      npar = npar
+    )
+  }
 
   # Jacobians
   if (!is.null(body(ceq_function))) {
@@ -158,7 +230,11 @@ lav_con_parse <- function(partable = NULL, constraints = NULL,
     ceq_theta <- numeric(0L)
   }
 
-  if (!is.null(body(cin_function))) {
+  if (box_fast_use) {
+    cin_jac <- cin_box$cin.JAC
+    cin_rhs <- cin_box$cin.rhs
+    cin_theta <- cin_box$cin.theta
+  } else if (!is.null(body(cin_function))) {
     cin_jac <- try(lav_func_jacobian_complex(
       func = cin_function,
       x = theta
@@ -386,6 +462,51 @@ lav_con_check_simple <- function(lavmodel = NULL) {
   simple
 }
 
+# can the optimizer work with rescaled parameters (optim.parscale =
+# "standardized") without changing the meaning of the constraints?
+#
+# the parameter scaling layer in lav_model_est() imposes the constraints on
+# the SCALED parameters (z = x * parscale). this is harmless for box bounds
+# and for simple equality constraints (a == b: both parameters get the same
+# scaling factor), but anything else is silently distorted: 'a + b == 3'
+# becomes 'a + b == 3/scale', 'a == 2*b' becomes 'a == b', and nonlinear
+# equality constraints and explicit inequality constraints are evaluated in
+# the wrong metric.
+#
+# stopgap (until the scaling layer is overhauled): parameter scaling is only
+# considered safe if
+# - there are no explicit inequality constraints ('<' or '>'); box bounds
+#   are fine
+# - there are no nonlinear equality constraints
+# - every linear equality constraint is of the form 'a == b'
+lav_con_parscale_safe <- function(lavmodel = NULL, lavpartable = NULL) {
+  # explicit inequality constraints
+  if (any(lavpartable$op %in% c("<", ">"))) {
+    return(FALSE)
+  }
+
+  # nonlinear equality constraints
+  if (length(lavmodel@ceq.nonlinear.idx) > 0L) {
+    return(FALSE)
+  }
+
+  # linear equality constraints: a == b only
+  ceq_jac <- lavmodel@ceq.JAC
+  if (nrow(ceq_jac) > 0L) {
+    if (any(lavmodel@ceq.rhs != 0)) {
+      return(FALSE)
+    }
+    n_nonzero <- rowSums(ceq_jac != 0)
+    n_plus <- rowSums(ceq_jac == 1)
+    n_minus <- rowSums(ceq_jac == -1)
+    if (any(n_nonzero != 2L | n_plus != 1L | n_minus != 1L)) {
+      return(FALSE)
+    }
+  }
+
+  TRUE
+}
+
 # orthonormal basis 'K' of the equality-constrained (tangent) space, in the
 # column space of lav_model_delta(): post-multiplying Delta by K restricts it
 # to the directions that satisfy the equality constraints.
@@ -410,8 +531,22 @@ lav_con_eq_basis <- function(lavmodel = NULL) {
     # orthonormalize so that K / t(K) round-trips are consistent
     out <- qr.Q(qr(lavmodel@ceq.simple.K))
   } else if (nrow(lavmodel@ceq.JAC) > 0L) {
-    # equality constraints together with inequality constraints/bounds
-    out <- lav_mat_ortho_complement(t(lavmodel@ceq.JAC))
+    # equality constraints together with inequality constraints/bounds,
+    # or nonlinear equality constraints
+    jac <- lavmodel@ceq.JAC
+    # ceq.JAC is evaluated at the STARTING values; when nonlinear equality
+    # constraints are present, the linearization must be taken at the
+    # solution, so use the optimizer's final Jacobian (con.jac) instead
+    # (for all-linear constraints both are identical, and ceq.JAC is kept
+    # as it is computed with higher numerical accuracy)
+    if (length(lavmodel@ceq.nonlinear.idx) > 0L &&
+        nrow(lavmodel@con.jac) > 0L) {
+      ceq_idx <- attr(lavmodel@con.jac, "ceq.idx")
+      if (length(ceq_idx) > 0L) {
+        jac <- lavmodel@con.jac[ceq_idx, , drop = FALSE]
+      }
+    }
+    out <- lav_mat_ortho_complement(t(jac))
   } else {
     out <- NULL
   }

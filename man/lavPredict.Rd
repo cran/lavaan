@@ -48,8 +48,31 @@ lower-order factors on the higher-order factors), as in \code{\link{sam}}.}
 group) so that their mean and variance-covariance matrix matches the
 model-implied mean and variance-covariance matrix. This may be useful if the
 individual factor scores will be used in a follow-up (regression) analysis.
-Note: the standard errors (if requested) are not transformed (yet). The resulting
-factor scores are often called correlation-preserving factor scores.}
+When \code{missing = "ml"}, the factor scores are computed from the observed
+indicators only, and the transformation matrix is computed separately for
+each missing data pattern, so that both the per-pattern and the pooled factor
+scores match the model-implied variance-covariance matrix. Because the
+transformation targets the model-implied (not the sample) variance-covariance
+matrix, the sample variances of the transformed factor scores are close to,
+but not exactly equal to, the model-implied values. If, for some missing data
+patterns, all the indicators of a factor are missing, the transformation for
+these patterns is based on a pseudo-inverse, and the model-implied
+(co)variances involving these factors are only partially restored (a warning
+is issued). When \code{conditional_x = TRUE}, the transformation restores the
+conditional variance-covariance matrix of the factors given the exogenous
+covariates; the total (marginal) variance-covariance matrix of the
+transformed factor scores then matches the unconditional model-implied
+variance-covariance matrix of the factors. For categorical data, the factor
+scores are a nonlinear function of the response pattern, and no closed-form
+expression for their variance-covariance matrix exists; the transformation is
+therefore based on the empirical variance-covariance matrix of the factor
+scores, and as a result, the sample variance-covariance matrix of the
+transformed factor scores matches the model-implied variance-covariance
+matrix exactly.
+Note: standard errors (\code{se}) and \code{acov} are not available (yet) if
+\code{transform = TRUE}; if requested, they are ignored with a warning. The
+resulting factor scores are often called correlation-preserving factor
+scores.}
 \item{se}{Character. If \code{"none"}, no standard errors are computed.
 If \code{"standard"}, standard errors are computed (assuming the
 parameters of the measurement model are known). The standard errors are
@@ -261,7 +284,7 @@ head(HolzingerSwineford1939)
 
 ## multigroup models return a list of factor scores (one per group)
 data(HolzingerSwineford1939)
-mgfit <- update(fit, group = "school", group.equal = c("loadings","intercepts"))
+mgfit <- update(fit, group = "school", group_equal = c("loadings","intercepts"))
 
 idx <- lavInspect(mgfit, "case.idx") # list: 1 vector per group
 fscores <- lavPredict(mgfit)         # list: 1 matrix per group

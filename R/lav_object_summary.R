@@ -56,11 +56,11 @@ lav_object_summary <- function(object, header = TRUE,
                                h1_model = NULL,
                                fm_args =
                                  list(
-                                   standard.test = "default",
-                                   scaled.test = "default",
-                                   rmsea.ci.level = 0.90,
-                                   rmsea.h0.closefit = 0.05,
-                                   rmsea.h0.notclosefit = 0.08
+                                   standard_test = "default",
+                                   scaled_test = "default",
+                                   rmsea_ci_level = 0.90,
+                                   rmsea_close_h0 = 0.05,
+                                   rmsea_notclose_h0 = 0.08
                                  ),
                                residuals = FALSE,
                                estimates = TRUE,
@@ -102,13 +102,13 @@ lav_object_summary <- function(object, header = TRUE,
 
   # default fm.args
   default_fm_args <- list(
-    standard.test = "default",
-    scaled.test = "default",
-    rmsea.ci.level = 0.90,
-    rmsea.close.h0 = 0.05,
-    rmsea.notclose.h0 = 0.08,
+    standard_test = "default",
+    scaled_test = "default",
+    rmsea_ci_level = 0.90,
+    rmsea_close_h0 = 0.05,
+    rmsea_notclose_h0 = 0.08,
     robust = TRUE,
-    cat.nonpd = "na"
+    cat_nonpd = "na"
   )
   if (is.logical(fit_measures)) {
     if (fit_measures) {
@@ -119,12 +119,14 @@ lav_object_summary <- function(object, header = TRUE,
   }
   if (!missing(fm_args)) {
     lav_deprecated_args("fit.measures", "fm.args")
+    fm_args <- lav_fit_measures_args_canonical(fm_args)
     fm_args <- modifyList(default_fm_args, fm_args)
   } else {
     fm_args <- default_fm_args
   }
   if (is.list(fit_measures)) {
     fit_measures <- lav_fit_measures_list_alias(fit_measures)
+    fit_measures <- lav_fit_measures_args_canonical(fit_measures)
     if (is.null(names(fit_measures)) ||
         is.null(fit_measures$fit.measures)) {
       lav_msg_stop(gettextf(
@@ -199,6 +201,7 @@ lav_object_summary <- function(object, header = TRUE,
         sam.method = object@internal$sam.method,
         sam.mm.table = object@internal$sam.mm.table,
         sam.mm.rel = object@internal$sam.mm.rel,
+        sam_trunc = lav_sam_trunc_bias_se(object),
         sam.struc.fit = object@internal$sam.struc.fit,
         ngroups = object@Data@ngroups,
         group.label = object@Data@group.label,
@@ -394,7 +397,7 @@ lav_object_summary <- function(object, header = TRUE,
       residuals <- FALSE
     } else if (!lav_sam_local_flag(object)) {
       lav_msg_warn(gettext(
-        "residual summary statistics are not available if sam.method =
+        "residual summary statistics are not available if sam_method =
         \"global\"; use residuals() to inspect the raw residuals"))
       residuals <- FALSE
     }

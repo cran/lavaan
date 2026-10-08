@@ -14,7 +14,8 @@ lavaanify(model = NULL, meanstructure = FALSE, int_ov_free = FALSE,
     int_lv_free = FALSE, marker_int_zero = FALSE,
     orthogonal = FALSE, orthogonal_y = FALSE,
     orthogonal_x = FALSE, orthogonal_efa = FALSE, std_lv = FALSE,
-    correlation = FALSE, composites = TRUE, composites_cov_free = FALSE,
+    correlation = FALSE, correlation_delta_free = FALSE,
+    composites = TRUE, composites_cov_free = FALSE,
     effect_coding = "", conditional_x = FALSE,
     fixed_x = FALSE, parameterization = "delta", constraints = NULL,
     ceq_simple = FALSE, auto = FALSE, model_type = "sem",
@@ -30,7 +31,8 @@ lavParTable(model = NULL, meanstructure = FALSE, int_ov_free = FALSE,
     int_lv_free = FALSE, marker_int_zero = FALSE,
     orthogonal = FALSE, orthogonal_y = FALSE,
     orthogonal_x = FALSE, orthogonal_efa = FALSE, std_lv = FALSE,
-    correlation = FALSE, composites = TRUE, composites_cov_free = FALSE,
+    correlation = FALSE, correlation_delta_free = FALSE,
+    composites = TRUE, composites_cov_free = FALSE,
     effect_coding = "", conditional_x = FALSE,
     fixed_x = FALSE, parameterization = "delta", constraints = NULL,
     ceq_simple = FALSE, auto = FALSE, model_type = "sem",
@@ -78,12 +80,19 @@ the model for both observed and latent variables.}
     of each latent variable is determined by fixing the factor loading of the
     first indicator to 1.0. If there are multiple
       groups, \code{std_lv = TRUE} and \code{"loadings"} is included in
-      the \code{group.label} argument, then only the latent variances
+      the \code{group_label} argument, then only the latent variances
       of the first group will be fixed to 1.0, while the latent
       variances of the other groups are freely estimated.}
 \item{correlation}{If \code{TRUE}, a correlation structure is fitted. For
     continuous data, this implies that the (residual) variances are no
     longer parameters of the model.}
+\item{correlation_delta_free}{Logical. Only used if
+    \code{correlation = TRUE} (or a character vector). If \code{TRUE},
+    the scaling (\code{~*~}) parameters are free scale (standard
+    deviation) parameters, and the model is the Delta-augmented covariance
+    structure \code{Sigma = Delta P(theta) Delta} with unit-diagonal
+    \code{P} (used internally when an ML-family estimator is combined
+    with a correlation structure).}
 \item{composites}{Logical. If \code{TRUE}, use the new (0.6-20) approach
      to handle composites.}
 \item{composites_cov_free}{Logical. Only relevant if the model contains
@@ -123,8 +132,10 @@ the model for both observed and latent variables.}
     with \code{op = "=="}).}
 \item{auto}{If \code{TRUE}, the default values are used for the auto.*
     arguments, depending on the value of \code{model_type}.}
-\item{model_type}{Either \code{"sem"} or \code{"growth"}; only used if
-    \code{auto=TRUE}.}
+\item{model_type}{Either \code{"sem"}, \code{"cfa"} or \code{"growth"};
+    only used if \code{auto=TRUE}. The auto.* arguments are then set to the
+    defaults used by \code{sem()}, \code{cfa()} or \code{growth()}
+    respectively.}
 \item{auto_fix_first}{If \code{TRUE}, the factor loading of the first indicator
     is set to 1.0 for every latent variable.}
 \item{marker}{Optional named character vector mapping a latent variable
@@ -132,7 +143,7 @@ the model for both observed and latent variables.}
     1.0 (instead of the first indicator) when \code{auto_fix_first = TRUE}.
     Latent variables that are not named in this vector keep the first
     indicator as their marker. This is used internally by the
-    \code{bad.marker.crit} mechanism.}
+    \code{bad_marker_crit} mechanism.}
 \item{auto_fix_single}{If \code{TRUE}, the residual variance (if included)
     of an observed indicator is set to zero if it is the only indicator of a
     latent variable.}
@@ -286,7 +297,16 @@ There can be seven types of formula-like expressions in the model syntax:
       The variable name on the left hand side must be the same as the variable
       name on the right hand side. Scale factors are used in the Delta
       parameterization, in a multiple group analysis when factor indicators
-      are categorical.
+      are categorical. Note that the interpretation of a scale factor
+      depends on the setting: for a categorical variable (under
+      \code{parameterization = "theta"}), it equals the reciprocal
+      (\code{1/sd}) of the standard deviation of the latent response
+      variable (scaling its covariance matrix down to a correlation
+      matrix); for a continuous variable under \code{correlation = TRUE}
+      with an ML-family estimator, it equals the marginal (model-implied)
+      standard deviation itself (scaling the unit-diagonal correlation
+      structure up to a covariance matrix). The two settings never occur
+      within the same model.
 
     \item Composites: The \code{"<~"} operator can be used to define
       a composite (on the right hand side of the operator).
@@ -489,7 +509,7 @@ loglikelihood is no longer available in closed form: it is computed by
 (Gauss-Hermite) quadrature over the latent-covariate slopes only,
 while all other random effects are still integrated out analytically
 (Rockwood, 2020). The number of quadrature points (per dimension) can
-be set via the \code{integration.ngh} option (default: 21).
+be set via the \code{integration_ngh} option (default: 21).
 
 The same route is taken when the covariate is a `split' both-level
 observed variable (an observed variable that appears in both the
@@ -510,7 +530,7 @@ variable that does \emph{not} appear in the level-2 part): there, the
 slope multiplies the observed values, which are conditioned upon.
 
 The current implementation is limited to: two-level models, a single
-group, continuous data, \code{estimator = "ML"} and \code{fixed.x =
+group, continuous data, \code{estimator = "ML"} and \code{fixed_x =
 TRUE}; the observed covariates that carry a random slope must be
 within-only (level-1) variables. Missing data can be handled by
 full-information maximum likelihood (\code{missing = "ml"}); the
@@ -534,8 +554,8 @@ loglikelihood-based measures only (\code{npar}, \code{ntotal},
 (loglikelihood) difference tests. Standard errors can be
 \code{"standard"} (observed
 information) or \code{"robust.huber.white"} (sandwich; this is also
-what \code{estimator = "MLR"} implies). Both \code{optim.method =
-"nlminb"} and \code{optim.method = "em"} are supported; with complete
+what \code{estimator = "MLR"} implies). Both \code{optim_method =
+"nlminb"} and \code{optim_method = "em"} are supported; with complete
 data, \code{"nlminb"} is the default, while with \code{missing =
 "ml"}, the EM algorithm is the default optimizer.
 \code{lavPredict()} provides empirical Bayes (posterior mean)
@@ -631,6 +651,46 @@ model <- ' # direct effect
              total := ab + c
 '
 }
+}
+
+\section{Data-defined (moderated) parameters}{
+The \code{":~"} operator redefines an existing (labeled) free parameter as
+a per-observation function of new component parameters and one or more
+observed variables (often called \sQuote{definition variables}). Every
+observed variable in the right-hand side expression must be wrapped in
+\code{data()}. For example, to let a factor loading vary linearly with a
+moderator \code{z}:
+\preformatted{
+model <- ' f =~ y1 + L2*y2 + y3
+           L2 :~ L2_0 + L2_1 * data(z) '
+}
+Here, the loading \code{L2} is no longer a single free parameter: it is
+replaced (for each observation) by the value of the expression, and two
+new (free) component parameters (\code{L2_0} and \code{L2_1}) are added
+to the parameter table. The right-hand side may be any valid R
+expression, and may also refer to other (free) parameter labels, or to
+other \code{":~"} definitions. For example, a factor covariance that is
+moderated on the Fisher-z scale (bounding the corresponding correlation),
+referring to the (labeled) factor variances:
+\preformatted{
+model <- ' f1 ~~ psi_21*f2
+           f1 ~~ psi_11*f1
+           f2 ~~ psi_22*f2
+           psi_21 :~ tanh(zr_0 + zr_1 * data(z)) * sqrt(psi_11*psi_22) '
+}
+While the \code{":="} operator defines a new parameter as a function of
+other parameters only, a \code{":~"} definition involves the data, and
+therefore changes the model itself: estimation requires a casewise
+likelihood. lavaan itself can not (yet) estimate such models; calling
+\code{lavaan()} (or \code{sem()}, \code{cfa()}, ...) with
+\code{do_fit = FALSE} returns an (unfitted) object holding the complete
+model specification (parameter table, starting values, and the
+\code{dv.function} in the \code{@Model} slot) that external packages can
+use to estimate the model with a suitable backend.
+
+Note the difference with random slopes (the \code{rv()} modifier): a
+random slope varies across clusters as a latent variable, while a
+data-defined parameter varies deterministically with observed variables.
 }
 
 \references{

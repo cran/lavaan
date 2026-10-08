@@ -21,12 +21,33 @@ lav_gamma_recipe <- function(lavoptions = NULL, lavdata = NULL,
   se <- lavoptions$se
   test <- lavoptions$test
   correlation <- isTRUE(lavoptions$correlation) # absent in old objects
+  # Delta-augmented ML mode: full covariance moment space, so the plain
+  # (covariance-metric) Gamma flavors apply
+  if (isTRUE(lavoptions$.correlation.ml)) {
+    correlation <- FALSE
+  }
 
   # data properties
   categorical <- any(lavdata@ov$type == "ordered")
   multilevel <- lavdata@nlevels > 1L
   clustered <- !multilevel && length(lavdata@cluster) > 0L
   wt <- length(lavdata@weights) > 0L && !is.null(lavdata@weights[[1]])
+  wls_family <- estimator %in% c("WLS", "DWLS", "ULS", "DLS", "IV", "catML")
+
+  # continuous data + pairwise deletion: the complete-data recipe applies,
+  # where the ADF/NT Gamma is computed from the pairwise-complete sample
+  # moments and (cross)products (lav_samp_gamma handles the missing values
+  # pairwise), as it always has been for the (D)WLS/ULS family; without any
+  # missing values, pairwise deletion IS listwise deletion. For the ML/GLS
+  # estimators, however, there is no suitable Gamma of the pairwise-complete
+  # moments (the casewise scores are incomplete), and the complete-data
+  # recipe only applies when the data are complete (lav_step03_data() stops
+  # early otherwise, when robust se/test are requested)
+  if (!categorical && !multilevel &&
+      any(missing == c("pairwise", "available.cases")) &&
+      (wls_family || lav_data_complete(lavdata))) {
+    missing <- "listwise"
+  }
 
   # design vs frequency weighting of the (categorical/continuous) Gamma
   swt_type <- if (!is.null(lavoptions$sampling.weights.type)) {
@@ -68,7 +89,7 @@ lav_gamma_recipe <- function(lavoptions = NULL, lavdata = NULL,
       nacov_compute <- TRUE
     }
     if (any(missing == c("two.stage", "robust.two.stage")) &&
-        estimator %in% c("ULS", "GLS", "WLS", "DLS")) {
+        estimator %in% c("ULS", "GLS", "WLS", "DLS", "DWLS")) {
       nacov_compute <- TRUE
     }
   }
@@ -87,7 +108,6 @@ lav_gamma_recipe <- function(lavoptions = NULL, lavdata = NULL,
   #    - "twolevel" / "twolevel.cat"
   #                     two-level (D)WLS builders (cluster sandwich)
   #    - "none"         no NACOV computed at fit time
-  wls_family <- estimator %in% c("WLS", "DWLS", "ULS", "DLS", "IV", "catML")
   flavor <- "none"
   if (multilevel) {
     if (estimator %in% c("WLS", "DWLS", "ULS")) {
@@ -95,7 +115,7 @@ lav_gamma_recipe <- function(lavoptions = NULL, lavdata = NULL,
     }
   } else if (nacov_compute && !categorical &&
              any(missing == c("two.stage", "robust.two.stage")) &&
-             estimator %in% c("ULS", "GLS", "WLS", "DLS")) {
+             estimator %in% c("ULS", "GLS", "WLS", "DLS", "DWLS")) {
     flavor <- paste0("missing.", missing)
   } else if (estimator %in% c("ML", "GLS") && missing == "listwise" &&
              nacov_compute) {

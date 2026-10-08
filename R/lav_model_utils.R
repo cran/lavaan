@@ -4,6 +4,63 @@
 # - YR 14 Jan 2014: rename object -> lavmodel, all functions as lav_model_*
 # - YR 20 Nov 2021: add lav_model_dmmdpar
 
+# are (any of) the ~*~ scaling parameters (the 'delta' matrices) free?
+# TRUE marks the Delta-augmented ML mode for correlation structures
+# (Sigma = Delta P(theta) Delta with unit-diagonal P); with the reduced
+# (GLS/WLS) correlation machinery the delta matrices are always fixed
+lav_model_delta_free <- function(lavmodel = NULL) {
+  delta_mm <- which(names(lavmodel@GLIST) == "delta")
+  if (length(delta_mm) == 0L) {
+    return(FALSE)
+  }
+  any(vapply(delta_mm, function(m) {
+    length(lavmodel@m.free.idx[[m]]) > 0L
+  }, logical(1L)))
+}
+
+# Delta-augmented ML mode only: absorb the ~*~ scales into the
+# measurement part, yielding the observationally identical raw-metric
+# model: LAMBDA <- Delta LAMBDA, THETA <- Delta THETA Delta,
+# NU <- Delta NU, delta <- 1 (the latent side -- PSI, BETA, ALPHA,
+# GAMMA -- is untouched). The implied moments are unchanged; downstream
+# consumers that combine model matrices with raw-metric data or implied
+# moments (the factor-score/prediction machinery) then operate in a
+# single, consistent metric. Idempotent: after absorption all delta
+# values are 1.
+lav_model_delta_absorb <- function(lavmodel = NULL) {
+  if (!(lavmodel@correlation && !lavmodel@categorical &&
+        lav_model_delta_free(lavmodel))) {
+    return(lavmodel)
+  }
+  glist <- lavmodel@GLIST
+  mm_idx <- lav_model_group_mm_indices(lavmodel@nmat)
+  for (g in seq_len(lavmodel@nblocks)) {
+    mm_in_group <- mm_idx[[g]]
+    mnames <- names(glist)[mm_in_group]
+    delta_pos <- mm_in_group[match("delta", mnames)]
+    if (is.na(delta_pos)) next
+    # composites: the implied moments couple THETA and WMAT *before*
+    # the delta scaling, so the absorption is not equivalent -- skip
+    if (!is.na(match("wmat", mnames))) next
+    d <- glist[[delta_pos]][, 1L]
+    lambda_pos <- mm_in_group[match("lambda", mnames)]
+    if (!is.na(lambda_pos)) {
+      glist[[lambda_pos]] <- d * glist[[lambda_pos]]
+    }
+    theta_pos <- mm_in_group[match("theta", mnames)]
+    if (!is.na(theta_pos)) {
+      glist[[theta_pos]] <- glist[[theta_pos]] * tcrossprod(d)
+    }
+    nu_pos <- mm_in_group[match("nu", mnames)]
+    if (!is.na(nu_pos)) {
+      glist[[nu_pos]][, 1L] <- d * glist[[nu_pos]][, 1L]
+    }
+    glist[[delta_pos]][, ] <- 1
+  }
+  lavmodel@GLIST <- glist
+  lavmodel
+}
+
 lav_model_get_parameters <- function(lavmodel = NULL, glist = NULL,   # nolint start
                                      type = "free", extra = TRUE, ...) {   # nolint end
   # type == "free": only non-redundant free parameters (x)
@@ -82,6 +139,29 @@ lav_model_set_parameters <- function(lavmodel = NULL, x = NULL) {
 
   correlation <- lavmodel@correlation
 
+  # Delta-augmented ML mode? (correlation structure with FREE ~*~ scaling
+  # parameters): the completion then targets diag(Sigma*) = 1
+  correlation_ml <- correlation && lav_model_delta_free(lavmodel)
+
+  # composites first: the derived composite quantities (variances,
+  # intercepts) feed the correlation completion below
+  if (lavmodel@composites) {
+    # for package stdmod only! (vignette stdmod_lavaan uses old fit object)
+    # if (.hasSlot(lavmodel, "composites") && lavmodel@composites) {
+    nmat <- lavmodel@nmat
+    if (lavmodel@representation == "LISREL") {
+      for (g in 1:lavmodel@nblocks) {
+        # which mm belong to group g?
+        mm_in_group <- 1:nmat[g] + cumsum(c(0L, nmat))[g]
+
+        tmp[mm_in_group] <-
+          lav_lisrel_comp_set_intresvar(mlist = tmp[mm_in_group])
+      }
+    } else {
+      cat("FIXME: deal with Composites if representation = RAM")
+    }
+  }
+
   # categorical? set categorical theta elements (if any)
   if (lavmodel@categorical || correlation) {
     nmat <- lavmodel@nmat
@@ -104,7 +184,9 @@ lav_model_set_parameters <- function(lavmodel = NULL, x = NULL) {
                 mlist = tmp[mm_in_group],
                 num_idx = lavmodel@num.idx[[g]],
                 ov_y_dummy_ov_idx = lavmodel@ov.y.dummy.ov.idx[[g]],
-                ov_y_dummy_lv_idx = lavmodel@ov.y.dummy.lv.idx[[g]]
+                ov_y_dummy_lv_idx = lavmodel@ov.y.dummy.lv.idx[[g]],
+                marginal = correlation && lavmodel@conditional.x,
+                unit_target = correlation_ml
               )
           } else if (lavmodel@parameterization == "theta") {
             tmp[mm_in_group] <-
@@ -117,23 +199,6 @@ lav_model_set_parameters <- function(lavmodel = NULL, x = NULL) {
       }
     } else {
       cat("FIXME: deal with theta elements in the categorical case (RAM)")
-    }
-  }
-
-  if (lavmodel@composites) {
-    # for package stdmod only! (vignette stdmod_lavaan uses old fit object)
-    # if (.hasSlot(lavmodel, "composites") && lavmodel@composites) {
-    nmat <- lavmodel@nmat
-    if (lavmodel@representation == "LISREL") {
-      for (g in 1:lavmodel@nblocks) {
-        # which mm belong to group g?
-        mm_in_group <- 1:nmat[g] + cumsum(c(0L, nmat))[g]
-
-        tmp[mm_in_group] <-
-          lav_lisrel_comp_set_intresvar(mlist = tmp[mm_in_group])
-      }
-    } else {
-      cat("FIXME: deal with Composites if representation = RAM")
     }
   }
 
@@ -199,6 +264,23 @@ lav_model_x2glist <- function(lavmodel = NULL, x = NULL,
   #        }
   #    }
 
+  # composites first: the derived composite quantities feed the
+  # correlation completion below
+  if (lavmodel@composites) {
+    nmat <- lavmodel@nmat
+    if (lavmodel@representation == "LISREL") {
+      for (g in 1:lavmodel@nblocks) {
+        # which mm belong to group g?
+        mm_in_group <- 1:nmat[g] + cumsum(c(0L, nmat))[g]
+
+        glist[mm_in_group] <-
+          lav_lisrel_comp_set_intresvar(mlist = glist[mm_in_group])
+      }
+    } else {
+      cat("FIXME: deal with Composites when representation = RAM")
+    }
+  }
+
   # in 0.6-13: we always set theta/delta
   if ((lavmodel@categorical || correlation) && set_delta) {
     nmat <- lavmodel@nmat
@@ -213,7 +295,9 @@ lav_model_x2glist <- function(lavmodel = NULL, x = NULL,
               mlist = glist[mm_in_group],
               num_idx = lavmodel@num.idx[[g]],
               ov_y_dummy_ov_idx = lavmodel@ov.y.dummy.ov.idx[[g]],
-              ov_y_dummy_lv_idx = lavmodel@ov.y.dummy.lv.idx[[g]]
+              ov_y_dummy_lv_idx = lavmodel@ov.y.dummy.lv.idx[[g]],
+              marginal = correlation && lavmodel@conditional.x,
+              unit_target = correlation && lav_model_delta_free(lavmodel)
             )
         } else if (lavmodel@parameterization == "theta") {
           glist[mm_in_group] <-
@@ -225,21 +309,6 @@ lav_model_x2glist <- function(lavmodel = NULL, x = NULL,
       } # blocks
     } else {
       cat("FIXME: deal with theta elements in the categorical case (RAM)")
-    }
-  }
-
-  if (lavmodel@composites) {
-    nmat <- lavmodel@nmat
-    if (lavmodel@representation == "LISREL") {
-      for (g in 1:lavmodel@nblocks) {
-        # which mm belong to group g?
-        mm_in_group <- 1:nmat[g] + cumsum(c(0L, nmat))[g]
-
-        glist[mm_in_group] <-
-          lav_lisrel_comp_set_intresvar(mlist = glist[mm_in_group])
-      }
-    } else {
-      cat("FIXME: deal with Composites when representation = RAM")
     }
   }
 

@@ -273,6 +273,41 @@ lavaan <- function(
     }
   }
 
+  # ------------ definition variables (":~" definitions) -----------------
+  # collect the data() variable names used in ":~" definitions; like
+  # external instruments, they must be read from the data (routed through
+  # the extra-observed-variable channel, lavData@aux), but they must NOT
+  # enter the model-implied summary statistics
+  dv_data_names <- character(0L)
+  dv_rhs <- character(0L)
+  tmp_con_flat <- attr(flat_model, "constraints")
+  if (!is.null(tmp_con_flat) && length(tmp_con_flat) > 0L) {
+    con_ops <- sapply(tmp_con_flat, "[[", "op")
+    dv_rhs <- unlist(lapply(tmp_con_flat[con_ops == ":~"], "[[", "rhs"))
+  } else if (!is.null(flat_model$op)) {
+    # flat_model is a full parameter table
+    dv_rhs <- flat_model$rhs[flat_model$op == ":~"]
+  }
+  if (length(dv_rhs) > 0L && !is.null(data)) {
+    # remember all data column names, so lav_pt_dv() can warn about bare
+    # tokens in ":~" expressions that match a data column (forgotten
+    # data() wrapper)
+    attr(flat_model, "dv_data_cols") <- colnames(data)
+    dv_data_names <- unique(unlist(lapply(dv_rhs, function(s) {
+      lav_dv_expr_datavars(
+        lav_pt_con_parse(s, gettext("parameter definition(s)"))[[1L]])
+    })))
+    missing_idx <- which(!dv_data_names %in% colnames(data))
+    if (length(missing_idx) > 0L) {
+      lav_msg_stop(gettextf(
+        "definition variable(s) in ':~' expressions not found
+        in the data: %s.",
+        lav_msg_view(dv_data_names[missing_idx], "none")))
+    }
+    # variables that are already part of the model are available anyway
+    dv_data_names <- setdiff(dv_data_names, unlist(ov_names))
+  }
+
   # ------------ lavoptions --------------------
   lavoptions <- lav_step02_options(
     slot_options      = slot_options,
@@ -324,6 +359,10 @@ lavaan <- function(
       ordered    = ordered,
       lavoptions = lavoptions
     )
+  }
+  # add the ":~" definition variables to the extra-observed-variable channel
+  if (length(dv_data_names) > 0L) {
+    ov_names_aux <- unique(c(ov_names_aux, dv_data_names))
   }
 
   # ------------ lavdata ------------------------
@@ -434,10 +473,11 @@ lavaan <- function(
 
   # ------------ adapt marker ------------------
   # if the first indicator (the default marker) of a latent variable turns
-  # out to be a poor item, switch to a better marker (and warn); this avoids
-  # convergence problems caused by a (very) poor marker item. We keep the
-  # original parameter table around: if the switched model fails to converge,
-  # we retry with the original marker(s) further below, so that the
+  # out to be a poor item, warn (a very poor marker item often causes
+  # convergence problems); only if bad.marker.switch = TRUE do we also
+  # switch to a better marker. When switching, we keep the original
+  # parameter table around: if the switched model fails to converge, we
+  # retry with the original marker(s) further below, so that the
   # bad.marker.crit mechanism can never make convergence worse.
   lavpartable_orig <- lavpartable
   marker_switched  <- FALSE
@@ -446,7 +486,19 @@ lavaan <- function(
   # also run when std.lv = TRUE and the model contains composites; the
   # 'clean default' guards in lav_pt_marker_adapt() keep reflective factors
   # (whose loadings are all free under std.lv) out of the check
-  if ((isTRUE(lavoptions$auto.fix.first) ||
+  #
+  # a switched marker can only take effect when the parameter table is
+  # rebuilt from the model syntax (see lav_step04_pt()); if the user
+  # provided a parameter table (or a fitted lavaan object), the rebuild
+  # would return the original table unchanged, so we skip the check
+  # altogether (this also keeps refits of a stored model -- which never had
+  # a marker switch applied -- free of spurious warnings)
+  marker_can_switch <- is.null(slot_par_table) &&
+    (is.character(model) || inherits(model, "formula") ||
+     (is.list(model) && !is.null(model$mod.idx) &&
+      !is.null(attr(model, "modifiers"))))
+  if (marker_can_switch &&
+      (isTRUE(lavoptions$auto.fix.first) ||
        (isTRUE(lavoptions$std.lv) && any(lavpartable$op == "<~"))) &&
       lavoptions$bad.marker.crit > 0) {
     adapt <- lav_pt_marker_adapt(
@@ -458,37 +510,66 @@ lavaan <- function(
     )
     if (!is.null(adapt)) {
       info_fac <- adapt$info[adapt$info$type == "factor", , drop = FALSE]
-      if (nrow(info_fac) > 0L) {
-        lav_msg_warn(gettextf(
-          "the first indicator of the following latent variable(s) is a poor
-           item; switching to another marker item (to set the metric) to avoid
-           convergence problems; use bad.marker.crit = 0 to switch off
-           this behavior: %s",
-          paste0(info_fac$lv, " (", info_fac$old, " -> ",
-                 info_fac$new, ")", collapse = ", ")))
-      }
       info_comp <- adapt$info[adapt$info$type == "composite", , drop = FALSE]
-      if (nrow(info_comp) > 0L) {
-        lav_msg_warn(gettextf(
-          "the first indicator of the following composite(s) has a (near)
-           zero implied weight; switching to another marker indicator (to set
-           the metric) to avoid convergence problems; use bad.marker.crit = 0
-           to switch off this behavior: %s",
-          paste0(info_comp$lv, " (", info_comp$old, " -> ",
-                 info_comp$new, ")", collapse = ", ")))
+      if (isTRUE(lavoptions$bad.marker.switch)) {
+        if (nrow(info_fac) > 0L) {
+          lav_msg_warn(gettextf(
+            "the first indicator of the following latent variable(s) is a
+             poor item; switching to another marker item (to set the metric)
+             to avoid convergence problems; use bad_marker_switch = FALSE to
+             only warn about this: %s",
+            paste0(info_fac$lv, " (", info_fac$old, ", r = ",
+                   sprintf("%.2f", info_fac$r.old), " -> ",
+                   info_fac$new, ", r = ",
+                   sprintf("%.2f", info_fac$r.new), ")", collapse = ", ")))
+        }
+        if (nrow(info_comp) > 0L) {
+          lav_msg_warn(gettextf(
+            "the first indicator of the following composite(s) has a (near)
+             zero implied weight; switching to another marker indicator (to
+             set the metric) to avoid convergence problems; use
+             bad_marker_switch = FALSE to only warn about this: %s",
+            paste0(info_comp$lv, " (", info_comp$old, ", w = ",
+                   sprintf("%.2f", info_comp$r.old), " -> ",
+                   info_comp$new, ", w = ",
+                   sprintf("%.2f", info_comp$r.new), ")", collapse = ", ")))
+        }
+        # rebuild the parameter table using the new marker(s)
+        temp <- lav_step04_pt(
+          slot_par_table = slot_par_table,
+          model          = model,
+          flat_model     = flat_model,
+          lavoptions     = lavoptions,
+          lavdata        = lavdata,
+          constraints    = constraints,
+          marker         = adapt$marker
+        )
+        lavpartable <- temp$lavpartable
+        marker_switched <- TRUE
+      } else {
+        # warn only: the model is left untouched
+        if (nrow(info_fac) > 0L) {
+          lav_msg_warn(gettextf(
+            "the first indicator (the marker item) of the following latent
+             variable(s) is a poor item (low corrected item-total
+             correlation); this may lead to convergence problems; consider
+             using a better indicator to set the metric, or set
+             bad_marker_switch = TRUE to let lavaan switch the marker
+             automatically (bad_marker_crit = 0 disables this check): %s",
+            paste0(info_fac$lv, " (", info_fac$old, ", r = ",
+                   sprintf("%.2f", info_fac$r.old), ")", collapse = ", ")))
+        }
+        if (nrow(info_comp) > 0L) {
+          lav_msg_warn(gettextf(
+            "the first indicator (the marker) of the following composite(s)
+             has a (near) zero implied weight; this may lead to convergence
+             problems; consider using another indicator to set the metric, or
+             set bad_marker_switch = TRUE to let lavaan switch the marker
+             automatically (bad_marker_crit = 0 disables this check): %s",
+            paste0(info_comp$lv, " (", info_comp$old, ", w = ",
+                   sprintf("%.2f", info_comp$r.old), ")", collapse = ", ")))
+        }
       }
-      # rebuild the parameter table using the new marker(s)
-      temp <- lav_step04_pt(
-        slot_par_table = slot_par_table,
-        model          = model,
-        flat_model     = flat_model,
-        lavoptions     = lavoptions,
-        lavdata        = lavdata,
-        constraints    = constraints,
-        marker         = adapt$marker
-      )
-      lavpartable <- temp$lavpartable
-      marker_switched <- TRUE
     }
   }
 
@@ -515,6 +596,11 @@ lavaan <- function(
       lavsamplestats  = lavsamplestats,
       lavh1           = lavh1
     )
+    # starting values for data-defined (":~") parameters and their
+    # component ("dp") parameters (representative values; needs lavdata)
+    if (any(lavpartable$op == ":~")) {
+      lavpartable <- lav_start_dv(lavpartable, lavdata = lavdata)
+    }
     timing <- lav_add_timing(timing, "start")
 
     # ------------ model -------------------------
@@ -582,6 +668,44 @@ lavaan <- function(
     temp <- temp_orig
   }
 
+  # ---- MGM: optional data-driven cross-loading detection ----------------
+  # when a fixed-to-zero loading is clearly nonzero (per the residual EPC + z
+  # screen), free it and refit (steps 07-11), so the factor covariances are
+  # not biased by the omitted cross-loading. Iterative forward search.
+  if (lav_options_estimatorgroup(lavoptions$estimator) == "MGM" &&
+      isTRUE(lavoptions$estimator.args[["crossload_detect"]])) {
+    epc_cut <- lavoptions$estimator.args[["crossload_epc"]]
+    z_cut   <- lavoptions$estimator.args[["crossload_z"]]
+    max_cl  <- lavoptions$estimator.args[["crossload_max"]]
+    freed <- character(0L)
+    repeat {
+      if (length(freed) >= max_cl) break
+      cand <- try(lav_cfa_mgm_crossload_epc(lavmodel = temp$lavmodel,
+        lavsamplestats = lavsamplestats, lavpartable = temp$lavpartable),
+        silent = TRUE)
+      if (inherits(cand, "try-error") || nrow(cand) == 0L) break
+      cand <- cand[abs(cand$epc) > epc_cut & abs(cand$z) > z_cut, ,
+        drop = FALSE]
+      if (nrow(cand) == 0L) break
+      top <- cand[1L, , drop = FALSE] # strongest |z|
+      pt_new <- lav_cfa_mgm_partable_add(temp$lavpartable,
+        data.frame(block = top$block, lhs = top$lhs, rhs = top$rhs,
+          stringsAsFactors = FALSE))
+      temp_new <- try(lav_bounds_to_optim(pt_new, temp$timing), silent = TRUE)
+      if (inherits(temp_new, "try-error") || is.null(temp_new$x) ||
+          anyNA(temp_new$x)) {
+        break # keep the previous (converged) fit
+      }
+      temp <- temp_new
+      freed <- c(freed, paste0(top$lhs, " =~ ", top$rhs))
+    }
+    if (length(freed) > 0L) {
+      lav_msg_note(gettextf(
+        "MGM cross-loading detection freed the following loading(s): %s.",
+        paste(freed, collapse = ", ")))
+    }
+  }
+
   lavpartable <- temp$lavpartable
   lavmodel    <- temp$lavmodel
   lavcache    <- temp$lavcache
@@ -592,6 +716,15 @@ lavaan <- function(
     # e.g., the (quiet) em -> nlminb fallback: record the optimizer
     # that was actually used
     lavoptions <- temp$lavoptions
+  }
+
+  # internal rescaling + missing data: the saturated (h1) results come
+  # from the inner (well-scaled) fit, mapped back to the original
+  # metric (the raw-metric saturated EM is unreliable for badly scaled
+  # data)
+  if (!is.null(lavoptions$.rescale.h1)) {
+    lavh1 <- lavoptions$.rescale.h1
+    lavoptions$.rescale.h1 <- NULL
   }
 
   # store eqs if present in x
@@ -654,6 +787,11 @@ lavaan <- function(
     lavloglik      = lavloglik
   )
   timing <- lav_add_timing(timing, "test")
+
+  # internal rescaling: the transient vcov/test hand-off slots must not
+  # leak into the fitted object (or into the baseline/h1 refits below)
+  lavoptions$.rescale.vcov <- NULL
+  lavoptions$.rescale.test <- NULL
 
   # ----------- lavfit ----------
   lavfit <- lav_step14_fit(

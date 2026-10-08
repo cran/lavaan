@@ -166,7 +166,7 @@ lav_parse_tokens_open <- function(modelsrc, types) {
       }
     }
   }
-  modelsrcw <- gsub("\t", " ", modelsrcw)
+  modelsrcw <- gsub("\t|\r", " ", modelsrcw)
   newlines <- gregexpr("[;\n]", modelsrcw)[[1L]]
   if (newlines[1L] > -1L) {
     for (i in seq_along(newlines)) {
@@ -357,7 +357,7 @@ lav_parse_formula_numbers <- function(list_before_numbering, types) {
     frm_hasefa <- TRUE
   }
   if (any(elem_text[i] ==
-      c("+", "*", "=~", "-", "<~", "~*~", "~~", "~", "|~", "|", "%", ":~"))) {
+      c("+", "*", "/", "=~", "-", "<~", "~*~", "~~", "~", "|~", "|", "%"))) {
     if (frm_incremented) {
       frm_number <- frm_number - 1L
       elem_formula_number[i] <- frm_number
@@ -410,10 +410,10 @@ lav_parse_formula_numbers <- function(list_before_numbering, types) {
 lav_parse_formulas_open <- function(modellist, modelsrc, types) {
   config <- lav_parse_options()
   group_operator <- ":"
-  define_operator <- ":="
+  define_operators <- c(":=", ":~")
   conditional_operators <- c("==", "<", ">")
   non_relational <- config$operators$op %in%
-                      c(group_operator, define_operator, conditional_operators)
+                      c(group_operator, define_operators, conditional_operators)
   relational_operators <- config$operators$op[!non_relational]
   welke <- modellist$elem_type != types$newline
   formula_numbers <- unique(modellist$elem_formula_number[welke])
@@ -647,9 +647,13 @@ lav_parse_model_string_open <- function(model_syntax = "",
       !grepl("[^[:space:];]", gsub("[#!][^\n]*", "", modelsrc))) {
     lav_msg_stop(gettext("Model syntax is empty."))
   }
-  hashstring <- paste0("mdl_o_", lav_char2hash(paste0(modelsrc, as_data_frame)))
-  if (exists(hashstring, envir = lavaan_cache_env)) {
-    return(get(hashstring, envir = lavaan_cache_env))
+  # parsed-syntax cache: the hash is only a bucket key, the source text is
+  # compared on retrieval (issue #636, see lav_syntax_cache_get())
+  cachesrc <- paste0(modelsrc, as_data_frame)
+  hashstring <- paste0("mdl_o_", lav_char2hash(cachesrc))
+  cached <- lav_syntax_cache_get(hashstring, cachesrc)
+  if (!is.null(cached)) {
+    return(cached)
   }
   config <- lav_parse_options()
   modenvl <- lav_parse_modenv(config, "l")
@@ -697,7 +701,7 @@ lav_parse_model_string_open <- function(model_syntax = "",
                                         modenvl, modenvr, config)
   }
   lav_parse_final_operations(tmplist$flat, tmplist$modlist, config,
-    tmplist$constraints, as_data_frame, hashstring)
+    tmplist$constraints, as_data_frame, hashstring, cachesrc)
 }
 
 lav_parse_handle_formule <- function(formule, tmplist, types, modelsrc,
@@ -709,7 +713,7 @@ lav_parse_handle_formule <- function(formule, tmplist, types, modelsrc,
   modlist <- tmplist$modlist
   block <- tmplist$block
   block_op <- tmplist$block_op
-  constraint_operators <- c("==", "<", ">", ":=")
+  constraint_operators <- c("==", "<", ">", ":=", ":~")
   if (lav_debug()) {
     cat(vapply(seq_along(formule$elem_type), function(j) {
       if (formule$elem_type[j] == types$stringliteral) {
@@ -738,6 +742,17 @@ lav_parse_handle_formule <- function(formule, tmplist, types, modelsrc,
                  if (opi <= 1L) gettext("left-hand side")
                  else gettext("right-hand side"),
                  op),
+        tl[1L], footer = tl[2L]
+      )
+    }
+    # the left-hand side of ":~" must be a single parameter label
+    if (op == ":~" &&
+        (opi != 2L || formule$elem_type[1L] != types$identifier)) {
+      tl <- lav_parse_txtloc(modelsrc, formule$elem_pos[1L])
+      lav_msg_stop(
+        gettext(
+          "left-hand side of the ':~' operator must be a single parameter
+          label."),
         tl[1L], footer = tl[2L]
       )
     }
@@ -827,7 +842,7 @@ lav_parse_handle_formule <- function(formule, tmplist, types, modelsrc,
   rhs <- formule$elem_text[nelem]
   already <- which(flat$lhs == lhs & flat$op == op & flat$block == block &
             (flat$rhs == rhs | (flat$rhs == "" &
-              (op == "~" | op == "|~" | op == ":~") &
+              (op == "~" | op == "|~") &
               formule$elem_type[nelem] == types$numliteral)))
   if (length(already) == 1L) {
     idx <- already
@@ -839,7 +854,7 @@ lav_parse_handle_formule <- function(formule, tmplist, types, modelsrc,
     flat$rhs[idx] <- rhs
     flat$block[idx] <- block
     if (formule$elem_type[nelem] == types$numliteral) {
-      if (op == "~" || op == "|~"| op == ":~") flat$rhs[idx] <- ""
+      if (op == "~" || op == "|~") flat$rhs[idx] <- ""
     }
   }
   # modifiers always come before an asterix or a question mark
@@ -911,7 +926,7 @@ lav_parse_handle_formule <- function(formule, tmplist, types, modelsrc,
     }
   }
   # check for variable regressed on itself
-  if (formule$elem_text[opi] %in% c("~", ":~") &&
+  if (formule$elem_text[opi] == "~" &&
       formule$elem_text[opi - 1L] == formule$elem_text[nelem]) {
     if (!grepl("^0\\.?0*$", flat$fixed[idx])) {
       tl <- lav_parse_txtloc(modelsrc, formule$elem_pos[opi])
@@ -959,11 +974,11 @@ lav_parse_check_relational <- function(formule, modelsrc, types, opi,
   }
   if (formule$elem_type[nelem] != types$identifier &&
       (formule$elem_type[nelem] != types$numliteral ||
-        all(op != c("~", "|~", "=~", ":~")))) {
+        all(op != c("~", "|~", "=~")))) {
     tl <- lav_parse_txtloc(modelsrc, formule$elem_pos[nelem])
     lav_msg_stop(
       gettext("Last element of rhs part expected to be an identifier or,
-              for operator ~, |~, =~ or :~, a numeric literal!"),
+              for operator ~, |~ or =~, a numeric literal!"),
       tl[1L],
       footer = tl[2L]
     )
@@ -1058,7 +1073,8 @@ lav_parse_update_relational <- function(tmpenv, modelsrc, types, op) {
 }
 
 lav_parse_final_operations <- function(flat, modlist, config,
-                        constraints, as_data_frame, hashstring) {
+                        constraints, as_data_frame, hashstring,
+                        cachesrc = "") {
   # update flat (omit items without operator)
   filled_ones <- which(flat$op != "")
   flat$lhs <- flat$lhs[filled_ones]
@@ -1148,6 +1164,6 @@ lav_parse_final_operations <- function(flat, modlist, config,
   # create output
   attr(flat, "modifiers") <- modlist
   attr(flat, "constraints") <- constraints
-  assign(hashstring, flat, envir = lavaan_cache_env)
+  lav_syntax_cache_set(hashstring, cachesrc, flat)
   flat
 }

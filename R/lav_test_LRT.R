@@ -24,14 +24,16 @@
 
 lavTestLRT <- function(object, ..., method = "default", test = "default",   # nolint
                        a_method = "delta", scaled_shifted = TRUE, # only when method="Satorra.2000"
+                       check_nested = TRUE,
                        type = "Chisq", model_names = NULL) {
   dotdotdot <- list(...)
   lav_adapt_func(environment(), dotdotdot, FALSE)
-  type <- tolower(type[1])
-  test <- tolower(test[1])
+  type <- lav_keyword_canonical(type[1])
+  test <- lav_test_keyword_canonical(test[1])
   method_orig <- method[1]
   method <- tolower(gsub("[-_\\.]", "", method[1]))
-  if (type %in% c("browne", "browne.residual.adf", "browne.residual.nt")) {
+  if (type %in% c("browne", "browne.residual.adf", "browne.residual.nt",
+                  "browne.residual.adf.model", "browne.residual.nt.model")) {
     if (type == "browne") {
       type <- "browne.residual.adf"
     }
@@ -159,18 +161,114 @@ lavTestLRT <- function(object, ..., method = "default", test = "default",   # no
       sort(lav_object_vnames(x))
     })
     ov <- ov_names[[1L]] # the observed variable names of the first model
-    if (!all(sapply(ov_names, function(x) identical(x, ov)))) {
+    same_ov_flag <- all(sapply(ov_names, function(x) identical(x, ov)))
+    if (!same_ov_flag) {
       lav_msg_warn(gettext(
         "some models are based on a different set of observed variables"))
     }
-    ## wow FIXME: we may need to reorder the rows/columns first!!
-    # COVS <- lapply(mods, function(x) slot(slot(x, "Sample"), "cov")[[1]])
-    # if(!all(sapply(COVS, all.equal, COVS[[1]]))) {
-    #    stop("lavaan ERROR: models must be fit to the same data")
-    # }
-    # 2. nested models? *different* npars?
 
-    # TODO!
+    # 1b. all models fitted to the same data? (in the spirit of
+    #     semTools::net(); see GitHub issue #630). The chi-squared
+    #     difference test is only valid when all models are fitted to the
+    #     same set of sample statistics; we compare (a) the number of
+    #     groups, (b) the group labels, (c) the (group-specific) numbers of
+    #     observations, and (d) the observed sample statistics themselves.
+    #     Only the first (most fundamental) mismatch is reported.
+    ngroups_all <- sapply(mods, function(x) x@Data@ngroups)
+    glabel_all <- lapply(mods, function(x) x@Data@group.label)
+    nobs_all <- lapply(mods, function(x) unname(unlist(x@Data@nobs)))
+    meanstructure_all <- sapply(mods, function(x) x@Model@meanstructure)
+    condx_all <- sapply(mods, function(x) x@Model@conditional.x)
+    if (length(unique(ngroups_all)) > 1L) {
+      lav_msg_warn(gettextf(
+        "the number of groups differs across models (%s): the chi-squared
+         difference test is invalid. See the Details section of ?lavTestLRT
+         for an example using the group_equal= argument.",
+        lav_msg_view(ngroups_all, "none", qd = FALSE)))
+    } else if (!all(sapply(glabel_all, identical, glabel_all[[1L]]))) {
+      lav_msg_warn(gettext(
+        "the group labels (or their order) differ across models: the
+         chi-squared difference test is invalid."))
+    } else if (!all(sapply(nobs_all, function(x) {
+                 isTRUE(all.equal(x, nobs_all[[1L]]))
+               }))) {
+      lav_msg_warn(gettextf(
+        "the (group-specific) numbers of observations differ across models
+         (%s): the chi-squared difference test is invalid. Consider
+         refitting all models using the same set of cases (or using
+         missing = \"ml\").",
+        paste(names(mods), ":", sapply(nobs_all, paste, collapse = " + "),
+              collapse = ", ")))
+    } else if (same_ov_flag &&
+               length(unique(condx_all)) == 1L &&
+               length(unique(meanstructure_all)) == 1L) {
+      # (d) compare the observed (h1) sample statistics; because the
+      # variables may be ordered differently in each model, we compare the
+      # sorted values only (following semTools::net())
+      sampstat_all <- lapply(mods, function(x) {
+        try(sort(unname(unlist(lavTech(x, "sampstat")))), silent = TRUE)
+      })
+      if (!any(sapply(sampstat_all, inherits, "try-error"))) {
+        ref <- sampstat_all[[1L]]
+        same_stats_flag <- sapply(sampstat_all, function(x) {
+          length(x) == length(ref) &&
+            isTRUE(all.equal(x, ref, tolerance = 1e-6))
+        })
+        if (!all(same_stats_flag)) {
+          lav_msg_warn(gettext(
+            "the observed sample statistics differ across models (the
+             models do not appear to be fitted to the same data): the
+             chi-squared difference test is invalid."))
+        }
+      }
+    }
+    # 2. nested models? verify with the NET procedure (Bentler & Satorra,
+    #    2010; Asparouhov & Muthen, 2019): the less restricted model must
+    #    be able to exactly reproduce the model-implied moments of the more
+    #    restricted model. Only a *conclusive* non-nesting verdict triggers
+    #    a warning; pairs that cannot be checked are skipped silently
+    #    (details are available through lavTestNET()).
+    #    For pairs with EQUAL degrees of freedom, we check equivalence
+    #    instead (nesting in both directions); the verdict is stored in
+    #    equiv_status, and reported near the end (where the p-value of
+    #    such pairs is set to NA).
+    equiv_status <- rep(as.logical(NA), length(mods))
+    if (isTRUE(check_nested) && type != "cf") {
+      for (m in seq_len(length(mods) - 1L)) {
+        net_out <- try(
+          lav_test_net_pair(m1 = mods[[m]], m0 = mods[[m + 1L]]),
+          silent = TRUE
+        )
+        if (inherits(net_out, "try-error")) {
+          next
+        }
+        if (ndf[m + 1L] == ndf[m]) {
+          # equal df: equivalent if (and only if) nested in both directions
+          net_rev <- try(
+            lav_test_net_pair(m1 = mods[[m + 1L]], m0 = mods[[m]]),
+            silent = TRUE
+          )
+          if (inherits(net_rev, "try-error")) {
+            next
+          }
+          if (isTRUE(net_out$nested) && isTRUE(net_rev$nested)) {
+            equiv_status[m + 1L] <- TRUE
+          } else if (isFALSE(net_out$nested) || isFALSE(net_rev$nested)) {
+            equiv_status[m + 1L] <- FALSE
+          }
+        } else if (isFALSE(net_out$nested)) {
+          lav_msg_warn(gettextf(
+            "model %1$s does not appear to be nested within model %2$s:
+             the less restricted model cannot exactly reproduce the
+             model-implied moments of the more restricted model (NET check;
+             fit function value = %3$s). The chi-squared difference test
+             may be invalid. (Use check_nested = FALSE to skip this
+             check.)",
+            dQuote(names(mods)[m + 1L]), dQuote(names(mods)[m]),
+            format(net_out$fx, digits = 3L)))
+        }
+      }
+    }
 
     # 3. all meanstructure?
     mean_structure <- sapply(mods, lavInspect, "meanstructure")
@@ -277,7 +375,8 @@ lavTestLRT <- function(object, ..., method = "default", test = "default",   # no
       "some models (but not all) have scaled test statistics"))
   }
 
-  if (type %in% c("browne.residual.adf", "browne.residual.nt")) {
+  if (type %in% c("browne.residual.adf", "browne.residual.nt",
+                  "browne.residual.adf.model", "browne.residual.nt.model")) {
     scaled <- FALSE
     method <- "standard"
   }
@@ -362,19 +461,12 @@ lavTestLRT <- function(object, ..., method = "default", test = "default",   # no
   if (type == "chisq") {
     df_1 <- sapply(mods, function(x) slot(x, "test")[[1]]$df)
     stat_1 <- sapply(mods, function(x) slot(x, "test")[[1]]$stat)
-  } else if (type == "browne.residual.nt") {
+  } else if (type %in% c("browne.residual.nt", "browne.residual.adf",
+                         "browne.residual.nt.model",
+                         "browne.residual.adf.model")) {
     testlist <- lapply(
       mods,
-      function(x) lavTest(x, test = "browne.residual.nt",
-                          drop_list_single = FALSE)
-    )
-    df_1 <- sapply(testlist, function(x) x[[type]]$df)
-    stat_1 <- sapply(testlist, function(x) x[[type]]$stat)
-  } else if (type == "browne.residual.adf") {
-    testlist <- lapply(
-      mods,
-      function(x) lavTest(x, test = "browne.residual.adf",
-                          drop_list_single = FALSE)
+      function(x) lavTest(x, test = type, drop_list_single = FALSE)
     )
     df_1 <- sapply(testlist, function(x) x[[type]]$df)
     stat_1 <- sapply(testlist, function(x) x[[type]]$stat)
@@ -577,7 +669,29 @@ lavTestLRT <- function(object, ..., method = "default", test = "default",   # no
   }
   if (length(idx) > 0L) {
     val[idx, "Pr(>Chisq)"] <- as.numeric(NA)
-    lav_msg_warn(gettext("some models have the same degrees of freedom"))
+    # if the NET check (see above) reached a verdict for such a pair,
+    # report it; otherwise fall back to the generic warning
+    generic_flag <- FALSE
+    for (i in idx) {
+      if (isTRUE(equiv_status[i])) {
+        lav_msg_warn(gettextf(
+          "models %1$s and %2$s are equivalent: they imply the same set of
+           moment structures (NET check), and the chi-squared difference
+           test between them is meaningless.",
+          dQuote(names(mods)[i - 1L]), dQuote(names(mods)[i])))
+      } else if (isFALSE(equiv_status[i])) {
+        lav_msg_warn(gettextf(
+          "models %1$s and %2$s have the same degrees of freedom, but they
+           are not equivalent (NET check): the chi-squared difference test
+           between them is invalid.",
+          dQuote(names(mods)[i - 1L]), dQuote(names(mods)[i])))
+      } else {
+        generic_flag <- TRUE
+      }
+    }
+    if (generic_flag) {
+      lav_msg_warn(gettext("some models have the same degrees of freedom"))
+    }
   }
 
   if (type == "chisq") {
@@ -626,13 +740,31 @@ lavTestLRT <- function(object, ..., method = "default", test = "default",   # no
   } else if (type == "browne.residual.adf") {
     attr(val, "heading") <-
       "\nChi-Squared Difference Test based on Browne's residual (ADF) Test\n"
+  } else if (type == "browne.residual.adf.model") {
+    attr(val, "heading") <- paste0("\nChi-Squared Difference Test based on ",
+      "Browne's residual (ADF, model-based) Test\n")
   } else if (type == "browne.residual.nt") {
     attr(val, "heading") <-
       "\nChi-Squared Difference Test based on Browne's residual (NT) Test\n"
+  } else if (type == "browne.residual.nt.model") {
+    attr(val, "heading") <- paste0("\nChi-Squared Difference Test based on ",
+      "Browne's residual (NT, model-based) Test\n")
   } else if (type == "cf") {
     colnames(val)[c(3, 4)] <- c("Cf", "Cf diff")
     attr(val, "heading") <- "\nCf Difference Test\n"
   }
+
+  # bookkeeping attributes (new in 0.7-3): which difference test was
+  # computed, so that developers (eg semTools) do not need to parse the
+  # heading; "type" is the canonical type, "method" the method that was
+  # actually used ("standard" for an unscaled difference test), "test"
+  # the (scaled) test statistic the difference test was based on
+  # ("standard" if unscaled)
+  attr(val, "type") <- type
+  attr(val, "method") <- if (scaled) method else "standard"
+  attr(val, "test") <- if (scaled) test_1 else "standard"
+  attr(val, "scaled") <- scaled
+
   class(val) <- c("anova", class(val))
 
   val
@@ -666,9 +798,26 @@ lav_test_lrt_single_model <- function(object, method = "default",
   } else if (test %in% tn) {
     test_1 <- test
   } else {
-    ## Nothing explicitly (or validly) requested.
-    ## But there is > 1 test, so take the second element (old default)
-    test_1 <- 2L
+    ## Nothing explicitly (or validly) requested, but there is > 1 test:
+    ## take the first scaled test if any (the old default was position
+    ## [[2]], but a non-scaled additional test, e.g. browne.residual.*,
+    ## should never override the standard test); without a scaled test,
+    ## honor the standard.test option (which may be a browne.residual.*
+    ## test, e.g. for the (D)WLS/ULS-continuous and MGM estimators)
+    scaled_idx <- which(vapply(
+      object@test,
+      function(x) !is.null(x$scaling.factor),
+      logical(1L)
+    ))
+    standard_test <- object@Options$standard.test
+    if (length(scaled_idx) > 0L) {
+      test_1 <- tn[scaled_idx[1]]
+    } else if (!is.null(standard_test) && standard_test != "standard" &&
+               standard_test %in% tn) {
+      test_1 <- standard_test
+    } else {
+      test_1 <- 1L
+    }
   }
 
   ## anova table
@@ -707,6 +856,20 @@ lav_test_lrt_single_model <- function(object, method = "default",
                                           yes = "\n", no = paste("\n ", label)),
                                    "\n")
   }
+
+  # bookkeeping attributes (new in 0.7-3); see lavTestLRT()
+  test_name <- object@test[[test_1]]$test
+  if (is.null(test_name)) {
+    test_name <- "standard" # for lavaan <0.6 objects
+  }
+  if (grepl(pattern = "browne", x = test_name, fixed = TRUE)) {
+    attr(val, "type") <- test_name
+  } else {
+    attr(val, "type") <- "chisq"
+  }
+  attr(val, "method") <- "standard" # no difference test
+  attr(val, "test") <- test_name
+  attr(val, "scaled") <- !is.null(object@test[[test_1]]$scaling.factor)
 
   class(val) <- c("anova", class(val))
 
@@ -862,6 +1025,13 @@ lav_test_lrt_fmg <- function(mods, test = "pall_ug_ml", method = "default",
     note,
     "\n"
   )
+
+  # bookkeeping attributes (new in 0.7-3); see lavTestLRT()
+  attr(val, "type") <- "chisq"
+  attr(val, "method") <- "fmg"
+  attr(val, "test") <- test
+  attr(val, "scaled") <- FALSE
+
   class(val) <- c("anova", class(val))
 
   val

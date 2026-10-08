@@ -20,7 +20,7 @@ lav_predict_y_prepare <- function(object,
                                   ynames = lav_object_vnames(object, "ov.y"),
                                   xnames = lav_object_vnames(object, "ov.x")) {
 
-  lavmodel <- object@Model
+  lavmodel <- lav_model_delta_absorb(object@Model)
   lavdata <- object@Data
   lavimplied <- object@implied
 
@@ -320,8 +320,8 @@ lavPredictY <- function(object,                                    # nolint
     ynames = ynames, xnames = xnames
   )
 
-  # prediction method
-  method <- tolower(method)
+  # prediction method (dots and underscores are interchangeable)
+  method <- lav_keyword_canonical(method)
   if (method == "conditional.mean") {
     out <- lav_predict_y_conditional_mean(
       lavobject = NULL,
@@ -376,8 +376,8 @@ lavResidualsY <- function(object,                                  # nolint
     ynames = ynames, xnames = xnames
   )
 
-  # prediction method
-  method <- tolower(method)
+  # prediction method (dots and underscores are interchangeable)
+  method <- lav_keyword_canonical(method)
   if (method == "conditional.mean") {
     ypred <- lav_predict_y_conditional_mean(
       lavobject = NULL,
@@ -433,7 +433,7 @@ lav_predict_y_conditional_mean <- function(
 
   # full object?
   if (inherits(lavobject, "lavaan")) {
-    lavmodel <- lavobject@Model
+    lavmodel <- lav_model_delta_absorb(lavobject@Model)
     lavdata <- lavobject@Data
     # lavsamplestats <- lavobject@SampleStats
     lavimplied <- lavobject@implied

@@ -68,13 +68,13 @@ setMethod(
            baseline_model = NULL,
            h1_model = NULL,
            fm_args = list(
-             standard.test = "default",
-             scaled.test = "default",
-             rmsea.ci.level = 0.90,
-             rmsea.h0.closefit = 0.05,
-             rmsea.h0.notclosefit = 0.08,
+             standard_test = "default",
+             scaled_test = "default",
+             rmsea_ci_level = 0.90,
+             rmsea_close_h0 = 0.05,
+             rmsea_notclose_h0 = 0.08,
              robust = TRUE,
-             cat.nonpd = "na"
+             cat_nonpd = "na"
            ),
            modindices = FALSE,
            srmr_close_h0 = NULL,
@@ -233,7 +233,7 @@ lav_partable_check_std_def <- function(partable, est.std = NULL,
 }
 
 standardizedSolution <- function(object,                     # nolint
-                                 type = "std.all",
+                                 type = "std_all",
                                  se = TRUE,
                                  zstat = TRUE,
                                  pvalue = TRUE,
@@ -260,7 +260,9 @@ standardizedSolution <- function(object,                     # nolint
     # variables are standardized (a generalization of "std.nox")
     ov_std_user <- NULL
     std_types <- c("std.all", "std.lv", "std.nox")
-    if (length(type) > 1L || !any(tolower(type) %in% std_types)) {
+    # std_all/std.all are interchangeable; but do not touch variable names
+    type_key <- lav_keyword_canonical(type)
+    if (length(type) > 1L || !any(type_key %in% std_types)) {
       ov_all <- lav_object_vnames(object, "ov")
       bad <- type[!(type %in% ov_all)]
       if (length(bad) > 0L) {
@@ -276,7 +278,7 @@ standardizedSolution <- function(object,                     # nolint
       }
       type <- "std.user"
     } else {
-      type <- tolower(type)
+      type <- type_key
       stopifnot(type %in% std_types)
       if (type == "std.nox") {
         # sanity checks (same as in parameterEstimates())
@@ -287,7 +289,7 @@ standardizedSolution <- function(object,                     # nolint
         } else if (!object@Options$fixed.x) {
           lav_msg_warn(gettext(
             "`std.nox' values are identical to `std.all' values when
-             fixed.x = FALSE."))
+             fixed_x = FALSE."))
         }
       }
     }
@@ -375,6 +377,7 @@ standardizedSolution <- function(object,                     # nolint
     tmp_fun_x <- NULL
     if (object@Options$se == "bootstrap" && se &&
         !is.null(object@boot$coef) && NROW(object@boot$coef) > 0L) {
+      boot_ci_type <- lav_keyword_canonical(boot_ci_type)
       stopifnot(boot_ci_type %in%
         c("norm", "basic", "perc", "bca.simple", "bca"))
       # standardization as a function of the free parameter vector
@@ -890,6 +893,7 @@ lavParameterEstimates <- function(object,                      # nolint
         # (boot package 'norm.inter') is shared with lavEffects() via
         # lav_bootstrap_norm_inter() (see lav_bootstrap.R)
         stopifnot(!is.null(tmp_boot))
+        boot_ci_type <- lav_keyword_canonical(boot_ci_type)
         stopifnot(boot_ci_type %in% c(
           "norm", "basic", "perc",
           "bca.simple", "bca"
@@ -1012,8 +1016,10 @@ lavParameterEstimates <- function(object,                      # nolint
       # !is.logical(standardized)
       standardized <- as.character(standardized)
       std_types <- c("std.lv", "std.all", "std.nox")
+      # std_all/std.all are interchangeable; but do not touch variable names
+      std_key <- lav_keyword_canonical(standardized)
       if (length(standardized) > 0L &&
-          !any(tolower(standardized) %in% std_types)) {
+          !any(std_key %in% std_types)) {
         # interpret 'standardized' as a vector of observed variable names:
         # standardize ONLY the parameters involving these variables (a
         # generalization of "std.nox", where the exogenous 'x' are the ones
@@ -1032,7 +1038,7 @@ lavParameterEstimates <- function(object,                      # nolint
           standardized <- c("std.lv", "std.user")
         }
       } else {
-        standardized <- tolower(standardized)
+        standardized <- std_key
         if ("std.nox" %in% standardized) {
           # sanity checks
           if (length(lav_object_vnames(object, "ov.x")) == 0) {
@@ -1042,7 +1048,7 @@ lavParameterEstimates <- function(object,                      # nolint
           } else if (!object@Options$fixed.x) {
             lav_msg_warn(gettext(
               "`std.nox' values are identical to `std.all' values when
-               fixed.x = FALSE."))
+               fixed_x = FALSE."))
           }
         }
       }
@@ -1336,6 +1342,34 @@ lavParameterEstimates <- function(object,                      # nolint
         attr(tmp_list, "parameterization") <- object@Model@parameterization
         attr(tmp_list, "information") <- object@Options$information[1]
         attr(tmp_list, "information.meat") <- object@Options$information.meat
+        attr(tmp_list, "information.meat.hc") <-
+          object@Options$information.meat.hc # NULL for old objects
+        # sam(): the correction was not applied because a lambda
+        # truncation engaged (see lav_sam_step2_se()); the summary() note
+        # in the sam section explains
+        if (isTRUE(object@internal$sam_trunc$hc_gated) &&
+            !is.null(attr(tmp_list, "information.meat.hc"))) {
+          attr(tmp_list, "information.meat.hc") <-
+            paste0(attr(tmp_list, "information.meat.hc"),
+                   " (not applied, see note)")
+        }
+        # information.bread (bread-only override; "default" = information[1]);
+        # for sam() with se = "local"/"local.nt" the reported SEs come from
+        # the structural fit (FIT.PA), so the (resolved) bread option in
+        # sam.struc.args applies and should be shown (new in 0.7-2); the
+        # same holds for se = "twostep.robust" under conditional.x, which
+        # is rerouted to the FIT.PA sandwich (tsrobust_condx_flag)
+        info_bread <- object@Options$information.bread
+        if ((object@Options$se %in% c("local", "local.nt") ||
+             (object@Options$se == "twostep.robust" &&
+              object@Model@conditional.x)) &&
+            !is.null(object@internal$sam.struc.args$information.bread)) {
+          info_bread <- object@internal$sam.struc.args$information.bread
+        }
+        if (is.null(info_bread)) {
+          info_bread <- "default"
+        }
+        attr(tmp_list, "information.bread") <- info_bread
         attr(tmp_list, "se") <- object@Options$se
         attr(tmp_list, "group.label") <- object@Data@group.label
         attr(tmp_list, "level.label") <- object@Data@level.label
@@ -1348,28 +1382,13 @@ lavParameterEstimates <- function(object,                      # nolint
         attr(tmp_list, "h1.information.meat") <-
           object@Options$h1.information.meat
         attr(tmp_list, "header") <- header
-        # estimator = "IV": the standard errors are not based on an information
-        # matrix, but on a two-stage (sandwich) procedure; report the stage-1
-        # and stage-2 vcov methods and the type of moment ACOV (Gamma) instead
-        if (identical(object@Options$estimator, "IV")) {
-          attr(tmp_list, "estimator") <- "IV"
-          attr(tmp_list, "iv.vcov.stage1") <-
-            object@Options$estimator.args$iv_vcov_stage1
-          attr(tmp_list, "iv.vcov.stage2") <-
-            object@Options$estimator.args$iv_vcov_stage2
-          # type of Gamma (moment ACOV) used in the stage-2 standard errors;
-          # not applicable when no stage-2 covariance is computed
-          if (!identical(tolower(object@Options$estimator.args$iv_vcov_stage2),
-                         "none")) {
-            attr(tmp_list, "iv.gamma") <- if (object@Model@categorical) {
-              "ADF"
-            } else if (object@Options$missing %in%
-                       c("two.stage", "robust.two.stage")) {
-              "TS"
-            } else {
-              "NT"
-            }
-          }
+        # noniterative estimators (MGM, JS/JSA, IV): the standard errors
+        # are not based on an information matrix, but on a delta-method
+        # (sandwich) expression over the sample moments; the header rows
+        # (assembled in lav_noniter_se_rows) replace the information block
+        se_rows <- lav_noniter_se_rows(object)
+        if (!is.null(se_rows)) {
+          attr(tmp_list, "se_rows") <- se_rows
         }
         # FIXME: add more!!
       }
@@ -1518,7 +1537,7 @@ setMethod(
     }
 
     if (!is.null(standardized)) {
-      standardized <- tolower(standardized[1])
+      standardized <- lav_keyword_canonical(standardized[1])
       stopifnot(standardized %in% c("std.lv", "std.all", "std.nox"))
     }
 
@@ -1629,7 +1648,10 @@ setMethod(
     # sam objects store the original sam() call in the call slot (>= 0.7-1);
     # in older versions, the call slot contained an internal lavaan() call
     # that cannot be re-evaluated
+    # (if sam() was called via do.call(sam, ...), call[[1]] is the function
+    # itself, not its name)
     if (!is.null(object@internal$sam.method) &&
+        !is.function(call[[1]]) &&
         !any(as.character(call[[1]]) == "sam")) {
       lav_msg_stop(gettext(
         "update() does not work for a sam object created by an older

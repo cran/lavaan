@@ -145,7 +145,7 @@ lav_model_h1_info_ed <- function(what = "expected",
   if (observed) {
     ml_family <- "ML"
   } else {
-    ml_family <- c("ML", "NTRLS", "catML", "IV")
+    ml_family <- c("ML", "NTRLS", "catML", "IV", "JS", "JSA", "MGM")
   }
 
   # 1. WLS.V (=A1) for GLS/WLS
@@ -180,11 +180,11 @@ lav_model_h1_info_ed <- function(what = "expected",
       }
     }
 
-  # 1b. DLS: for dls.GammaNT = "model", the weight matrix is a function of
+  # 1b. DLS: for dls_gamma_nt = "model", the weight matrix is a function of
   #     the model-implied moments and must be recomputed here (the @WLS.V
   #     slot only holds the plain inv(NACOV) fallback)
   } else if (lavmodel@estimator == "DLS") {
-    if (lavmodel@estimator.args$dls.GammaNT == "sample") {
+    if (lavmodel@estimator.args$dls_gamma_nt == "sample") {
       a1 <- lavsamplestats@WLS.V
     } else {
       a1 <- vector("list", length = lavsamplestats@ngroups)
@@ -193,7 +193,7 @@ lav_model_h1_info_ed <- function(what = "expected",
           m_cov         = lavimplied$cov[[g]],
           m_mean        = lavimplied$mean[[g]],
           nacov_g       = lavsamplestats@NACOV[[g]],
-          dls_a         = lavmodel@estimator.args$dls.a,
+          dls_a         = lavmodel@estimator.args$dls_a,
           x_idx         = lavsamplestats@x.idx[[g]],
           fixed_x       = lavmodel@fixed.x,
           conditional_x = lavmodel@conditional.x,
@@ -339,19 +339,24 @@ lav_model_h1_info_ed <- function(what = "expected",
             )
           }
         } else {
+          # note: the correlation= argument selects the reduced
+          # (correlation-metric) information (catML); the Delta-augmented ML
+          # mode (free ~*~ scales) lives in the FULL moment space
+          cor_reduced <- lavmodel@correlation &&
+            !lav_model_delta_free(lavmodel)
           if (structured) {
             a1[[g]] <- lav_mvn_info_expected(
               sigma_1       = lavimplied$cov[[g]],
               x_idx         = lavsamplestats@x.idx[[g]],
               meanstructure = lavmodel@meanstructure,
-              correlation   = lavmodel@correlation
+              correlation   = cor_reduced
             )
           } else {
             a1[[g]] <- lav_mvn_h1_info_expected(
               sample_cov_inv = lavsamplestats@icov[[g]],
               x_idx          = lavsamplestats@x.idx[[g]],
               meanstructure  = lavmodel@meanstructure,
-              correlation    = lavmodel@correlation
+              correlation    = cor_reduced
             )
           }
         }
@@ -639,7 +644,7 @@ lav_model_h1_info_firstorder <- function(lavobject = NULL,
       if (lavmodel@conditional.x && structured) {
       if (lavdata@missing %in% c("ml", "ml.x")) {
       lav_msg_stop(gettext("firstorder information matrix not available
-                                (yet) if conditional.x + fiml"))
+                                (yet) if conditional_x + fiml"))
     }
         res_sigma_w <- implied$res.cov[[(g - 1) * lavdata@nlevels + 1L]]
         res_int_w <- implied$res.int[[(g - 1) * lavdata@nlevels + 1L]]

@@ -174,6 +174,24 @@ lav_pt_ndat <- function(partable) {
           pstar_x <- pstar_x + nvar_x
         }
       }
+      # only the x-covariances that are actually in the parameter table
+      # are fixed to their sample values; x-covariances that are absent
+      # (eg the independence model when baseline.fixed.x.free.cov =
+      # FALSE) are constrained to zero, and hence remain (testable)
+      # sample statistics
+      if (nvar_x > 1L) {
+        x_cov_idx <- which(partable$block == b &
+          partable$op == "~~" &
+          partable$lhs %in% ov_names_x &
+          partable$rhs %in% ov_names_x &
+          partable$lhs != partable$rhs)
+        x_cov_pairs <- unique(paste(
+          pmin(partable$lhs[x_cov_idx], partable$rhs[x_cov_idx]),
+          pmax(partable$lhs[x_cov_idx], partable$rhs[x_cov_idx])
+        ))
+        n_absent <- nvar_x * (nvar_x - 1) / 2 - length(x_cov_pairs)
+        pstar_x <- pstar_x - n_absent
+      }
       ndat[b] <- ndat[b] - pstar_x
     }
 
@@ -184,6 +202,21 @@ lav_pt_ndat <- function(partable) {
                          partable$lhs %in% ov_cind &
                          partable$rhs %in% ov_cind &
                          partable$free == 0L)
+      # correlation structures: the indicator VARIANCE moments are
+      # already accounted for -- a FIXED ~*~ row subtracts them via the
+      # correlation correction below, a FREE ~*~ row (Delta-augmented ML)
+      # fits them -- so only the fixed indicator COVARIANCES remove a
+      # sample statistic here
+      if (correlation && !categorical && length(covar_idx) > 0L) {
+        scaled_ov <- partable$lhs[partable$op == "~*~" &
+                                  partable$block == b]
+        drop_idx <- which(partable$lhs[covar_idx] ==
+                          partable$rhs[covar_idx] &
+                          partable$lhs[covar_idx] %in% scaled_ov)
+        if (length(drop_idx) > 0L) {
+          covar_idx <- covar_idx[-drop_idx]
+        }
+      }
       ndat[b] <- ndat[b] - length(covar_idx)
     }
 
@@ -231,12 +264,23 @@ lav_pt_ndat <- function(partable) {
     }
 
     # correction for correlation not categorical: every variable that is
-    # standardized to unit variance (i.e. has a '~*~' scaling row) removes
-    # one sample statistic. For a 'partial' correlation structure this is a
-    # subset of the variables, so count the '~*~' rows rather than 'nvar'.
+    # standardized to unit variance (i.e. has a FIXED '~*~' scaling row)
+    # removes one sample statistic. For a 'partial' correlation structure
+    # this is a subset of the variables, so count the '~*~' rows rather
+    # than 'nvar'. FREE '~*~' rows (the Delta-augmented ML mode) are ordinary
+    # scale parameters in the full moment space: nothing is removed (the
+    # extra parameters are counted in npar instead; the df are the same).
     if (correlation && !categorical) {
-      n_cor <- sum(partable$op == "~*~" & partable$block == b)
-      ndat[b] <- ndat[b] - n_cor
+      cor_delta <- partable$op == "~*~" & partable$block == b &
+                   partable$free == 0L
+      if (!conditional_x && fixed_x) {
+        # the fixed.x correction above already removed the full x-block
+        # (including the x variances): do not subtract the scaling rows
+        # of the x variables a second time
+        ov_names_x <- lav_pt_vnames(partable, "ov.x", block = b)
+        cor_delta <- cor_delta & !(partable$lhs %in% ov_names_x)
+      }
+      ndat[b] <- ndat[b] - sum(cor_delta)
     }
 
     # correction for conditional.x not categorical

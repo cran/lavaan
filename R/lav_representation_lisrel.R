@@ -30,6 +30,12 @@ lav_lisrel <- function(lavpartable = NULL,
   composites <- any(lavpartable$op == "<~") && allow_composites
   # group_w_free <- any(lavpartable$lhs == "group" & lavpartable$op == "%")
 
+  # new in 0.7-3: component parameters of data-defined (":~") parameters;
+  # these free scalars are collected in a single "dp" vector attached to
+  # the first block
+  dp_names <- lavpartable$lhs[lavpartable$op == "dp"]
+  ndp <- length(dp_names)
+
   # gamma? only if conditional.x
   if (any(lavpartable$op %in% c("~", "<~") & lavpartable$exo == 1L) &&
     !composites) {
@@ -362,6 +368,16 @@ lav_lisrel <- function(lavpartable = NULL,
     tmp_row[idx] <- 0L
     tmp_col[idx] <- 0L
 
+    # new in 0.7-3: component parameters ("dp" rows) of data-defined
+    # (":~") parameters; note: these rows are 'global' (block = 0), but
+    # their (vector) matrix is attached to the first block
+    if (g == 1L && ndp > 0L) {
+      idx <- which(target$op == "dp")
+      tmp_mat[idx] <- "dp"
+      tmp_row[idx] <- match(target$lhs[idx], dp_names)
+      tmp_col[idx] <- 1L
+    }
+
     if (extra) {
       # mRows
       mm_rows <- list(
@@ -377,6 +393,7 @@ lav_lisrel <- function(lavpartable = NULL,
         cov.x = nexo,
         mean.x = nexo,
         gw = 1L,
+        dp = ndp,
         psi = nfac
       )
 
@@ -394,6 +411,7 @@ lav_lisrel <- function(lavpartable = NULL,
         cov.x = nexo,
         mean.x = 1L,
         gw = 1L,
+        dp = 1L,
         psi = nfac
       )
 
@@ -411,6 +429,7 @@ lav_lisrel <- function(lavpartable = NULL,
         cov.x = list(ov_names_x, ov_names_x),
         mean.x = list(ov_names_x, "intercepts"),
         gw = list("group", "weight"),
+        dp = list(dp_names, "dp"),
         psi = list(lv_names, lv_names)
       )
 
@@ -428,6 +447,7 @@ lav_lisrel <- function(lavpartable = NULL,
         cov.x = TRUE,
         mean.x = FALSE,
         gw = FALSE,
+        dp = FALSE,
         psi = TRUE
       )
 
@@ -457,6 +477,9 @@ lav_lisrel <- function(lavpartable = NULL,
       }
       if ("gw" %in% tmp_mat[idx_1]) {
         mm_names <- c(mm_names, "gw")
+      }
+      if (g == 1L && ndp > 0L) {
+        mm_names <- c(mm_names, "dp")
       }
       if ("cov.x" %in% tmp_mat[idx_1]) {
         mm_names <- c(mm_names, "cov.x")
@@ -1571,7 +1594,29 @@ lav_lisrel_residual_variances <- function(mlist = NULL,
                                           ov_y_dummy_lv_idx = NULL,
                                           ov_only = TRUE,
                                           tol = .Machine$double.eps,
-                                          debug = FALSE) {
+                                          debug = FALSE,
+                                          marginal = FALSE,
+                                          unit_target = FALSE) {
+  # continuous correlation structure + conditional.x: the unit-variance
+  # constraint applies to the MARGINAL (joint) variances, so the exogenous
+  # contribution GAMMA cov.x GAMMA' must be included when completing the
+  # residual variances: fold it into PSI, run the usual completion, and
+  # take it out again (the completion only modifies diagonal elements)
+  if (marginal && !is.null(mlist$gamma) && !is.null(mlist$cov.x) &&
+      ncol(mlist$gamma) > 0L) {
+    add <- mlist$gamma %*% mlist$cov.x %*% t(mlist$gamma)
+    mlist$psi <- mlist$psi + add
+    mlist <- lav_lisrel_residual_variances(
+      mlist = mlist, num_idx = num_idx,
+      ov_y_dummy_ov_idx = ov_y_dummy_ov_idx,
+      ov_y_dummy_lv_idx = ov_y_dummy_lv_idx,
+      ov_only = ov_only, tol = tol, debug = debug,
+      marginal = FALSE, unit_target = unit_target
+    )
+    mlist$psi <- mlist$psi - add
+    return(mlist)
+  }
+
   mm_beta <- mlist$beta
   mm_psi <- mlist$psi
   if (is.null(mlist$delta)) {
@@ -1589,15 +1634,29 @@ lav_lisrel_residual_variances <- function(mlist = NULL,
     }
   }
 
-  # if delta, the target may not be unity, but DELTA^(-2)
-  target_all <- 1 / (delta * delta) # often the unit vector
+  # if delta, the target may not be unity, but DELTA^(-2); in the
+  # Delta-augmented ML mode (unit_target = TRUE) the target IS unity:
+  # Sigma* = P is the correlation matrix and the FREE delta parameters
+  # carry the scales (Sigma_obs = Delta P Delta)
+  if (unit_target) {
+    target_all <- rep(1, length(delta))
+  } else {
+    target_all <- 1 / (delta * delta) # often the unit vector
+  }
   target_psi <- rep(1, nrow(mm_psi))
   if (length(ov_y_dummy_ov_idx) > 0L) {
     target_psi[ov_y_dummy_lv_idx] <- target_all[ov_y_dummy_ov_idx]
   }
 
   # phase 1: set (residual) variances in psi
-  if (!is.null(mm_beta) && length(ov_y_dummy_ov_idx) > 0L) {
+  if (is.null(mm_beta) && length(ov_y_dummy_ov_idx) > 0L) {
+    # no BETA matrix, but dummy-y variances in PSI (e.g. conditional.x
+    # path models, where the slopes live in GAMMA): with no regressions
+    # among the (dummy) lv's, the dummy-y variance simply equals its
+    # target value
+    y_idx <- ov_y_dummy_lv_idx
+    mm_psi[cbind(y_idx, y_idx)] <- target_psi[y_idx]
+  } else if (!is.null(mm_beta) && length(ov_y_dummy_ov_idx) > 0L) {
     abs_beta <- abs(mlist$beta)
     x_idx <- which(apply(abs_beta, 1L, sum) == 0)
     if (ov_only) {
@@ -3022,7 +3081,9 @@ lav_lisrel_dimplied_dx <- function(mlist           = NULL,
                                    num_idx         = integer(0L),
                                    th_idx          = integer(0L),
                                    group_w_free    = FALSE,
-                                   parameterization = "delta") {
+                                   parameterization = "delta",
+                                   ov_y_dummy_ov_idx = integer(0L),
+                                   ov_y_dummy_lv_idx = integer(0L)) {
 
   # model matrices in this block
   mnames <- names(mlist)
@@ -3519,6 +3580,76 @@ lav_lisrel_dimplied_dx <- function(mlist           = NULL,
                  coef_s * jac_diag_theta[c_s, , drop = FALSE]
   }
 
+  # delta parameterization (categorical / correlation): the completion
+  # (lav_lisrel_residual_variances) DERIVES the residual variances of the
+  # unit-variance variables -- PSI[y,y] for the dummy lv of an observed y
+  # with predictors, THETA[j,j] for the others -- so that diag(Sigma*) stays
+  # at its (constant) target. Up to this point jac_sigma treats these
+  # derived elements as constants. A derived THETA[j,j] only touches the
+  # diagonal row (j,j), which is dropped/zeroed below; but a derived
+  # PSI[y,y] also enters the OFF-diagonal rows (any covariance involving y
+  # or its descendants), so the implicit dependence must be added:
+  #   dSigma/dphi = J - J_d A^{-1} J[C, ]
+  # with J_d the Jacobian of vech(Sigma) wrt the derived elements, C the
+  # diagonal rows of the constrained variables and A = J_d[C, ] (the
+  # implicit function theorem applied to diag(Sigma)[C] = target). The
+  # constrained diagonal rows become exactly zero. The Delta-augmented ML
+  # delta columns are excluded (P does not depend on delta), as is the
+  # conditional.x + correlation case (marginal target, handled below).
+  if (parameterization == "delta" && (categorical || correlation) &&
+      !wmat_flag && !(correlation && conditional_x) &&
+      length(ov_y_dummy_ov_idx) > 0L) {
+    y_ov <- ov_y_dummy_ov_idx
+    y_lv <- ov_y_dummy_lv_idx
+    if (length(num_idx) > 0L) {
+      keep <- !(y_ov %in% num_idx)
+      y_ov <- y_ov[keep]
+      y_lv <- y_lv[keep]
+    }
+    # mirror the completion: only dummy y's WITH predictors get a
+    # derived psi; THETA[j,j] is derived for all non-num, non-dummy j
+    if (beta_flag) {
+      has_pred <- rowSums(abs(mlist$beta))[y_lv] != 0
+    } else {
+      has_pred <- rep(TRUE, length(y_lv))
+    }
+    d_psi_ov <- y_ov[has_pred]
+    d_psi_lv <- y_lv[has_pred]
+    cor_var <- seq_len(nvar)
+    if (length(num_idx) > 0L) {
+      cor_var <- cor_var[-num_idx]
+    }
+    d_the_ov <- cor_var[!cor_var %in% y_ov]
+    n_proj <- ncol(jac_sigma) - n_del
+    if (length(d_psi_lv) > 0L && n_proj > 0L) {
+      the_pos <- sigma_lut[cbind(d_the_ov, d_the_ov)]
+      j_d <- cbind(
+        m[r_s, d_psi_lv, drop = FALSE] * m[c_s, d_psi_lv, drop = FALSE],
+        1 * outer(seq_len(pstar), the_pos, `==`)
+      )
+      if (delta_flag) {
+        j_d <- j_d * delta_weight
+      }
+      d_ov <- c(d_psi_ov, d_the_ov)
+      c_pos <- sigma_lut[cbind(d_ov, d_ov)]
+      proj_cols <- seq_len(n_proj)
+      corr <- tryCatch(
+        solve(j_d[c_pos, , drop = FALSE],
+              jac_sigma[c_pos, proj_cols, drop = FALSE]),
+        error = function(e) NULL
+      )
+      if (!is.null(corr)) {
+        jac_sigma[, proj_cols] <- jac_sigma[, proj_cols] - j_d %*% corr
+      }
+    }
+  }
+
+  # row map from the full-vech layout to the final jac_sigma layout (set by
+  # the categorical/correlation reorderings below); the composite chain-rule
+  # block at the end of this function needs it to bring its own (full-vech)
+  # contribution into the same layout
+  sigma_row_map <- NULL
+
   # categorical: reorder
   if (categorical) {
     # reorder: first variances (of numeric), then covariances
@@ -3531,6 +3662,7 @@ lav_lisrel_dimplied_dx <- function(mlist           = NULL,
     )))[num_idx]
     cor_idx <- match(covd_idx, cov_idx)
 
+    sigma_row_map <- c(var_idx, cor_idx)
     jac_sigma <- rbind(
       jac_sigma[var_idx, , drop = FALSE],
       jac_sigma[cor_idx, , drop = FALSE]
@@ -3538,8 +3670,81 @@ lav_lisrel_dimplied_dx <- function(mlist           = NULL,
   }
 
   # correlation structure
+  jac_sigma_gamma <- NULL
   if (!categorical && correlation) {
-    if (length(num_idx) > 0L) {
+    if (n_del > 0L) {
+      # Delta-augmented ML mode (FREE ~*~ scaling parameters): keep the FULL
+      # vech layout. The unit-diagonal completion makes diag(Sigma*)
+      # constant, so the completion chain rule reduces to ZEROING the
+      # diagonal rows of all non-delta columns (the delta columns keep
+      # their standard entries: dSigma_obs[k,k]/ddelta_k = 2 delta_k).
+      # The num_idx variables keep a genuinely free variance (partial
+      # correlation structure), so their diagonal rows stay.
+      diag_pos <- lav_mat_diagh_idx(nvar)
+      diag_var <- seq_len(nvar)
+      if (length(num_idx) > 0L) {
+        diag_pos <- diag_pos[-num_idx]
+        diag_var <- diag_var[-num_idx]
+      }
+      n_nondelta <- ncol(jac_sigma) - n_del
+      if (n_nondelta > 0L && length(diag_pos) > 0L) {
+        jac_sigma[diag_pos, seq_len(n_nondelta)] <- 0
+      }
+      # conditional.x: the completion targets unit MARGINAL variances,
+      #   Sigma_res[j,j] = delta_j^2 * (1 - (Pz Rxx Pz')_jj),
+      # with Pz = Lambda (I-B)^-1 Gamma the (unscaled) slopes and Rxx
+      # the (fixed) x covariance -- so the diagonal rows are NOT
+      # constant: they pick up a chain term through the slopes for the
+      # lambda, beta and gamma columns (psi/theta stay zero; the delta
+      # columns keep their standard entries since (1 - ...) does not
+      # depend on delta)
+      if (conditional_x && !is.null(mlist$gamma) &&
+          ncol(mlist$gamma) > 0L && length(diag_pos) > 0L) {
+        pz <- m %*% mlist$gamma                      # nvar x nexo
+        rxx <- mlist$cov.x
+        q_mat <- 2 * (pz %*% rxx)                    # nvar x nexo
+        gamma_ib_s <- if (beta_flag) {
+          a_1 %*% mlist$gamma
+        } else {
+          mlist$gamma
+        }                                            # nfac x nexo
+        qg <- q_mat %*% t(gamma_ib_s)                # nvar x nfac
+        d2 <- delta[diag_var]^2
+        # lambda[i,l] columns: -delta_j^2 * I(j==i) * QG[j, l]
+        if (n_lam > 0L) {
+          rc <- vec2rc(m_lambda_idx, nvar)
+          for (c2 in seq_len(n_lam)) {
+            j_hit <- which(diag_var == rc[c2, 1L])
+            if (length(j_hit) > 0L) {
+              jac_sigma[diag_pos[j_hit], c2] <-
+                -d2[j_hit] * qg[diag_var[j_hit], rc[c2, 2L]]
+            }
+          }
+        }
+        # beta[i,l] columns: -delta_j^2 * M[j,i] * QG[j, l]
+        if (n_bet > 0L) {
+          rc <- vec2rc(m_beta_idx, nfac)
+          col0 <- n_lam + n_wmat
+          for (c2 in seq_len(n_bet)) {
+            jac_sigma[diag_pos, col0 + c2] <-
+              -d2 * m[diag_var, rc[c2, 1L]] * qg[diag_var, rc[c2, 2L]]
+          }
+        }
+        # gamma[i,k] columns: -delta_j^2 * M[j,i] * q[j,k]; gamma is not
+        # part of the jac_sigma column blocks, so store separately (the
+        # final assembly inserts these at the gamma positions)
+        if (length(m_gamma_idx) > 0L) {
+          n_gam_s <- length(m_gamma_idx)
+          jac_sigma_gamma <- matrix(0, pstar, n_gam_s)
+          rc <- vec2rc(m_gamma_idx, nfac)
+          for (c2 in seq_len(n_gam_s)) {
+            jac_sigma_gamma[diag_pos, c2] <-
+              -d2 * m[diag_var, rc[c2, 1L]] * q_mat[diag_var, rc[c2, 2L]]
+          }
+        }
+      }
+      # sigma_row_map stays NULL: full layout
+    } else if (length(num_idx) > 0L) {
       # partial correlation structure: keep the (free) variances of the
       # non-correlation variables (num_idx), drop only the correlation
       # variables' diagonal -- mirror the categorical layout (variances of
@@ -3548,12 +3753,14 @@ lav_lisrel_dimplied_dx <- function(mlist           = NULL,
       covd_idx <- lav_mat_vech_idx(nvar, diagonal = FALSE)
       var_idx <- which(is.na(match(cov_idx, covd_idx)))[num_idx]
       offd_idx <- match(covd_idx, cov_idx)
+      sigma_row_map <- c(var_idx, offd_idx)
       jac_sigma <- rbind(
         jac_sigma[var_idx, , drop = FALSE],
         jac_sigma[offd_idx, , drop = FALSE]
       )
     } else {
       rm_idx <- lav_mat_diagh_idx(nvar)
+      sigma_row_map <- seq_len(pstar)[-rm_idx]
       jac_sigma <- jac_sigma[-rm_idx, , drop = FALSE]
     }
   }
@@ -3652,6 +3859,40 @@ lav_lisrel_dimplied_dx <- function(mlist           = NULL,
           jac_beta[mu_slots + k_v[c2], col + c2 - 1L] <- m[, i_v[c2]]
         }
       }
+
+      # Delta-augmented ML correlation mode (continuous conditional.x with
+      # FREE ~*~ scales): the implied slopes are Pi = Delta * Pz with
+      # Pz = Lambda (I-B)^-1 Gamma, and the implied intercepts are
+      # res.int = Delta * mu* with mu* = nu + Lambda (I-B)^-1 alpha
+      # (ALL mean-side parameters live in the standardized metric) --
+      # so (a) both the mu and pi rows of all columns so far pick up
+      # the factor delta_r, and (b) delta columns are appended:
+      # dpi[r,k]/ddelta_r = Pz[r,k] and dmu[r]/ddelta_r = mu*_r
+      if (!categorical && correlation && delta_flag && n_del > 0L) {
+        beta_rows_var <- rep(seq_len(nvar), each = nexo_g + 1L)
+        jac_beta <- jac_beta * delta[beta_rows_var]
+        jac_beta_delta <- matrix(0, n_beta_rows, n_del)
+        nu_vec_b <- if (!is.null(mlist$nu)) {
+          as.numeric(mlist$nu)
+        } else {
+          rep(0, nvar)
+        }
+        mu_star <- nu_vec_b + as.numeric(mlist$lambda %*% a)
+        pz_b <- if (nexo_g > 0L) {
+          m %*% mlist$gamma # nvar x nexo (unscaled)
+        } else {
+          matrix(0, nvar, 0L)
+        }
+        for (c2 in seq_len(n_del)) {
+          jd <- m_delta_idx[c2]
+          jac_beta_delta[mu_slots[jd], c2] <- mu_star[jd]
+          if (nexo_g > 0L) {
+            jac_beta_delta[mu_slots[jd] + seq_len(nexo_g), c2] <-
+              pz_b[jd, ]
+          }
+        }
+        jac_beta <- cbind(jac_beta, jac_beta_delta)
+      }
     } else if (meanstructure) {
       # precompute: IB.inv * alpha
       if (beta_flag) {
@@ -3698,6 +3939,19 @@ lav_lisrel_dimplied_dx <- function(mlist           = NULL,
       # alpha[k]:  dmu = M[,k]
       if (n_alp > 0L) {
         jac_mean[, col:(col + n_alp - 1L)] <- m[, m_alpha_idx, drop = FALSE]
+      }
+
+      # Delta-augmented ML correlation mode (FREE ~*~ scales): the mean
+      # parameters live in the STANDARDIZED metric and the implied mean
+      # is Mu = Delta mu* with mu* = nu + Lambda (I-B)^-1 alpha. All
+      # columns so far pick up the row factor delta_r, and delta columns
+      # are appended: dmu_r / ddelta_r = mu*_r.
+      if (correlation && delta_flag && n_del > 0L) {
+        mu_star <- as.numeric(mlist$nu) + as.numeric(m %*% mlist$alpha)
+        jac_mean <- jac_mean * delta
+        jm_delta <- matrix(0, nvar, n_del)
+        jm_delta[cbind(m_delta_idx, seq_len(n_del))] <- mu_star[m_delta_idx]
+        jac_mean <- cbind(jac_mean, jm_delta)
       }
     } # meanstructure
 
@@ -3888,16 +4142,33 @@ lav_lisrel_dimplied_dx <- function(mlist           = NULL,
   }
   out[, el_idx_sigma] <- jac_sigma
 
+  # Delta-augmented ML + conditional.x: the marginal-completion chain gives
+  # the res.cov diagonal rows entries at the GAMMA columns (not part of
+  # the jac_sigma column blocks)
+  if (!is.null(jac_sigma_gamma) && length(x_gamma_idx) > 0L) {
+    out[, x_gamma_idx] <- jac_sigma_gamma
+  }
+
   # meanstructure / conditional.x
   if (!categorical && conditional_x && !is.null(jac_beta)) {
     el_idx_beta <- c(x_nu_idx, x_lambda_idx, x_beta_idx, x_alpha_idx,
                      x_gamma_idx)
+    if (correlation && delta_flag && n_del > 0L &&
+        ncol(jac_beta) == length(el_idx_beta) + n_del) {
+      # the delta columns appended in the Delta-augmented mode
+      el_idx_beta <- c(el_idx_beta, x_delta_idx)
+    }
     outm <- matrix(0, nrow = nrow(jac_beta), ncol = nx_free)
     outm[, el_idx_beta] <- jac_beta
     out <- rbind(outm, out)
   } else if (!categorical && meanstructure) {
     # right order
     el_idx <- c(x_nu_idx, x_lambda_idx, x_beta_idx, x_alpha_idx)
+    if (correlation && delta_flag && n_del > 0L &&
+        ncol(jac_mean) == length(el_idx) + n_del) {
+      # the delta columns appended in the Delta-augmented mode
+      el_idx <- c(el_idx, x_delta_idx)
+    }
     outm <- matrix(0, nrow = nrow(jac_mean), ncol = nx_free)
     outm[, el_idx] <- jac_mean
     out <- rbind(outm, out)
@@ -4036,14 +4307,38 @@ lav_lisrel_dimplied_dx <- function(mlist           = NULL,
 
     sigma_chain <- m_psi %*% j_psi
 
-    if (!categorical && meanstructure) {
-      sigma_row_offset <- nvar
-    } else if (categorical && !is.null(jac_th)) {
-      sigma_row_offset <- nth_full
-    } else {
-      sigma_row_offset <- 0L
+    # delta scaling: the observed-scale rows are Sigma_obs = D Sigma* D,
+    # so the psi* chain picks up the same delta[r]*delta[s] weights as the
+    # direct jac_sigma blocks above
+    if (delta_flag) {
+      sigma_chain <- sigma_chain * delta_weight
     }
-    sig_rows <- sigma_row_offset + seq_len(nrow(jac_sigma))
+
+    # Delta-augmented ML mode (FREE ~*~ scales, full vech layout): the
+    # unit-diagonal completion makes diag(Sigma*) constant, so the
+    # composite chain must not reintroduce diagonal-row entries for the
+    # non-delta columns (the num_idx variables keep a free variance)
+    if (!categorical && correlation && n_del > 0L) {
+      diag_pos_c <- lav_mat_diagh_idx(nvar)
+      if (length(num_idx) > 0L) {
+        diag_pos_c <- diag_pos_c[-num_idx]
+      }
+      nondelta_cols <- setdiff(seq_len(ncol(sigma_chain)), x_delta_idx)
+      if (length(diag_pos_c) > 0L && length(nondelta_cols) > 0L) {
+        sigma_chain[diag_pos_c, nondelta_cols] <- 0
+      }
+    }
+
+    # categorical / correlation layouts subset and reorder the sigma rows;
+    # bring the (full-vech) chain term into the same layout
+    if (!is.null(sigma_row_map)) {
+      sigma_chain <- sigma_chain[sigma_row_map, , drop = FALSE]
+    }
+
+    # the sigma block always sits at the bottom of 'out' at this point
+    # (mean/th and pi rows, if any, are on top; the gw row is prepended
+    # later), so index it from the end -- robust for every row layout
+    sig_rows <- nrow(out) - nrow(sigma_chain) + seq_len(nrow(sigma_chain))
     out[sig_rows, ] <- out[sig_rows, , drop = FALSE] + sigma_chain
 
     # dMu/dalpha*[k] for k in clv.idx: column M[, k]
@@ -4051,6 +4346,16 @@ lav_lisrel_dimplied_dx <- function(mlist           = NULL,
       j_alpha  <- j_lvc[n_lvc + seq_len(n_lvc), , drop = FALSE]
       mu_chain <- m[, clv_idx, drop = FALSE] %*% j_alpha
       out[seq_len(nvar), ] <- out[seq_len(nvar), , drop = FALSE] + mu_chain
+    } else if (meanstructure && categorical && nth_full > 0L) {
+      # categorical: the implied means enter the TH rows as
+      #   TH[t] = Delta*_v(t) * (tau_t - mu_v(t)),  mu = nu + M alpha,
+      # so the derived alpha*[clv] adds the chain term
+      #   d TH[t] / dphi += -Delta*_v(t) * M[v(t), k] * dalpha*[k] / dphi
+      j_alpha  <- j_lvc[n_lvc + seq_len(n_lvc), , drop = FALSE]
+      th_chain <- -(delta_star *
+                    (m[v_slot, clv_idx, drop = FALSE] %*% j_alpha))
+      out[seq_len(nth_full), ] <- out[seq_len(nth_full), , drop = FALSE] +
+                                  th_chain
     }
   }
 

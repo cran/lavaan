@@ -230,11 +230,14 @@ lav_options_default <- function() {
   elm("parameterization", "default", c(
     "default", "mml", "delta", "theta"))
   elm("auto.fix.first", FALSE, bl = TRUE)
-  # if > 0 (and auto.fix.first = TRUE), switch to another marker if the first
-  # indicator is a poor item; the value is the threshold below which a marker
+  # if > 0 (and auto.fix.first = TRUE), check whether the first indicator is
+  # a poor marker item; the value is the threshold below which a marker
   # indicator is considered 'poor' (in absolute value of its corrected
-  # item-total correlation)
+  # item-total correlation); a value of 0 disables the check
   elm("bad.marker.crit", 0.1, nm = "[0, 1]")
+  # what to do when a poor marker is detected: warn only (FALSE, the
+  # default), or switch to a better marker item (TRUE)
+  elm("bad.marker.switch", FALSE, bl = TRUE)
   elm("auto.fix.single", FALSE, bl = TRUE)
   elm("auto.var", FALSE, bl = TRUE)
   elm("auto.cov.lv.x", FALSE, bl = TRUE)
@@ -290,6 +293,9 @@ lav_options_default <- function() {
   elm(c("rotation.args", "order_lv_by"), "index",
       chr = c("sumofsquares", "index", "none"))
   elm(c("rotation.args", "gpa_tol"), 1e-05, nm = "]0, 0.01]")
+  elm(c("rotation.args", "gpa_algorithm"), "bb",
+      chr = c("legacy", "bb", "cayley"))
+  elm(c("rotation.args", "gpa_fwindow"), 0L, nm = "[0, 100000]")
   elm(c("rotation.args", "tol"), 1e-08, nm = "]0, 0.01]")
   elm(c("rotation.args", "warn"), FALSE, bl = TRUE)
   elm(c("rotation.args", "verbose"), FALSE, bl = TRUE)
@@ -304,6 +310,13 @@ lav_options_default <- function() {
 
   # full data
   elm("std.ov", FALSE, bl = TRUE)
+  # internal rescaling of badly scaled variables (new in 0.7-2):
+  # "auto" (default) rescales internally -- and maps the solution back
+  # to the original metric exactly -- when the observed standard
+  # deviations are very heterogeneous or extreme; TRUE forces it,
+  # FALSE/"none" disables it
+  elm("rescale.data", "auto", chr = c(auto = "auto", none = "none"),
+      bl = TRUE)
   elm("missing", "default", chr = c(
     default = "default", ml = "ml", direct = "ml",
     ml.x = "ml.x", direct.x = "ml.x", fiml.x = "ml.x", fiml = "ml",
@@ -424,6 +437,20 @@ lav_options_default <- function() {
       chr = c(default = "first.order", first.order = "first.order"))
   elm("h1.information.meat", "default", chr = c(
     "default", "structured", "unstructured"))
+  # small-sample (leverage) correction of the first-order (casewise)
+  # sandwich meat: "HC0" (no correction; the classic behavior), "HC1"
+  # (a global n/(n - p) degrees-of-freedom factor), "HC2" and "HC3"
+  # (equation-wise leverage adjustment of the casewise influence rows of
+  # the regression coefficients; see lav_vcov_hc.R) (new in 0.7-3)
+  elm("information.meat.hc", "HC0", chr = c(
+    hc0 = "HC0", hc1 = "HC1", hc2 = "HC2", hc3 = "HC3"))
+  # information for the bread (E.inv) of the robust/sandwich vcov ONLY,
+  # keeping the meat (Delta, WLS.V, Gamma) based on information[1];
+  # "default" = information[1] (i.e., no change), EXCEPT for single-level
+  # categorical (D)WLS/ULS with se = "robust.sem", where "default" resolves
+  # to "observed" (see lav_options.R) (new in 0.7-2)
+  elm("information.bread", "default", chr = c(
+    "default", "expected", "observed"))
 
   # information for 'Omega' (yuan-benter test only)
   # ("first.order" is what omega.information becomes when information[2] is
@@ -624,7 +651,8 @@ lavOptions <- function(x = NULL, default = NULL, mimic = "lavaan") { # nolint
       not_ok <- which(!x %in% names(lavoptions))
       if (length(not_ok) > 0L) {
         lav_msg_warn(gettextf(
-          "option(s) %s not available", lav_msg_view(x[not_ok]))
+          "option(s) %s not available",
+          lav_msg_view(lav_msg_optnames(x[not_ok])))
         )
         x <- x[-not_ok]
       }

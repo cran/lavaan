@@ -39,8 +39,8 @@ lav_sam_struc_object <- function(object) {
 #
 # by construction, M %*% LAMBDA = I (the identity matrix)
 lav_sam_mapping_mat <- function(mm_lambda = NULL, mm_theta = NULL,
-                                   s = NULL, s_inv = NULL,
-                                   method = "ML") {
+                                s = NULL, s_inv = NULL,
+                                method = "ML") {
 
   method <- toupper(method)
 
@@ -300,11 +300,151 @@ lav_sam_tmat <- function(mm_lambda = NULL,
 }
 
 
+# Gated, bootstrap-debiased truncation floor for the lambda corrections --
+# the shared core behind lav_sam_veta1_floor_debias() (first order, see
+# lav_sam_veta()) and lav_sam_veta2_floor_debias() (second order, see
+# lav_sam_veta2()).
+#
+# 'score' holds the casewise contributions whose (n-divisor) covariance is
+# the left-hand side of the pencil: the Bartlett factor scores
+# f_i = M (y_i - ybar) for the first order (Var(f) = MSM), and the
+# second-order products fs2_i (kept columns) for the second order
+# (Var(fs2) = var_fs2); 'err' is the right-hand side of the pencil (MTM
+# resp. var.error), and lambda its smallest generalized root.
+#
+# The sample lambda is downward-biased -- mildly in well-separated
+# settings, severely when the bottom of the spectrum is clustered (highly
+# correlated factors, weak reliability, many product terms). The
+# historical rules truncate with floors (1/(n-1) resp. p2/(n-1)) that
+# vanish with n, so in difficult settings the accuracy of the structural
+# estimates can deteriorate with increasing n. This rule is designed to
+# be a strict no-op whenever the sample is comfortably away from the
+# boundary, and to repair the difficult cases:
+#
+# 1. GATE: six deterministic interleaved half-samples give a cheap noise
+#    estimate se(lambda) = sd(lambda_half)/sqrt(2). If
+#        lambda - 1 >= max(2 * se(lambda), floor_default)
+#    the sample margin is comfortably positive: return NULL, and the
+#    caller applies the historical rule -- which then performs the full
+#    correction, bit-for-bit identical to the historical behavior.
+# 2. Otherwise (the danger zone), estimate the bias and the sampling
+#    noise of lambda by a casewise bootstrap of the score rows (B = 200
+#    resamples; a fixed internal seed makes the resampling plan
+#    deterministic, and the user's .Random.seed is saved and restored):
+#        bias = max(0, mean(lambda_boot) - lambda)
+#        se_b = sd(lambda_boot)
+#    and return the floor
+#        max(min(lambda - 1 + bias, lambda - 1 + 3 * se_b),
+#            2 * se_b, floor_default)
+#    i.e. the debiased margin, capped at three standard errors above the
+#    sample margin, and never below (twice) the noise level of lambda nor
+#    below the historical floor. The caller truncates iff
+#    lambda < 1 + floor, with lambda_star = max(0, lambda - floor).
+#
+# Return value: a numeric floor (danger zone only), or NULL. NULL covers
+# both the open gate and any ineligible/degenerate situation (no usable
+# scores, n < 4 * ncol(score), failed sub-sample roots); on NULL the
+# caller falls back to the historical rule, which in the open-gate case
+# applies the full correction (the gate implies lambda >= 1 + cutoff -
+# 1), so the result is bit-for-bit the historical behavior.
+lav_sam_lambda_floor_debias <- function(score = NULL, err = NULL,
+                                        lambda = NULL, n = NULL,
+                                        floor_default = NULL) {
+  if (is.null(score) || nrow(score) != n || anyNA(score) ||
+      n < 4L * ncol(score) || !is.finite(lambda)) {
+    return(NULL) # unusable: historical rule
+  }
+  idx <- seq_len(n)
+  mod2 <- idx %% 2L
+  mod4 <- idx %% 4L
+  half_list <- list(
+    which(mod2 == 1L), which(mod2 == 0L),
+    which(mod4 <= 1L), which(mod4 >= 2L),
+    which(mod4 == 0L | mod4 == 3L), which(mod4 == 1L | mod4 == 2L)
+  )
+  lambda_sub <- function(ii) {
+    nh <- length(ii)
+    vh <- var(score[ii, , drop = FALSE]) * (nh - 1) / nh
+    out <- try(lav_mat_sym_diff_smallest_root(vh, err), silent = TRUE)
+    if (inherits(out, "try-error")) {
+      return(as.numeric(NA))
+    }
+    out
+  }
+  lambda_half <- vapply(half_list, lambda_sub, numeric(1L))
+  lambda_half <- lambda_half[is.finite(lambda_half)]
+  if (length(lambda_half) < 4L) {
+    return(NULL) # degenerate: historical rule
+  }
+  se_half <- stats::sd(lambda_half) / sqrt(2)
+
+  # the gate: comfortably positive sample margin -> historical behavior
+  if (lambda - 1 >= max(2 * se_half, floor_default)) {
+    return(NULL)
+  }
+
+  # danger zone: casewise bootstrap for bias and noise of lambda
+  # (B = 200: with fewer resamples, the Monte Carlo error of se_boot -- and
+  # hence of the floor, which is a deterministic but arbitrary function of
+  # the internal seed -- is not negligible: with B = 40, lambda_star varied
+  # by about +/- 0.1 across seeds in small samples; the cost remains
+  # negligible, and the floor is frozen in the numerical jacobians)
+  b_reps <- 200L
+  seed_old <- NULL
+  if (exists(".Random.seed", envir = globalenv())) {
+    seed_old <- get(".Random.seed", envir = globalenv())
+  }
+  set.seed(272727L)
+  lambda_boot <- vapply(seq_len(b_reps), function(b) {
+    lambda_sub(sample.int(n, n, replace = TRUE))
+  }, numeric(1L))
+  if (!is.null(seed_old)) {
+    assign(".Random.seed", seed_old, envir = globalenv())
+  }
+  lambda_boot <- lambda_boot[is.finite(lambda_boot)]
+  if (length(lambda_boot) < b_reps / 2) {
+    return(NULL) # degenerate: historical rule
+  }
+  bias_hat <- max(0, mean(lambda_boot) - lambda)
+  se_boot <- stats::sd(lambda_boot)
+  margin <- min(lambda - 1 + bias_hat, lambda - 1 + 3 * se_boot)
+  out <- max(margin, 2 * se_boot, floor_default)
+  # branch bookkeeping for the SE machinery: when the lambda-tracking
+  # margin binds, lambda_star = lambda - floor is locally constant in
+  # lambda (kappa = 0); when a lambda-independent guard binds (2*se_boot
+  # or floor_default), lambda_star tracks lambda one-for-one (kappa = 1)
+  attr(out, "kappa") <- if (margin >= max(2 * se_boot, floor_default)) {
+    0
+  } else {
+    1
+  }
+  out
+}
+
+# First-order wrapper: Bartlett factor scores f_i = M (y_i - ybar), so
+# that Var(f) equals MSM = M S M' (the per-subsample re-centering of
+# var() makes the global centering immaterial). The caller only passes y
+# in the supported setting (single-level, continuous, complete data, no
+# conditional.x, no dummy/higher-order lvs); everything else -> NULL ->
+# historical rule (see lav_sam_lambda_floor_debias() for the design).
+lav_sam_veta1_floor_debias <- function(y = NULL, m = NULL, mtm = NULL,
+                                       lambda = NULL, n = NULL) {
+  if (is.null(y) || nrow(y) != n || anyNA(y)) {
+    return(NULL) # unusable: historical rule
+  }
+  yc <- t(t(y) - colMeans(y))
+  lav_sam_lambda_floor_debias(
+    score = yc %*% t(m), err = mtm, lambda = lambda, n = n,
+    floor_default = 1 / (n - 1)
+  )
+}
+
 # compute VETA
-# - if alpha.correction == 0     -> same as local SAM (or MOC)
-# - if alpha.correction == (N-1) -> same as FSR+Bartlett
+# - if alpha_correction == 0     -> same as local SAM (or MOC)
+# - if alpha_correction == (N-1) -> same as FSR+Bartlett
 lav_sam_veta <- function(m = NULL, s = NULL, mm_theta = NULL,
                          alpha_correction = 0L, lambda_correction = TRUE,
+                         lambda_floor = "default", y = NULL,
                          n = 20L, dummy_lv_idx = integer(0L), extra = FALSE) {
 
   # catch empty rows in M (higher-order?)
@@ -325,7 +465,7 @@ lav_sam_veta <- function(m = NULL, s = NULL, mm_theta = NULL,
   # MTM natively, by regressing out its null space (which includes the
   # rows/columns of any dummy lvs, and any empty theta elements)
   if (all(abs(mtm) < sqrt(.Machine$double.eps))) {
-    # all zero? certainly no need for alpha or lambda.correction
+    # all zero? certainly no need for alpha or lambda_correction
     alpha_correction <- 0L
     lambda_correction <- FALSE
   }
@@ -338,7 +478,17 @@ lav_sam_veta <- function(m = NULL, s = NULL, mm_theta = NULL,
   }
 
   lambda <- lambda_star <- +Inf
-  if (lambda_correction) {
+  lambda_kappa <- 0
+  lambda_w <- NULL
+  lambda_floor_used <- as.numeric(NA)
+  if (lambda_correction && is.list(lambda_floor)) {
+    # internal (SE machinery only): frozen effective multiplier -- the
+    # numeric-jacobian channels re-run this function at perturbed inputs,
+    # and a kappa = 0 truncation (lambda-tracking debias margin) must keep
+    # lambda_star fixed at its at-the-estimates value there
+    lambda_star <- lambda_floor[["star"]]
+    veta <- msm - lambda_star * mtm
+  } else if (lambda_correction) {
     # use Fuller (1987) approach to ensure VETA is positive
     lambda <- try(lav_mat_sym_diff_smallest_root(msm, mtm),
       silent = TRUE
@@ -347,12 +497,69 @@ lav_sam_veta <- function(m = NULL, s = NULL, mm_theta = NULL,
       lav_msg_warn(gettext("failed to compute lambda"))
       veta <- msm - mtm # and hope for the best
     } else {
-      cutoff <- 1 + 1 / (n - 1)
-      if (lambda < cutoff) {
-        lambda_star <- lambda - 1 / (n - 1)
-        veta <- msm - lambda_star * mtm
+      # determine the truncation floor:
+      #   NULL     -> historical rule (cutoff 1 + 1/(n-1), floor 1/(n-1))
+      #   a number -> coherent rule: truncate iff lambda < 1 + floor
+      floor_1 <- NULL
+      kappa_1 <- 1 # a fixed (numeric) floor: lambda_star tracks lambda
+      if (identical(lambda_floor, "debias") &&
+          length(empty_idx) == 0L && length(dummy_lv_idx) == 0L) {
+        # gated bootstrap-debiased floor; NULL when the sample margin is
+        # comfortably positive (then lambda >= 1 + 1/(n-1) by the gate
+        # construction, and the historical rule below applies the full
+        # correction: bit-for-bit the historical behavior) or when the
+        # setting is ineligible/degenerate (-> historical rule as well)
+        floor_1 <- lav_sam_veta1_floor_debias(
+          y = y, m = m, mtm = mtm, lambda = lambda, n = n
+        )
+        if (!is.null(floor_1) && !is.null(attr(floor_1, "kappa"))) {
+          kappa_1 <- attr(floor_1, "kappa")
+        }
+      } else if (is.numeric(lambda_floor)) {
+        floor_1 <- lambda_floor
+      }
+      if (!is.null(floor_1)) {
+        lambda_floor_used <- as.numeric(floor_1)
+        if (lambda < 1 + floor_1) {
+          lambda_star <- max(0, lambda - floor_1)
+          veta <- msm - lambda_star * mtm
+          # clamped at zero -> VETA = MSM exactly, no lambda term left
+          lambda_kappa <- if (lambda_star > 0) kappa_1 else 0
+        } else {
+          veta <- msm - mtm
+        }
       } else {
-        veta <- msm - mtm
+        # historical rule
+        lambda_floor_used <- 1 / (n - 1)
+        cutoff <- 1 + 1 / (n - 1)
+        if (lambda < cutoff) {
+          lambda_star <- lambda - 1 / (n - 1)
+          veta <- msm - lambda_star * mtm
+          lambda_kappa <- 1 # fixed floor, no clamp: always tracks lambda
+        } else {
+          veta <- msm - mtm
+        }
+      }
+      # eigenvector for the SE machinery: when the truncation binds with
+      # lambda_star tracking lambda (kappa = 1), the jacobian of
+      # vech(VETA) w.r.t. vech(S) carries the extra rank-1 term
+      # -vech(MTM) . (d lambda / d vech(S))' with
+      # d lambda = t(w) dS w, w = t(M) v (v the smallest-root pencil
+      # eigenvector, normalized t(v) MTM v = 1)
+      if (extra && lambda_kappa == 1) {
+        # recompute of the same pencil: suppress its (duplicate) warnings
+        lam_v <- try(suppressWarnings(
+                       lav_mat_sym_diff_smallest_root(msm, mtm,
+                                                      vector = TRUE)),
+                     silent = TRUE)
+        vv <- attr(lam_v, "v")
+        if (!inherits(lam_v, "try-error") && !is.null(vv) &&
+            all(is.finite(vv))) {
+          lambda_w <- drop(t(m) %*% vv)
+        }
+        # no usable direction -> lambda_w stays NULL and the analytic
+        # rank-1 term is simply skipped (old, conservative behavior);
+        # kappa is kept, so the frozen re-runs still track lambda
       }
     }
   } else {
@@ -376,9 +583,14 @@ lav_sam_veta <- function(m = NULL, s = NULL, mm_theta = NULL,
   if (extra) {
     attr(veta, "lambda") <- lambda
     attr(veta, "alpha") <- alpha
-    attr(veta, "lambda.star") <- lambda_star
+    attr(veta, "lambda_star") <- lambda_star
     attr(veta, "MSM") <- msm
     attr(veta, "MTM") <- mtm
+    # SE machinery (see lav_sam_jacb_lambda1_g() and the frozen-floor
+    # re-runs in the numeric jacobian channels)
+    attr(veta, "lambda_kappa") <- lambda_kappa
+    attr(veta, "lambda_w") <- lambda_w
+    attr(veta, "lambda_floor_used") <- lambda_floor_used
   }
 
   veta
@@ -389,6 +601,111 @@ lav_sam_eeta <- function(m = NULL, ybar = NULL, mm_nu = NULL) {
   m %*% (ybar - mm_nu)
 }
 
+# Per-missing-pattern Bartlett factor scores and their measurement-error
+# covariances, for the lv-interaction (casewise) machinery under
+# missing = "ml"/"ml.x".
+#
+# For each missing pattern p (observed variables o), the pattern-specific
+# mapping matrix M_p is built from the observed sub-matrices (Lambda_o,
+# Theta_o), so that M_p Lambda_o = I and hence E(f_i | eta_i) = eta_i for
+# every scoreable pattern; the measurement-error covariance of the scores,
+# Var(f_i | eta_i) = M_p Theta_o M_p' =: B_p, now varies over the patterns.
+# The second-order (VETA2/Gamma) machinery aggregates over the patterns; see
+# lav_sam_veta2() for the exact aggregation (B.bar / Q / D).
+#
+# A pattern is 'scoreable' if every factor keeps at least one observed
+# indicator (no all-zero columns in Lambda_o), Lambda_o has full column rank,
+# and the mapping matrix could be constructed with no all-zero rows. Cases in
+# unscoreable patterns get ok = FALSE and are excluded from the casewise
+# machinery -- their information still enters the first-order moments through
+# the EM (h1) statistics.
+#
+# y: raw data (rows = cases, columns = ov in model order), with NAs
+# mm_lambda/mm_theta/mm_nu: measurement matrices WITHOUT the lv-interaction
+#   columns (and in the unstandardized metric; any std.lv rescaling is
+#   applied by the caller, to scores and B_p alike)
+# s: covariance matrix of the ov (EM/h1 based; only used for method = "GLS")
+# mp: optional precomputed missing-pattern structure (lav_data_mi_patterns(y))
+#
+# Returns list(fs = n x nfac score matrix (NA rows where ok = FALSE),
+#              ok = logical(n), pat_of_case = integer(n) index into bp,
+#              bp = list of B_p over the scoreable patterns,
+#              wp = pattern proportions n_p / sum(n_p) over scoreable cases)
+lav_sam_fs_missing <- function(y = NULL, mm_lambda = NULL, mm_theta = NULL,
+                               mm_nu = NULL, s = NULL, method = "ML",
+                               mp = NULL) {
+  n <- nrow(y)
+  nfac <- ncol(mm_lambda)
+  if (is.null(mp)) {
+    mp <- lav_data_mi_patterns(y)
+  }
+  fs <- matrix(as.numeric(NA), nrow = n, ncol = nfac)
+  ok <- rep(FALSE, n)
+  pat_of_case <- rep(NA_integer_, n)
+  bp <- list()
+  wp_n <- integer(0L)
+  nu <- drop(mm_nu)
+  for (p in seq_len(mp$npatterns)) {
+    obs <- mp$pat[p, ]
+    lam_o <- mm_lambda[obs, , drop = FALSE]
+    # each factor needs at least one observed indicator, and the observed
+    # sub-LAMBDA must keep full column rank
+    if (any(apply(lam_o, 2L, function(x) all(x == 0))) ||
+        qr(lam_o)$rank < nfac) {
+      next
+    }
+    th_o <- mm_theta[obs, obs, drop = FALSE]
+    s_o <- NULL
+    if (!is.null(s)) {
+      s_o <- s[obs, obs, drop = FALSE]
+    }
+    m_p <- tryCatch(
+      lav_sam_mapping_mat(
+        mm_lambda = lam_o, mm_theta = th_o,
+        s = s_o, method = method
+      ),
+      error = function(e) NULL
+    )
+    if (is.null(m_p) || anyNA(m_p) ||
+        any(apply(m_p, 1L, function(x) all(x == 0)))) {
+      next
+    }
+    case_idx <- mp$case.idx[[p]]
+    yc_o <- t(t(y[case_idx, obs, drop = FALSE]) - nu[obs])
+    this_id <- length(bp) + 1L
+    bp[[this_id]] <- m_p %*% th_o %*% t(m_p)
+    wp_n <- c(wp_n, length(case_idx))
+    fs[case_idx, ] <- yc_o %*% t(m_p)
+    ok[case_idx] <- TRUE
+    pat_of_case[case_idx] <- this_id
+  }
+  list(
+    fs = fs, ok = ok, pat_of_case = pat_of_case,
+    bp = bp, wp = wp_n / sum(wp_n)
+  )
+}
+
+# Second-order wrapper: the scores are the (kept columns of the)
+# second-order factor-score products fs2, whose covariance is var_fs2;
+# the error side of the pencil is var.error. With missing data the
+# scores are pattern-based (heterogeneous error contributions), so we
+# fall back to the historical rule (see lav_sam_lambda_floor_debias()
+# for the design). Note that the second-order sample lambda is much more
+# severely biased than its first-order counterpart: the pencil is
+# high-dimensional (all latent variables plus all product terms) and
+# var_fs2 is built from fourth-order moments of the factor scores.
+lav_sam_veta2_floor_debias <- function(fs2 = NULL, var_error = NULL,
+                                       lambda = NULL, n = NULL,
+                                       mi_flag = FALSE) {
+  if (mi_flag) {
+    return(NULL) # pattern-based scores: historical rule
+  }
+  lav_sam_lambda_floor_debias(
+    score = fs2, err = var_error, lambda = lambda, n = n,
+    floor_default = ncol(fs2) / (n - 1)
+  )
+}
+
 # compute veta including quadratic/interaction terms
 lav_sam_veta2 <- function(fs = NULL, m = NULL,
                           veta = NULL, eeta = NULL, mm_theta = NULL,
@@ -397,7 +714,9 @@ lav_sam_veta2 <- function(fs = NULL, m = NULL,
                           dummy_lv_names = character(0L),
                           alpha_correction = 0L,
                           lambda_correction = TRUE,
+                          lambda_floor = "default",
                           lambda1 = 1,
+                          pattern_list = NULL,
                           fs_outlier_idx = integer(0L),
                           return_fs = FALSE,
                           return_cov_iveta2 = TRUE,
@@ -417,8 +736,34 @@ lav_sam_veta2 <- function(fs = NULL, m = NULL,
     lv_names <- paste("eta", seq_len(ncol(fs)), sep = "")
   }
 
-  # MTM
-  mtm <- m %*% mm_theta %*% t(m)
+  # missing data (missing = "ml"): the factor scores in fs were computed per
+  # missing pattern (see lav_sam_fs_missing()), and their measurement-error
+  # covariance B_p = M_p Theta_p M_p' varies over the patterns. pattern_list
+  # holds bp (the B_p, in the same metric as fs), wp (pattern proportions)
+  # and pat_of_case (the pattern of every row of fs). Under MCAR (pattern
+  # independent of eta), three things change relative to the complete-data
+  # case:
+  #   (1) every var.error term LINEAR in the error covariance aggregates
+  #       with B.bar = sum_p w_p B_p;
+  #   (2) the quadratic term Var(e* %x% e*) = (I+K)(B %x% B) aggregates as
+  #       (I+K) Q with Q = sum_p w_p (B_p %x% B_p)  (NOT B.bar %x% B.bar);
+  #   (3) E_p(f* %x% f*) shifts by vec(B_p) across the patterns, so the raw
+  #       Var(fs2) picks up a between-pattern term
+  #       D = sum_p w_p vec(B_p) vec(B_p)' - vec(B.bar) vec(B.bar)'
+  #       that must be part of var.error as well.
+  # With a single pattern (B_p = B.bar, Q = B %x% B, D = 0) all of this
+  # reduces exactly to the complete-data expressions below.
+  mi_flag <- !is.null(pattern_list)
+
+  # MTM (B.bar over the patterns when mi_flag)
+  if (mi_flag) {
+    bp_aug <- lapply(pattern_list$bp, function(b) lav_mat_bdiag(0, b))
+    wp <- pattern_list$wp
+    pat_of_case <- pattern_list$pat_of_case
+    mtm <- Reduce(`+`, Map(function(b, w) w * b, bp_aug, wp))
+  } else {
+    mtm <- m %*% mm_theta %*% t(m)
+  }
 
   # note: MTM no longer needs to be regularized (force-pd) here:
   # lav_mat_sym_diff_smallest_root() handles a singular var.error matrix
@@ -429,7 +774,9 @@ lav_sam_veta2 <- function(fs = NULL, m = NULL,
   # augment to include intercept
   fs <- cbind(1, fs)
   n <- nrow(fs)
-  mtm <- lav_mat_bdiag(0, mtm)
+  if (!mi_flag) {
+    mtm <- lav_mat_bdiag(0, mtm)
+  }
   veta <- lav_mat_bdiag(0, veta)
   eeta <- c(1, eeta)
   lv_names <- c("..int..", lv_names)
@@ -449,7 +796,20 @@ lav_sam_veta2 <- function(fs = NULL, m = NULL,
   vetak_mtm <- veta %x% mtm
 
   # normal version (for now):
-  gamma_me22 <- ik %*% (mtm %x% mtm)
+  if (mi_flag) {
+    # quadratic error moment: (I+K) Q with Q = sum_p w_p (B_p %x% B_p)
+    qfull <- Reduce(`+`, Map(function(b, w) w * (b %x% b), bp_aug, wp))
+    gamma_me22 <- ik %*% qfull
+    # between-pattern term D: vec(B_p)[a] in the (idx1, idx2) enumeration of
+    # (eta* %x% eta*) is B_p[idx1[a], idx2[a]]
+    vb <- vapply(bp_aug, function(b) b[cbind(idx1, idx2)],
+                 numeric(length(idx1)))
+    vbbar <- mtm[cbind(idx1, idx2)]
+    dfull <- vb %*% (wp * t(vb)) - tcrossprod(vbbar)
+  } else {
+    gamma_me22 <- ik %*% (mtm %x% mtm)
+    dfull <- 0
+  }
 
   # ingredients (normal ME case)
   var_fs2 <- varn(fs2, n)
@@ -461,7 +821,7 @@ lav_sam_veta2 <- function(fs = NULL, m = NULL,
   cov_mek_eta_etak_me <- t(cov_etak_me_mek_eta)
 
   var_error <- (var_etak_me + var_mek_eta + cov_etak_me_mek_eta
-    + cov_mek_eta_etak_me + var_me2)
+    + cov_mek_eta_etak_me + var_me2 + dfull)
 
   # select only what we need
   colnames(var_fs2) <- rownames(var_fs2) <- names_1
@@ -485,7 +845,18 @@ lav_sam_veta2 <- function(fs = NULL, m = NULL,
 
   lambda <- +Inf
   lambda_star <- 1
-  if (lambda_correction) {
+  lambda_kappa <- 0
+  lambda_v <- NULL
+  lambda_floor_used <- as.numeric(NA)
+  if (lambda_correction && is.list(lambda_floor)) {
+    # internal (SE machinery only): frozen effective multiplier -- the
+    # numeric-jacobian channels re-run this function at perturbed inputs,
+    # and a kappa = 0 truncation (lambda-tracking debias margin, or a
+    # clamp at zero) must keep lambda_star fixed at its at-the-estimates
+    # value there
+    lambda_star <- lambda_floor[["star"]]
+    veta2 <- var_fs2 - lambda_star * var_error
+  } else if (lambda_correction) {
     # use Fuller (1987) approach to ensure VETA2 is positive
     lambda <- try(lav_mat_sym_diff_smallest_root(
       var_fs2,
@@ -495,12 +866,72 @@ lav_sam_veta2 <- function(fs = NULL, m = NULL,
       lav_msg_warn(gettext("failed to compute lambda"))
       veta2 <- var_fs2 - var_error # and hope for the best
     } else {
-      cutoff <- 1 + 2 / n # be more conservative for VETA2
-      if (lambda < cutoff) {
-        lambda_star <- max(c(0, lambda - ncol(var_fs2) / (n - 1)))
-        veta2 <- var_fs2 - lambda_star * var_error
+      # determine the truncation floor:
+      #   NULL     -> historical rule (cutoff 1 + 2/n, floor p2/(n-1))
+      #   a number -> coherent rule: truncate iff lambda < 1 + floor
+      floor_2 <- NULL
+      kappa_2 <- 1 # a fixed (numeric) floor: lambda_star tracks lambda
+      if (identical(lambda_floor, "debias")) {
+        # gated bootstrap-debiased floor; NULL when the sample margin is
+        # comfortably positive (then lambda >= 1 + 2/n by the gate
+        # construction, and the historical rule below applies the full
+        # correction: bit-for-bit the historical behavior) or when the
+        # setting is ineligible/degenerate (-> historical rule as well)
+        floor_2 <- lav_sam_veta2_floor_debias(
+          fs2 = fs2[, lv_keep, drop = FALSE],
+          var_error = var_error, lambda = lambda, n = n,
+          mi_flag = mi_flag
+        )
+        if (!is.null(floor_2) && !is.null(attr(floor_2, "kappa"))) {
+          kappa_2 <- attr(floor_2, "kappa")
+        }
+      } else if (is.numeric(lambda_floor)) {
+        floor_2 <- lambda_floor
+      }
+      if (!is.null(floor_2)) {
+        lambda_floor_used <- as.numeric(floor_2)
+        if (lambda < 1 + floor_2) {
+          lambda_star <- max(c(0, lambda - floor_2))
+          veta2 <- var_fs2 - lambda_star * var_error
+          # clamped at zero -> VETA2 = var_fs2 exactly, no lambda term
+          lambda_kappa <- if (lambda_star > 0) kappa_2 else 0
+        } else {
+          veta2 <- var_fs2 - var_error
+        }
       } else {
-        veta2 <- var_fs2 - var_error
+        # historical rule; note that the p2/(n-1) truncation margin
+        # vanishes with n, while the sample lambda of this
+        # high-dimensional fourth-order-moment pencil is severely
+        # downward-biased -- in weakly-identified conditions the
+        # truncation then binds over a long pre-asymptotic range of n
+        # with an ever smaller margin, and the accuracy of the
+        # structural estimates can *deteriorate* with increasing n;
+        # lambda2_floor = "debias" is a data-driven alternative
+        lambda_floor_used <- ncol(var_fs2) / (n - 1)
+        cutoff <- 1 + 2 / n # be more conservative for VETA2
+        if (lambda < cutoff) {
+          lambda_star <- max(c(0, lambda - ncol(var_fs2) / (n - 1)))
+          veta2 <- var_fs2 - lambda_star * var_error
+          lambda_kappa <- if (lambda_star > 0) 1 else 0
+        } else {
+          veta2 <- var_fs2 - var_error
+        }
+      }
+      # pencil eigenvector for the SE machinery: when the truncation
+      # binds with lambda_star tracking lambda (kappa = 1), the casewise
+      # contributions below gain the influence of lambda-hat itself
+      # (recompute of the same pencil: suppress its duplicate warnings)
+      if ((return_cov_iveta2 || extra) && lambda_kappa == 1) {
+        lam_v <- try(suppressWarnings(
+                       lav_mat_sym_diff_smallest_root(var_fs2, var_error,
+                                                      vector = TRUE)),
+                     silent = TRUE)
+        vv <- attr(lam_v, "v")
+        if (!inherits(lam_v, "try-error") && !is.null(vv) &&
+            all(is.finite(vv))) {
+          lambda_v <- vv
+        }
+        # no usable direction -> the IF term is skipped (old behavior)
       }
     }
   } else {
@@ -513,13 +944,13 @@ lav_sam_veta2 <- function(fs = NULL, m = NULL,
   # (EETA2, VETA2) that are used in the second step; this requires the
   # effective *first-order* lambda1 inside the decomposition (because
   # EETA2 and var.error are built from the lambda1-corrected first-order
-  # VETA), while the *second-order* lambda.star multiplies the whole
+  # VETA), while the *second-order* lambda_star multiplies the whole
   # correction term:
   #   ieeta2_i = fs2[i, ] - lambda1 * vec(MTM)
   #   (the terms involving the mean factor scores cancel out exactly)
   # and
   #   iveta2_i = tcrossprod(fs2[i, ] - fs2.mean) - lambda2.eff * tmp_i
-  # where lambda2.eff = lambda.star * (1 - alpha/(n-1)) is the effective
+  # where lambda2.eff = lambda_star * (1 - alpha/(n-1)) is the effective
   # multiplier of the *unscaled* var.error (the alpha correction rescales
   # var.error before the lambda step), and
   #       tmp_i = ((F_i - lambda1 * MTM) %x% MTM) +
@@ -550,8 +981,16 @@ lav_sam_veta2 <- function(fs = NULL, m = NULL,
     i2k <- idx2[keep_idx]
 
     # casewise contributions to E(eta* %x% eta*)[keep]
-    part1 <- t(t(fs2[, keep_idx, drop = FALSE]) -
-               lambda1 * lav_mat_vec(mtm)[keep_idx])
+    if (mi_flag) {
+      # pattern-specific error-mean shift: vec(B_p) replaces vec(B.bar), so
+      # that the between-pattern shift of E_p(f* %x% f*) does not inflate
+      # the covariance of the contributions
+      part1 <- fs2[, keep_idx, drop = FALSE] -
+        lambda1 * t(vb)[pat_of_case, keep_idx, drop = FALSE]
+    } else {
+      part1 <- t(t(fs2[, keep_idx, drop = FALSE]) -
+                 lambda1 * lav_mat_vec(mtm)[keep_idx])
+    }
 
     # casewise contributions to vech(Var(eta* %x% eta*)[keep, keep])
     # vech row (pa) and column (pb) indices over the kept elements
@@ -573,14 +1012,73 @@ lav_sam_veta2 <- function(fs = NULL, m = NULL,
     b_21 <- mtm[cbind(s1, r2)]
 
     fs2kc <- t(t(fs2[, keep_idx, drop = FALSE]) - fs2_mean[keep_idx])
+    if (mi_flag) {
+      # pattern-heterogeneous quadratic terms. The F-cross terms (with B.bar)
+      # average to the E-terms PLUS 2*lambda1*(bb1 + bb2); the -2*lambda1
+      # constant cancels this, and the per-pattern products average to the
+      # (I+K)Q quadratic part (q12) and the between-pattern D part (dvec),
+      # so the average over the observations equals the aggregated var.error
+      # above. With a single pattern this reduces exactly to the
+      # (1 - 2*lambda1) * (bb1 + bb2) constant of the complete-data branch.
+      q12_p <- vapply(bp_aug, function(b)
+        b[cbind(r1, r2)] * b[cbind(s1, s2)] +
+        b[cbind(s1, r2)] * b[cbind(r1, s2)], numeric(length(r1)))
+      dvec_p <- vapply(bp_aug, function(b)
+        b[cbind(r1, s1)] * b[cbind(r2, s2)], numeric(length(r1)))
+      const_bb <- -2 * lambda1 * (b_11 * b_22 + b_21 * b_12) -
+        mtm[cbind(r1, s1)] * mtm[cbind(r2, s2)]
+      quad_case <- t(q12_p + dvec_p)[pat_of_case, , drop = FALSE] +
+        rep(const_bb, each = n)
+    } else {
+      quad_case <- rep((1 - 2 * lambda1) * (b_11 * b_22 + b_21 * b_12),
+                       each = n)
+    }
     part2 <- (fs2kc[, pa, drop = FALSE] * fs2kc[, pb, drop = FALSE] -
               lambda2_eff *
               (t(t(fs2[, col_11, drop = FALSE]) * b_22) +
                t(t(fs2[, col_22, drop = FALSE]) * b_11) +
                t(t(fs2[, col_12, drop = FALSE]) * b_21) +
                t(t(fs2[, col_21, drop = FALSE]) * b_12) +
-               rep((1 - 2 * lambda1) * (b_11 * b_22 + b_21 * b_12),
-                   each = n)))
+               quad_case))
+
+    # sampling variability of the second-order lambda-hat itself
+    # (kappa = 1 truncation): d lambda = t(v) (d var_fs2 -
+    # lambda * d var_error) v, with v the smallest-root pencil
+    # eigenvector (t(v) var_error v = 1). Casewise:
+    #   IF_i = [ (z_i'v)^2 - mean ] -
+    #          lambda * (1 - alpha_n1) * [ u_i - mean(u) ]
+    # where z_i are the centered kept second-order scores, and
+    # u_i = t(v) tmp_i v is the casewise var.error representation: with
+    # V the nfac x nfac embedding of v (V[i1k, i2k] = v) and
+    # Vs = V + t(V), the F-linear part collapses into the single form
+    #   u_i = < F_i, Vs B Vs >
+    # (all four F x B index shapes of tmp_i; the case-constant parts
+    # cancel in the centering; under mi the per-pattern quadratic parts
+    # are added per case). The vech(VETA2) contributions then gain
+    # - var_error[pa, pb] * IF_i, which is exactly mean-zero: the
+    # statistics are unchanged, only their covariance changes.
+    if (lambda_kappa == 1 && !is.null(lambda_v)) {
+      zv <- drop(fs2kc %*% lambda_v)
+      v2mat <- matrix(0, nrow = nfac, ncol = nfac)
+      v2mat[cbind(i1k, i2k)] <- lambda_v
+      vs_m <- v2mat + t(v2mat)
+      w_m <- vs_m %*% mtm %*% vs_m
+      u_i <- drop(fs2 %*% as.vector(t(w_m)))
+      if (mi_flag) {
+        # per-pattern quadratic part (the (I+K)Q and D terms vary over
+        # the patterns; globally constant parts cancel in the centering)
+        u_quad <- vapply(bp_aug, function(b) {
+          q1 <- b[i1k, i1k, drop = FALSE] * b[i2k, i2k, drop = FALSE]
+          q2 <- b[i2k, i1k, drop = FALSE] * b[i1k, i2k, drop = FALSE]
+          drop(crossprod(lambda_v, (q1 + q2) %*% lambda_v)) +
+            sum(lambda_v * b[cbind(i1k, i2k)])^2
+        }, numeric(1L))
+        u_i <- u_i + u_quad[pat_of_case]
+      }
+      if_lambda <- (zv * zv - mean(zv * zv)) -
+        lambda * (1 - alpha_n1) * (u_i - mean(u_i))
+      part2 <- part2 - tcrossprod(if_lambda, var_error[cbind(pa, pb)])
+    }
 
     iveta2_1 <- cbind(part1, part2)
     cov_iveta2 <- cov(iveta2_1) * (n - 1) / n
@@ -590,16 +1088,23 @@ lav_sam_veta2 <- function(fs = NULL, m = NULL,
   if (extra) {
     attr(veta2, "lambda") <- lambda
     attr(veta2, "alpha") <- alpha
-    attr(veta2, "lambda.star") <- lambda_star
+    attr(veta2, "lambda_star") <- lambda_star
     attr(veta2, "MSM") <- var_fs2
     attr(veta2, "MTM") <- var_error
     attr(veta2, "FS.mean") <- fs_mean
+    # SE machinery (see lav_sam_gamma_add() and the frozen-floor re-runs
+    # in the numeric jacobian channels)
+    attr(veta2, "lambda_kappa") <- lambda_kappa
+    attr(veta2, "lambda_floor_used") <- lambda_floor_used
   }
   if (return_fs) {
     attr(veta2, "FS") <- fs2[, lv_keep, drop = FALSE]
   }
   if (return_cov_iveta2) {
     attr(veta2, "cov.iveta2") <- cov_iveta2
+    # the casewise contributions themselves (needed for the casewise
+    # Gamma.eta, see lav_sam_gamma_add())
+    attr(veta2, "iveta2") <- iveta2_1
   }
 
   veta2
@@ -806,14 +1311,22 @@ lav_sam_struc_fit_object <- function(fit_pa = NULL, step1 = NULL) {
       )
 
       # baseline: refit the independence model on the latent (co)variances,
-      # then apply the same Satorra-Bentler correction with the full Gamma
+      # then apply the same Satorra-Bentler correction with the full Gamma.
+      # (The corrected adjusted tests, if any, were added afterwards by
+      # lav_sam_step2_corrected_test() -- they need the casewise rows of
+      # Gamma.eta, which this moments-only refit does not have.)
+      opts_base <- fp@Options
+      opts_base$test <- setdiff(opts_base$test, lav_sam_corrected_tests)
+      if (length(opts_base$test) == 0L) {
+        opts_base$test <- "standard"
+      }
       fit_base <- lavaan::lavaan(
         model = fp@baseline$partable,
         sample.cov = step1$VETA,
         sample.mean = if (meanstr) step1$EETA else NULL,
         sample.nobs = as.list(unlist(fp@SampleStats@nobs)),
         nacov = step1$Gamma.eta,
-        slot_options = fp@Options
+        slot_options = opts_base
       )
       test_base <- lav_test_sb(
         lavobject = fit_base, test = "satorra.bentler",
@@ -863,16 +1376,20 @@ lav_sam_struc_fit <- function(fit_pa = NULL) {
   # fitMeasures() reports them. (The naive fallback() above keeps the plain
   # chisq/pvalue/cfi/rmsea labels.)
   scaled_labels <- c(
-    "chisq.scaled", "df", "pvalue.scaled",
+    "chisq.scaled", "df.scaled", "pvalue.scaled",
     "cfi.robust", "rmsea.robust", "srmr"
   )
   fm <- try(fitMeasures(fit_pa, scaled_labels), silent = TRUE)
   if (inherits(fm, "try-error")) {
     return(fallback())
   }
-  fm <- as.numeric(fm)
-  names(fm) <- scaled_labels
-  fm
+  # measures that fitMeasures() does not provide for this scaled test (eg
+  # the robust cfi/rmsea when the scaled test is a mean-var-adjusted one)
+  # are reported as NA
+  out <- rep(as.numeric(NA), length(scaled_labels))
+  names(out) <- scaled_labels
+  out[names(fm)] <- as.numeric(fm)
+  out
 }
 
 # Yuan & Chan (2002) rescaled GLOBAL test statistic for sam.method = "global".
@@ -956,7 +1473,7 @@ lav_sam_global_test <- function(joint = NULL, step1 = NULL, step2 = NULL,
   if (joint@Model@conditional.x) {
     lav_msg_warn(gettext(
       "the Yuan & Chan (2002) scaled test statistic (test = \"yuan.chan\") is
-       not available (yet) when conditional.x = TRUE; the standard (unscaled)
+       not available (yet) when conditional_x = TRUE; the standard (unscaled)
        test is reported instead."))
     return(fallback)
   }
@@ -1117,6 +1634,241 @@ lav_sam_global_test <- function(joint = NULL, step1 = NULL, step2 = NULL,
   list(test = out, baseline.test = baseline_test)
 }
 
+# Truncation-bias report: when the (first- or second-order) lambda
+# truncation engaged (lambda_star < 1), the structural summary statistics
+# retain (1 - lambda_star) * MTM (resp. var.error) of extra error
+# (co)variance, and the step-2 estimates are shrunken toward zero. This
+# helper collects the engaged state, plus a first-order (delta-method)
+# approximation of the per-coefficient shrinkage bias
+#   bias = d theta / d stats . (1 - lambda_star) vech(MTM)
+# i.e. theta at the truncated statistics minus theta at the
+# (estimand-consistent) multiplier-1 statistics, linearized at the
+# truncated fit. The result is stored in the @internal slot and reported
+# as a note by summary(); the estimates themselves are NOT modified.
+# The magnitude is only computed in the plain setting (single level, no
+# conditional.x, no categorical, no across-group Case B); otherwise only
+# the engaged state is returned. Returns NULL when nothing engaged.
+lav_sam_trunc_bias <- function(step1 = NULL, fit_pa = NULL) {
+  lam <- unlist(step1$lambda)
+  if (is.null(lam) || !is.numeric(lam)) {
+    return(NULL)
+  }
+  engaged <- is.finite(lam) & lam < 1
+  if (!any(engaged)) {
+    return(NULL)
+  }
+  vn1 <- colnames(step1$VETA[[1]])
+  out <- list(
+    lambda_star = lam, engaged = engaged,
+    order = if (any(grepl(":", vn1, fixed = TRUE))) 2L else 1L,
+    bias = NULL
+  )
+  if (isTRUE(step1$caseB) || fit_pa@Model@conditional.x ||
+      fit_pa@Model@categorical || fit_pa@Data@nlevels > 1L) {
+    return(out)
+  }
+  out$bias <- tryCatch({
+    delta <- lavTech(fit_pa, "delta")
+    wls_v <- lavTech(fit_pa, "wls.v")
+    if (!is.list(delta)) delta <- list(delta)
+    if (!is.list(wls_v)) wls_v <- list(wls_v)
+    ng <- length(delta)
+    fg <- unlist(fit_pa@SampleStats@nobs) / fit_pa@SampleStats@ntotal
+    a_mat <- 0
+    rhs <- 0
+    for (g in seq_len(ng)) {
+      # the extra error (co)variance retained by the truncation, in the
+      # (possibly sub-block selected) order of the step-2 statistics; note
+      # that the variable order of the structural fit may differ from the
+      # order in VETA (the sample statistics are matched by name)
+      vn <- fit_pa@Data@ov.names[[g]]
+      if (!all(vn %in% colnames(step1$VETA[[g]]))) {
+        vn <- colnames(step1$VETA[[g]])
+      }
+      mtm <- step1$MTM[[g]]
+      if (!is.null(colnames(mtm))) {
+        idx <- match(vn, colnames(mtm))
+      } else {
+        idx <- match(vn, step1$LV.NAMES[[g]])
+      }
+      dstats <- numeric(nrow(delta[[g]]))
+      if (engaged[g] && !anyNA(idx)) {
+        vb <- (1 - lam[g]) *
+          lav_mat_vech(mtm[idx, idx, drop = FALSE])
+        # the vech(VETA) entries are the trailing block of the step-2
+        # statistics (any mean/intercept entries come first)
+        dstats[length(dstats) - length(vb) + seq_along(vb)] <- vb
+      }
+      vd <- wls_v[[g]] %*% delta[[g]]
+      a_mat <- a_mat + fg[g] * crossprod(delta[[g]], vd)
+      rhs <- rhs + fg[g] * crossprod(vd, dstats)
+    }
+    if (fit_pa@Model@eq.constraints) {
+      k_mat <- fit_pa@Model@eq.constraints.K
+      b_full <- drop(k_mat %*% solve(
+        crossprod(k_mat, a_mat %*% k_mat), crossprod(k_mat, rhs)))
+    } else {
+      b_full <- drop(solve(a_mat, rhs))
+    }
+    names(b_full) <- names(coef(fit_pa))
+    b_full
+  }, error = function(e) NULL)
+
+  # the exact counterpart: by how much do the structural estimates differ
+  # from the ones obtained under the historical truncation rule (floor
+  # 1/(n-1))? The linearized bias above is blind to the nonlinearity that
+  # characterizes the real danger zone (an ill-conditioned predictor block,
+  # where the historical estimates explode); there, this shift is large,
+  # while it is small if the truncation engaged for a harmless reason (eg
+  # an almost perfectly predicted latent outcome). First-order truncation
+  # only; one extra (point estimates only) fit of the structural part.
+  out$move <- tryCatch({
+    if (out$order != 1L) lav_msg_stop(gettext("First-order only."))
+    star_used <- unlist(step1$lambda1_star_used)
+    floor_used <- unlist(step1$lambda1_floor_used)
+    nobs <- unlist(fit_pa@SampleStats@nobs)
+    ng <- length(step1$VETA)
+    veta_h <- vector("list", ng)
+    changed <- FALSE
+    for (g in seq_len(ng)) {
+      veta_g <- step1$VETA[[g]]
+      veta_h[[g]] <- veta_g
+      if (!engaged[g]) next
+      if (!is.finite(star_used[g]) || star_used[g] <= 0 ||
+          !is.finite(floor_used[g])) {
+        lav_msg_stop(gettext("Raw lambda not available.")) # clamped at zero
+      }
+      lambda_raw <- star_used[g] + floor_used[g]
+      floor_h <- 1 / (nobs[g] - 1)
+      star_h <- if (lambda_raw < 1 + floor_h) lambda_raw - floor_h else 1
+      if (star_h - star_used[g] < 1e-12) next # same rule was active
+      vn <- colnames(veta_g)
+      mtm <- step1$MTM[[g]]
+      idx <- if (!is.null(colnames(mtm))) {
+        match(vn, colnames(mtm))
+      } else {
+        match(vn, step1$LV.NAMES[[g]])
+      }
+      if (anyNA(idx)) lav_msg_stop(gettext("Names do not match."))
+      d_std <- rep(1, length(idx))
+      if (!is.null(step1$D.STD) && !is.null(step1$D.STD[[g]])) {
+        d_std <- step1$D.STD[[g]][idx]
+      }
+      veta_raw <- t(veta_g * d_std) * d_std # undo the std.lv rescaling
+      veta_raw <- veta_raw -
+        (star_h - star_used[g]) * mtm[idx, idx, drop = FALSE]
+      if (any(d_std != 1)) {
+        d_new <- d_std
+        d_new[d_std != 1] <- sqrt(diag(veta_raw))[d_std != 1]
+        veta_raw <- t(veta_raw / d_new) / d_new
+      }
+      dimnames(veta_raw) <- dimnames(veta_g)
+      veta_h[[g]] <- veta_raw
+      changed <- TRUE
+    }
+    if (!changed) {
+      move <- 0 * coef(fit_pa)
+    } else {
+      pt_h <- as.list(fit_pa@ParTable)
+      pt_h$start <- pt_h$est
+      pt_h$est <- pt_h$se <- NULL
+      opt_h <- fit_pa@Options
+      opt_h$se <- "none"
+      opt_h$test <- "none"
+      opt_h$baseline <- FALSE
+      opt_h$h1 <- FALSE
+      opt_h$check.post <- FALSE
+      opt_h$check.gradient <- FALSE
+      opt_h$verbose <- FALSE
+      opt_h$warn <- FALSE
+      mean_h <- NULL
+      if (fit_pa@Model@meanstructure) {
+        mean_h <- fit_pa@SampleStats@mean
+        for (g in seq_along(mean_h)) {
+          names(mean_h[[g]]) <- fit_pa@Data@ov.names[[g]]
+        }
+      }
+      fit_h <- suppressWarnings(lavaan::lavaan(pt_h,
+        sample_cov = veta_h, sample_mean = mean_h,
+        sample_nobs = fit_pa@SampleStats@nobs,
+        slot_options = opt_h, verbose = FALSE
+      ))
+      if (!lavInspect(fit_h, "converged")) {
+        lav_msg_stop(gettext("No convergence."))
+      }
+      move <- coef(fit_pa) - coef(fit_h)
+    }
+    move
+  }, error = function(e) NULL)
+  out
+}
+
+# Truncation report, part 2 (used by summary()): put the approximate
+# shrinkage bias, and the exact shift away from the historical-rule
+# estimates, on the scale of the standard errors (which are only available
+# in the final object). Adds to the stored sam_trunc list:
+#   bias_max    = max |bias| among the regression coefficients (or among all
+#                 structural parameters if there are no regressions)
+#   bias_se_max = max |bias| / se among the same parameters
+#   move_max, move_se_max = idem, for the shift ('move')
+# (NA if not available). The note printed by summary() is proportional: it
+# is merely informative if BOTH bias_se_max and move_se_max are available
+# and at most 0.5 (a bias of half a standard error lowers the coverage of a
+# 95% confidence interval to about 92%); in all other cases -- including
+# the settings where the shift cannot be computed -- the full warning is
+# printed.
+lav_sam_trunc_bias_se <- function(object = NULL) {
+  sam_trunc <- object@internal$sam_trunc
+  if (is.null(sam_trunc) || is.null(sam_trunc$bias)) {
+    return(sam_trunc)
+  }
+  pt <- object@ParTable
+  # same labels as coef(): user labels if any, else lhs-op-rhs (+ group
+  # suffix); equality-constrained duplicates share label, est and se
+  pt_labels <- tryCatch(lav_pt_labels(pt, type = "user"),
+                        error = function(e) NULL)
+  if (length(pt_labels) != length(pt$lhs)) {
+    pt_labels <- paste0(pt$lhs, pt$op, pt$rhs)
+  }
+  # the regression coefficients (the variance parameters absorb most of the
+  # retained error variance by construction)
+  reg_names <- unique(pt_labels[pt$op == "~" & pt$free > 0L])
+  se <- NULL
+  if (!is.null(pt$se) && !identical(object@Options$se, "none")) {
+    se <- pt$se[pt$free > 0L]
+    names(se) <- pt_labels[pt$free > 0L]
+  }
+  max_abs <- function(v) {
+    out <- c(as.numeric(NA), as.numeric(NA))
+    if (is.null(v)) {
+      return(out)
+    }
+    if (any(names(v) %in% reg_names)) {
+      v <- v[names(v) %in% reg_names]
+    }
+    v <- v[is.finite(v)]
+    if (length(v) == 0L) {
+      return(out)
+    }
+    out[1] <- max(abs(v))
+    if (!is.null(se)) {
+      ratio <- abs(v) / se[match(names(v), names(se))]
+      ratio <- ratio[is.finite(ratio)]
+      if (length(ratio) > 0L) {
+        out[2] <- max(ratio)
+      }
+    }
+    out
+  }
+  tmp <- max_abs(sam_trunc$bias)
+  sam_trunc$bias_max <- tmp[1]
+  sam_trunc$bias_se_max <- tmp[2]
+  tmp <- max_abs(sam_trunc$move)
+  sam_trunc$move_max <- tmp[1]
+  sam_trunc$move_se_max <- tmp[2]
+  sam_trunc
+}
+
 lav_sam_table <- function(joint = NULL, step1 = NULL, fit_pa = NULL,
                           cmd = NULL, lavoptions = NULL,
                           mm_args = list(), struc_args = list(),
@@ -1142,6 +1894,7 @@ lav_sam_table <- function(joint = NULL, step1 = NULL, fit_pa = NULL,
   class(sam_mm_table) <- c("lavaan.data.frame", "data.frame")
 
   # extra info for @internal slot
+  sam_trunc <- NULL
   if (sam_method %in% c("local", "fsr", "cfsr")) {
     # the structural fit object, with the (two-step robust) corrected test
     # and baseline injected; for multigroup models with across-group
@@ -1155,6 +1908,9 @@ lav_sam_table <- function(joint = NULL, step1 = NULL, fit_pa = NULL,
     # (two-step robust) fit measures for the structural part
     sam_struc_fit <- lav_sam_struc_fit(fit_pa = sam_struc_fit_object)
     sam_mm_rel <- step1$REL
+    # engaged lambda truncation? collect the state + the approximate
+    # shrinkage bias of the structural estimates (summary() note)
+    sam_trunc <- lav_sam_trunc_bias(step1 = step1, fit_pa = fit_pa)
   } else {
     sam_struc_fit <- paste0("no local fit measures available for",
                     "structural part if sam.method is global")
@@ -1163,6 +1919,16 @@ lav_sam_table <- function(joint = NULL, step1 = NULL, fit_pa = NULL,
     sam_mm_rel <- numeric(0L)
   }
 
+
+  # record the EFFECTIVE structural information.bread: lav_sam_step2() may
+  # have resolved "default" to "observed" (the default bread for the local
+  # standard errors since 0.7-2), and summary() reads it from
+  # sam.struc.args (see lavParameterEstimates)
+  if (is.null(struc_args[["information.bread"]]) &&
+      !is.null(fit_pa@Options$information.bread) &&
+      fit_pa@Options$information.bread != "default") {
+    struc_args$information.bread <- fit_pa@Options$information.bread
+  }
 
   sam_1 <- list(
     sam.cmd = cmd,
@@ -1177,6 +1943,7 @@ lav_sam_table <- function(joint = NULL, step1 = NULL, fit_pa = NULL,
     }),
     sam.mm.table = sam_mm_table,
     sam.mm.rel = sam_mm_rel,
+    sam_trunc = sam_trunc,
     sam.struc.estimator = fit_pa@Model@estimator,
     sam.struc.args = struc_args,
     sam.struc.fit = sam_struc_fit,
@@ -1187,17 +1954,19 @@ lav_sam_table <- function(joint = NULL, step1 = NULL, fit_pa = NULL,
 }
 
 lav_sam_get_cov_ybar <- function(fit = NULL, local_options = list(
-                                  M.method = "ML",
-                                  lambda.correction = TRUE,
-                                  alpha.correction = 0L,
-                                  twolevel.method = "h1"
+                                  m_method = "ML",
+                                  lambda_correction = TRUE,
+                                  lambda1_floor = "debias",
+                                  lambda2_floor = "debias",
+                                  alpha_correction = 0L,
+                                  twolevel_method = "h1"
                                 )) {
 
   # local.twolevel.method
-  local_twolevel_method <- tolower(local_options[["twolevel.method"]])
+  local_twolevel_method <- tolower(local_options[["twolevel_method"]])
   if (!local_twolevel_method %in% c("h1", "anova", "mean")) {
     lav_msg_stop(gettext(
-      "local option twolevel.method should be one of h1, anova or mean."))
+      "local option twolevel_method should be one of h1, anova or mean."))
   }
 
   lavpta <- fit@pta

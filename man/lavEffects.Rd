@@ -60,7 +60,7 @@ lavEffects(object, effects = c("total", "indirect"),
     type of bootstrap confidence interval, as in \code{\link{parameterEstimates}}:
     \code{"norm"} (normal-theory using the bootstrap bias and standard error),
     \code{"basic"} (basic bootstrap), \code{"perc"} (the default; percentile
-    method), \code{"bca.simple"} (bias-corrected percentile method, without the
+    method), \code{"bca_simple"} (bias-corrected percentile method, without the
     acceleration term) or \code{"bca"} (the adjusted bootstrap percentile
     method, with both bias and acceleration correction).}
 \item{zstat}{Logical. If \code{TRUE}, an extra column is added with the
@@ -77,10 +77,10 @@ lavEffects(object, effects = c("total", "indirect"),
     standardized effects are added as extra columns (point estimates only):
     \code{std.lv} (only the latent variables are standardized), \code{std.all}
     (both observed and latent variables are standardized) and, if there are
-    exogenous observed variables and \code{fixed.x = TRUE}, \code{std.nox}
+    exogenous observed variables and \code{fixed_x = TRUE}, \code{std.nox}
     (like \code{std.all}, but the exogenous observed variables are not
     standardized). A character vector selects specific types (a subset of
-    \code{"std.lv"}, \code{"std.all"}, \code{"std.nox"}); a vector of observed
+    \code{"std_lv"}, \code{"std_all"}, \code{"std_nox"}); a vector of observed
     variable names standardizes only those observed variables (plus the latent
     variables), and the result is reported in a \code{std.user} column. The
     standardized effect of \eqn{j} on \eqn{i} equals the unstandardized effect
@@ -127,7 +127,7 @@ in particular in smaller samples. When the model was fitted with
 standard errors and bootstrap percentile confidence intervals (this requires
 no additional model fitting).
 
-Models fitted with \code{conditional.x = TRUE} are also supported: in that
+Models fitted with \code{conditional_x = TRUE} are also supported: in that
 case the structural model is \eqn{eta = B eta + Gamma x + zeta}, where the
 exogenous covariates \eqn{x} are stored in the \code{gamma} matrix. The effects
 of these covariates on the endogenous variables are then computed as

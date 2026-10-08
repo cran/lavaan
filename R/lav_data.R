@@ -68,6 +68,14 @@ lav_lavdata <- function(data = NULL, # data.frame
   if (is.null(std_ov)) {
     std_ov <- FALSE
   }
+  # Delta-augmented ML correlation mode + conditional.x: standardize ONLY
+  # the exogenous x variables (a fixed data transformation -- we
+  # condition on x); the y-side scales are free ~*~ parameters
+  std_ov_x_only <- isTRUE(lavoptions$.correlation.ml) &&
+    isTRUE(lavoptions$conditional.x)
+  if (std_ov_x_only) {
+    std_ov <- TRUE
+  }
   # partial correlation structure: only these (observed) variables are
   # standardized to unit variance (empty -> all, the usual std.ov behavior)
   correlation_ov <- lavoptions$.correlation.ov
@@ -75,7 +83,9 @@ lav_lavdata <- function(data = NULL, # data.frame
     correlation_ov <- character(0L)
   }
   if (length(correlation_ov) > 0L && !is.null(ov_names)) {
-    all_ov <- unique(unlist(ov_names))
+    # include the exogenous x variables (not part of ov_names when
+    # conditional.x = TRUE)
+    all_ov <- unique(unlist(c(ov_names, ov_names_x)))
     bad <- correlation_ov[!(correlation_ov %in% all_ov)]
     if (length(bad) > 0L) {
       lav_msg_warn(gettextf(
@@ -170,6 +180,7 @@ lav_lavdata <- function(data = NULL, # data.frame
       ov_names_l = ov_names_l,
       ov_names_aux = ov_names_aux,
       std_ov = std_ov,
+      std_ov_x_only = std_ov_x_only,
       correlation_ov = correlation_ov,
       missing = missing,
       allow_single_case = allow_single_case,
@@ -228,7 +239,7 @@ lav_lavdata <- function(data = NULL, # data.frame
         if (is.null(label)) {
           if (length(group_label) != ngroups) {
             lav_msg_stop(gettextf(
-              "length(group.label) = %1$s but sample.cov implies
+              "length(group_label) = %1$s but sample_cov implies
               ngroups = %2$s.", length(group_label), ngroups))
           }
         } else {
@@ -250,7 +261,7 @@ lav_lavdata <- function(data = NULL, # data.frame
     sample_nobs <- as.list(sample_nobs)
     if (length(sample_nobs) != ngroups) {
       lav_msg_stop(gettextf(
-        "length(sample.nobs) = %1$s but sample.cov implies ngroups = %2$s;
+        "length(sample_nobs) = %1$s but sample_cov implies ngroups = %2$s;
         please provide the number of observations for each group.",
         length(sample_nobs), ngroups))
     }
@@ -310,7 +321,7 @@ lav_lavdata <- function(data = NULL, # data.frame
     # if std.ov = TRUE, give a warning (suggested by Peter Westfall)
     if (std_ov && !lavoptions$correlation) {
       lav_msg_warn(gettext(
-        "std.ov argument is ignored if only sample statistics are provided."))
+        "std_ov argument is ignored if only sample statistics are provided."))
     }
 
     # check variances (new in 0.6-7)
@@ -405,7 +416,7 @@ lav_lavdata <- function(data = NULL, # data.frame
       } else {
         # check if length(level.label) = 1 + length(cluster)
         if (length(level_label) != length(cluster) + 1L) {
-          lav_msg_stop(gettext("length(level.label) != length(cluster) + 1L"))
+          lav_msg_stop(gettext("length(level_label) != length(cluster) + 1L"))
         }
         # nothing to do
       }
@@ -547,6 +558,22 @@ lav_lavdata <- function(data = NULL, # data.frame
 }
 
 
+# are the (modeled) data complete, i.e., without any missing values in the
+# observed variables (y and x) of any group? (TRUE for moment-based input)
+# note: when the data are complete, pairwise deletion is identical to
+# listwise deletion
+lav_data_complete <- function(lavdata = NULL) {
+  for (g in seq_len(lavdata@ngroups)) {
+    if (length(lavdata@X) >= g && anyNA(lavdata@X[[g]])) {
+      return(FALSE)
+    }
+    if (length(lavdata@eXo) >= g && anyNA(lavdata@eXo[[g]])) {
+      return(FALSE)
+    }
+  }
+  TRUE
+}
+
 # validate the aux= argument and return the names of the auxiliary variables
 # that can actually be used in the current configuration
 #
@@ -625,6 +652,7 @@ lav_data_full <- function(data = NULL, # data.frame
                           ov_names_l = list(), # var per level
                           ov_names_aux = character(0L), # auxiliary variables
                           std_ov = FALSE, # standardize ov's?
+                          std_ov_x_only = FALSE, # only the exo x (D-aug ML)
                           correlation_ov = character(0L), # std only these
                           missing = "listwise", # remove missings?
                           allow_single_case = FALSE, # allow single case?
@@ -668,14 +696,14 @@ lav_data_full <- function(data = NULL, # data.frame
       # any groups left?
       if (length(group_label) == 0L) {
         lav_msg_stop(gettext(
-          "no group levels left; check the group.label argument"))
+          "no group levels left; check the group_label argument"))
       }
     }
     ngroups <- length(group_label)
   } else {
     if (length(group_label) > 0L) {
       lav_msg_warn(gettext(
-       "`group.label' argument will be ignored if `group' argument is missing"))
+       "`group_label' argument will be ignored if `group' argument is missing"))
     }
     ngroups <- 1L
     group_label <- character(0L)
@@ -746,7 +774,7 @@ lav_data_full <- function(data = NULL, # data.frame
       } else {
         # check if length(level.label) = 1 + length(cluster)
         if (length(level_label) != length(cluster) + 1L) {
-          lav_msg_stop(gettext("length(level.label) != length(cluster) + 1L"))
+          lav_msg_stop(gettext("length(level_label) != length(cluster) + 1L"))
         }
         # nothing to do
       }
@@ -759,7 +787,7 @@ lav_data_full <- function(data = NULL, # data.frame
   } else {
     if (length(level_label) > 0L) {
       lav_msg_warn(gettext(
-       "`level.label' argument will be ignored if `cluster' argument is missing"
+       "`level_label' argument will be ignored if `cluster' argument is missing"
       ))
     }
     nlevels <- 1L
@@ -1074,7 +1102,7 @@ lav_data_full <- function(data = NULL, # data.frame
         if ((nobs[[g]] < norig[[g]])) {
           lav_msg_warn(gettextf(
               "%1$s cases were deleted in group %2$s  due to missing values
-              in  exogenous variable(s), while fixed.x = TRUE.",
+              in  exogenous variable(s), while fixed_x = TRUE.",
               (norig[[g]] - nobs[[g]]), group_label[g]))
         }
       } else {
@@ -1104,7 +1132,7 @@ lav_data_full <- function(data = NULL, # data.frame
         if ((nobs[[g]] < norig[[g]])) {
           lav_msg_warn(
             gettextf("%s cases were deleted due to missing values in
-                     exogenous variable(s), while fixed.x = TRUE.",
+                     exogenous variable(s), while fixed_x = TRUE.",
                      (norig[[g]] - nobs[[g]])))
         }
       } else {
@@ -1197,13 +1225,28 @@ lav_data_full <- function(data = NULL, # data.frame
       if (length(correlation_ov) > 0L && length(num_idx) > 0L) {
         num_idx <- num_idx[ov$name[num_idx] %in% correlation_ov]
       }
+      # Delta-augmented ML + conditional.x: only the exogenous x variables
+      # are standardized at the data level
+      if (std_ov_x_only) {
+        num_idx <- integer(0L)
+      }
       if (length(num_idx) > 0L) {
         x[[g]][, num_idx] <-
           scale(x[[g]][, num_idx, drop = FALSE])[, , drop = FALSE]
         # three copies are made!!!!!
       }
       if (length(exo_idx) > 0L) {
-        exo[[g]] <- scale(exo[[g]])[, , drop = FALSE]
+        if (length(correlation_ov) > 0L) {
+          # partial correlation structure: only standardize the listed
+          # exogenous variables, leave the others in their original metric
+          ex_std <- which(ov_names_x[[g]] %in% correlation_ov)
+          if (length(ex_std) > 0L) {
+            exo[[g]][, ex_std] <-
+              scale(exo[[g]][, ex_std, drop = FALSE])[, , drop = FALSE]
+          }
+        } else {
+          exo[[g]] <- scale(exo[[g]])[, , drop = FALSE]
+        }
       }
     }
 
@@ -1463,7 +1506,7 @@ lav_data_full <- function(data = NULL, # data.frame
       }
     } else {
       lav_msg_stop(gettext(
-        "sampling.weights.normalization should be total, group or none."))
+        "sampling_weights_normalization should be total, group or none."))
     }
   }
 

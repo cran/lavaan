@@ -1,5 +1,45 @@
 # lav_options specific per estimator in separate functions LDW 06/04/2024
 
+# canonical names of the elements of estimator.args, for all estimators.
+# lavOptions() passes the user-supplied estimator.args through
+# lav_args_canonical() with these names, so that both the dot.case and the
+# snake_case spelling of an element are accepted; the canonical spelling is
+# what the estimator-specific code below reads, and what is stored in
+# @Options$estimator.args. Add new elements here.
+lav_options_estimator_args_names <- function() {
+  c(
+    # GLS
+    "gls.v11.mplus",
+    # DLS
+    "dls_a", "dls_gamma_nt", "dls_ftimes_nminus1",
+    # FABIN2/FABIN3, BENTLER1982
+    "thetapsi_method", "GLS", "quadprog",
+    # MGM
+    "zero_after_efa", "psi_mapping",
+    "crossload_detect", "crossload_epc", "crossload_z", "crossload_max",
+    "mgm_varcov", "mgm_gamma", "mgm_jacobian",
+    # JS/JSA
+    "js_small_sample", "js_theta", "js_theta_bounds", "js_theta_values",
+    "js_varcov_method", "js_gamma", "js_jacobian", "js_mean_structure",
+    "js_vcov_gamma_modelbased",
+    # IV
+    "iv_method", "iv_fuller_c", "iv_samplestats", "iv_varcov_method",
+    "iv_sargan", "iv_sargan_adjust", "iv_weak", "iv_weak_threshold",
+    "iv_mean_structure", "iv_mimic_ml", "iv_vcov_stage1", "iv_vcov_stage2",
+    "iv_vcov_gamma_modelbased", "iv_vcov_jaca_numerical",
+    "iv_vcov_jacb_numerical", "iv_vcov_jack_numerical",
+    # RBM
+    "rbm_method"
+  )
+}
+
+# canonical (dot.case) names of the elements of optim.bounds
+lav_options_optim_bounds_names <- function() {
+  c("lower", "upper", "lower_factor", "upper_factor",
+    "min_reliability_marker", "min_var_ov", "min_var_lv_exo",
+    "min_var_lv_endo", "max_r2_lv_endo")
+}
+
 lav_options_est_ml <- function(opt) {
   # ML and friends: MLF, MLM, MLMV, MLMVS, MLR                     ####
   # se
@@ -40,6 +80,25 @@ lav_options_est_ml <- function(opt) {
     if (opt$estimator %in% c("ml", "mlf")) {
       if (opt$test[1] == "default") {
         opt$test <- "standard"
+        # new in 0.7-3: add Browne's residual test as an additional
+        # default test statistic (its type I error rates are much closer
+        # to the nominal level than those of the standard LRT), but only
+        # in settings where it is available:
+        # - not for multilevel data (not supported)
+        # - not when missing = "pairwise" (no suitable Gamma)
+        # - with sampling weights, all NT statistics (including the
+        #   standard test) are inflated; use the ADF-based version
+        #   instead (as does estimator = "GLS"), which needs complete
+        #   data and joint (non-conditional.x) moments
+        if (!isTRUE(opt$.multilevel) && opt$missing != "pairwise") {
+          if (isTRUE(opt$.sampling.weights)) {
+            if (opt$missing == "listwise" && !isTRUE(opt$conditional.x)) {
+              opt$test <- c("standard", "browne.residual.adf")
+            }
+          } else {
+            opt$test <- c("standard", "browne.residual.nt.model")
+          }
+        }
       } # else {
       #    opt$test <- union("standard", opt$test)
       # }
@@ -270,46 +329,46 @@ lav_options_est_dls <- function(opt) {
   # estimator.args
   if (is.null(opt$estimator.args)) {
     opt$estimator.args <- list(
-      dls.a = 1.0, dls.GammaNT = "model",
-      dls.FtimesNmin1 = FALSE
+      dls_a = 1.0, dls_gamma_nt = "model",
+      dls_ftimes_nminus1 = FALSE
     )
   } else {
-    if (is.null(opt$estimator.args$dls.a)) {
-      opt$estimator.args$dls.a <- 1.0
+    if (is.null(opt$estimator.args$dls_a)) {
+      opt$estimator.args$dls_a <- 1.0
     } else {
-      stopifnot(is.numeric(opt$estimator.args$dls.a))
-      if (opt$estimator.args$dls.a < 0.0 ||
-          opt$estimator.args$dls.a > 1.0) {
+      stopifnot(is.numeric(opt$estimator.args$dls_a))
+      if (opt$estimator.args$dls_a < 0.0 ||
+          opt$estimator.args$dls_a > 1.0) {
         lav_msg_stop(gettext(
-          "dls.a value in estimator.args must be between 0 and 1."))
+          "dls_a value in estimator_args must be between 0 and 1."))
       }
     }
-    if (is.null(opt$estimator.args$dls.GammaNT)) {
-      opt$estimator.args$dls.GammaNT <- "model"
+    if (is.null(opt$estimator.args$dls_gamma_nt)) {
+      opt$estimator.args$dls_gamma_nt <- "model"
     } else {
-      stopifnot(is.character(opt$estimator.args$dls.GammaNT))
-      opt$estimator.args$dls.GammaNT <-
-        tolower(opt$estimator.args$dls.GammaNT)
-      if (!opt$estimator.args$dls.GammaNT %in% c("sample", "model")) {
+      stopifnot(is.character(opt$estimator.args$dls_gamma_nt))
+      opt$estimator.args$dls_gamma_nt <-
+        tolower(opt$estimator.args$dls_gamma_nt)
+      if (!opt$estimator.args$dls_gamma_nt %in% c("sample", "model")) {
         lav_msg_stop(gettextf(
-          "dls.GammaNT value in estimator.args must be either %s.",
+          "dls_gamma_nt value in estimator_args must be either %s.",
           lav_msg_view(c("sample", "model"), log_sep = "or")))
       }
     }
-    if (is.null(opt$estimator.args$dls.FtimesNminus1)) {
-      opt$estimator.args$dls.FtimesNminus1 <- FALSE
+    if (is.null(opt$estimator.args$dls_ftimes_nminus1)) {
+      opt$estimator.args$dls_ftimes_nminus1 <- FALSE
     } else {
-      stopifnot(is.logical(opt$estimator.args$dls.FtimesNminus1))
+      stopifnot(is.logical(opt$estimator.args$dls_ftimes_nminus1))
     }
   }
-  if (opt$estimator.args$dls.GammaNT == "sample") {
+  if (opt$estimator.args$dls_gamma_nt == "sample") {
     if (opt$optim.method %in% c("nlminb", "gn")) {
       # nothing to do
     } else if (opt$optim.method == "default") {
       opt$optim.method <- "gn"
     } else {
       lav_msg_stop(gettext(
-        "optim.method must be either nlminb or gn if estimator is DLS."))
+        "optim_method must be either nlminb or gn if estimator is DLS."))
     }
   } else {
     if (opt$optim.method %in% c("gn")) {
@@ -320,7 +379,7 @@ lav_options_est_dls <- function(opt) {
       opt$optim.gradient <- "numerical"
     } else {
       lav_msg_stop(gettext(
-        "optim.method must be either nlminb or gn if estimator is DLS."))
+        "optim_method must be either nlminb or gn if estimator is DLS."))
     }
   }
   opt
@@ -328,6 +387,11 @@ lav_options_est_dls <- function(opt) {
 
 lav_options_est_dwls <- function(opt) {
   # DWLS, WLSM, WLSMV, WLSMVS                                      ####
+  # two-stage missing data (plain DWLS only; the scaled variants are
+  # rejected in lav_options_set()): see lav_options_est_gls()
+  if (any(opt$missing == c("two.stage", "robust.two.stage"))) {
+    return(opt)
+  }
   # new in 0.6-17: if !categorical, give a warning
   # changed in 0.7-1: catch this earlier
   #if (!opt$.categorical) {
@@ -365,7 +429,13 @@ lav_options_est_dwls <- function(opt) {
   if (!opt$test[1] == "none") {
     if (opt$estimator == "dwls") {
       if (opt$test[1] == "default" && !opt$.categorical) {
-        if (opt$se == "robust.sem") { # user-specified?
+        if (opt$correlation) {
+          # the browne.residual.* tests are not available for correlation
+          # structures on this route (the residual vector and the
+          # correlation-structure Gamma do not match); use the standard
+          # test instead
+          opt$test <- "standard"
+        } else if (opt$se == "robust.sem") { # user-specified?
           opt$test <- "browne.residual.adf" # new in 0.7-1
           opt$standard.test <- "browne.residual.adf"
           opt$scaled.test <- "browne.residual.adf"
@@ -438,7 +508,13 @@ lav_options_est_uls <- function(opt) {
   if (!opt$test[1] == "none") {
     if (opt$estimator == "uls") {
       if (opt$test[1] == "default" && !opt$.categorical) {
-        if (opt$se == "robust.sem") { # user-specified?
+        if (opt$correlation) {
+          # the browne.residual.* tests are not available for correlation
+          # structures on this route (the residual vector and the
+          # correlation-structure Gamma do not match); use the standard
+          # test instead
+          opt$test <- "standard"
+        } else if (opt$se == "robust.sem") { # user-specified?
           opt$test <- "browne.residual.adf" # new in 0.7-1
           opt$standard.test <- "browne.residual.adf"
           opt$scaled.test <- "browne.residual.adf"
@@ -560,6 +636,13 @@ lav_options_est_mml <- function(opt) {
     opt$information[2] <- "observed"
   }
   # test
+  if (!all(opt$test %in% c("default", "none", "standard"))) {
+    lav_msg_warn(gettextf(
+      "test statistic(s) %s not available with estimator = \"MML\";
+       no test statistic will be computed.",
+      lav_msg_view(opt$test[!opt$test %in%
+                            c("default", "none", "standard")], "none")))
+  }
   opt$test <- "none"
   # link
   if (opt$link == "default") {
@@ -583,45 +666,111 @@ lav_options_est_mml <- function(opt) {
 lav_options_est_fabin <- function(opt) {
   # FABIN, MULTIPLE-GROUP-METHOD (MGM), BENTLER1982, ...           ####
   # experimental, for cfa or sam only
-  # se
-  if (opt$se == "default") {
-    opt$se <- "none"
+  mgm_flag <- lav_options_estimatorgroup(opt$estimator) == "MGM"
+
+  # missing data (MGM only)
+  # - two.stage / robust.two.stage: use the (saturated) EM moments of the
+  #   unrestricted (h1) model for point estimation (they replace the
+  #   sample statistics), with standard errors based on the two-stage
+  #   moment covariance (see lav_noniter_vcov()); missing = "ml" is
+  #   mapped to "two.stage" in lav_options()
+  # - anything else falls back to listwise deletion
+  two_stage <- mgm_flag &&
+    any(opt$missing == c("two.stage", "robust.two.stage"))
+  if (!two_stage) {
+    opt$missing <- "listwise" # for now
+  }
+
+  # se: the general missing = two.stage handling (in lav_options()) sets
+  # se to (robust.)two.stage, but the MGM standard errors have their own
+  # machinery that reads opt$missing to pick the two-stage moment
+  # covariance; reset to "standard" here
+  if (any(opt$se == c("default", "two.stage", "robust.two.stage"))) {
+    # the MGM estimator has delta-method standard errors over the sample
+    # moments (lav_noniter_vcov); the other noniterative estimators in
+    # this family do not (yet)
+    if (mgm_flag) {
+      opt$se <- "standard"
+    } else {
+      opt$se <- "none"
+    }
+  } else if (opt$se == "robust") {
+    if (!mgm_flag) {
+      # only the MGM estimator has the robust (ADF-Gamma) flavor
+      lav_msg_stop(gettextf(
+        "estimator %s does not support se = \"robust\".",
+        lav_options_estimatorgroup(opt$estimator)))
+    } else if (two_stage) {
+      # under two-stage missing data the moment ACOV is governed by the
+      # missing= argument (two.stage vs robust.two.stage), not by the
+      # Gamma flavor
+      lav_msg_warn(gettext(
+        "se = \"robust\" is not available with two-stage missing data;
+         use missing = \"robust.two.stage\" for the robust two-stage
+         moment covariance. Se is set to \"standard\"."))
+      opt$se <- "standard"
+    }
   }
   # bounds
   if (!is.null(opt$bounds) && opt$bounds == "default" &&
       length(opt$optim.bounds) == 0L) {
     opt$bounds <- "standard"
   }
-  # test
-  if (opt$test == "default") {
+  # test: for MGM only the Browne residual tests are meaningful; the
+  # default is the normal-theory version (as for the IV/JS estimators).
+  # With missing data the sample-based version is not available, so use
+  # the model-based variant.
+  if (mgm_flag) {
+    # test = "standard" (eg inherited from a parent sam() call, where the
+    # measurement blocks receive the resolved options of the joint model)
+    # is treated as the default: the browne test IS the standard test for
+    # this estimator
+    if ((length(opt$test) == 1L &&
+         any(opt$test == c("default", "standard"))) || two_stage) {
+      opt$test <- if (two_stage) {
+        "browne.residual.nt.model"
+      } else {
+        "browne.residual.nt" # sample-based (also for the baseline)
+      }
+    } else if (!all(opt$test %in% c(
+      "none", "browne.residual.nt", "browne.residual.adf",
+      "browne.residual.nt.model", "browne.residual.adf.model"
+    ))) {
+      lav_msg_warn(gettext(
+        "estimator MGM only supports the browne.residual.nt/adf test
+         statistics; test is set to \"none\"."))
+      opt$test <- "none"
+    }
+    if (length(opt$test) > 0L && opt$test[1] != "none") {
+      opt$standard.test <- opt$test[1]
+    }
+  } else if (opt$test == "default") {
     opt$test <- "none" # for now
   }
-  # missing
-  opt$missing <- "listwise" # for now (until we have two-stage working)
   # options for fabin
   if (lav_options_estimatorgroup(opt$estimator) %in% c("FABIN2", "FABIN3")) {
     if (is.null(opt$estimator.args)) {
-      opt$estimator.args <- list(thetapsi.method = "GLS")
+      opt$estimator.args <- list(thetapsi_method = "GLS")
     } else {
-      if (is.null(opt$estimator.args$thetapsi.method)) {
-        opt$estimator.args$thetapsi.method <- "GLS"
+      if (is.null(opt$estimator.args$thetapsi_method)) {
+        opt$estimator.args$thetapsi_method <- "GLS"
       } else {
-        opt$estimator.args$thetapsi.method <-
-          toupper(opt$estimator.args$thetapsi.method)
-        if (opt$estimator.args$thetapsi.method %in% c(
+        opt$estimator.args$thetapsi_method <-
+          toupper(opt$estimator.args$thetapsi_method)
+        if (opt$estimator.args$thetapsi_method %in% c(
           "ULS",
           "GLS", "WLS", "ULS.ML", "GLS.ML", "WLS.ML"
         )) {
-          if (opt$estimator.args$thetapsi.method == "WLS") {
-            opt$estimator.args$thetapsi.method <- "GLS"
+          if (opt$estimator.args$thetapsi_method == "WLS") {
+            opt$estimator.args$thetapsi_method <- "GLS"
           }
-          if (opt$estimator.args$thetapsi.method == "WLS.ML") {
-            opt$estimator.args$thetapsi.method <- "GLS.ML"
+          if (opt$estimator.args$thetapsi_method == "WLS.ML") {
+            opt$estimator.args$thetapsi_method <- "GLS.ML"
           }
         } else {
           lav_msg_stop(gettextf(
-            "unknown value for estimator.args$thetapsi.method option: %s.",
-            opt$estimator.args$thetapsi.method))
+            "unknown value for estimator_args$thetapsi_method option: %s.",
+            opt$estimator.args$thetapsi_method))
         }
       }
     }
@@ -642,22 +791,101 @@ lav_options_est_fabin <- function(opt) {
   # options for guttman1952 multiple group method
   if (lav_options_estimatorgroup(opt$estimator) == "MGM") {
     if (is.null(opt$estimator.args)) {
-      opt$estimator.args <- list(
-        zero.after.efa = TRUE,
-        psi.mapping = FALSE,
-        quadprog = FALSE
-      )
-    } else {
-      if (is.null(opt$estimator.args$zero.after.efa)) {
-        opt$estimator.args$zero.after.efa <- TRUE
-      }
-      if (is.null(opt$estimator.args$psi.mapping)) {
-        opt$estimator.args$psi.mapping <- FALSE
-      }
-      if (is.null(opt$estimator.args$quadprog)) {
-        opt$estimator.args$quadprog <- FALSE
-      }
+      opt$estimator.args <- list()
     }
+    # NOTE: read with [[ ]] -- $ would partially match
+    if (is.null(opt$estimator.args[["zero_after_efa"]])) {
+      opt$estimator.args$zero_after_efa <- TRUE
+    }
+    if (is.null(opt$estimator.args[["psi_mapping"]])) {
+      opt$estimator.args$psi_mapping <- FALSE
+    }
+    if (is.null(opt$estimator.args[["quadprog"]])) {
+      opt$estimator.args$quadprog <- FALSE
+    }
+    # data-driven cross-loading detection: when a fixed-to-zero loading is
+    # clearly nonzero (per an EPC + z screen on the residuals), free it and
+    # refit, so the factor covariances are not biased by the omitted
+    # cross-loading. Off by default (it respecifies the user's model).
+    # crossload_epc = minimum |EPC| (the freed loading must be this far from
+    # zero), crossload_z = minimum |z| (n-aware significance screen),
+    # crossload_max = maximum number of cross-loadings to free.
+    # (snake_case spellings were mapped to these names by
+    # lav_args_canonical() in lavOptions())
+    if (is.null(opt$estimator.args[["crossload_detect"]])) {
+      opt$estimator.args$crossload_detect <- FALSE
+    }
+    if (is.null(opt$estimator.args[["crossload_epc"]])) {
+      opt$estimator.args$crossload_epc <- 0.10
+    }
+    if (is.null(opt$estimator.args[["crossload_z"]])) {
+      opt$estimator.args$crossload_z <- 3
+    }
+    if (is.null(opt$estimator.args[["crossload_max"]])) {
+      opt$estimator.args$crossload_max <- 5L
+    } else {
+      opt$estimator.args$crossload_max <-
+        as.integer(opt$estimator.args[["crossload_max"]])
+    }
+    # second stage for the variances/covariances (as in the IV/JS
+    # estimators): "none" (classic MGM), or one of "ULS"/"GLS"/"RLS"/"2RLS";
+    # the default ("default") becomes "RLS" when the model contains
+    # residual covariances (which the classic computation cannot handle),
+    # and "none" otherwise
+    if (is.null(opt$estimator.args[["mgm_varcov"]])) {
+      opt$estimator.args$mgm_varcov <- "default"
+    }
+    opt$estimator.args$mgm_varcov <-
+      toupper(opt$estimator.args[["mgm_varcov"]])
+    if (!opt$estimator.args[["mgm_varcov"]] %in%
+          c("DEFAULT", "NONE", "ULS", "GLS", "RLS", "2RLS")) {
+      lav_msg_stop(gettextf(
+        "unknown value for estimator_args$mgm_varcov option: %s.",
+        opt$estimator.args[["mgm_varcov"]]))
+    }
+    # moment covariance (Gamma) flavor for the delta-method standard
+    # errors: "nt" (normal-theory, default) or "adf" (distribution-free;
+    # equals the infinitesimal-jackknife covariance of the estimator)
+    mgm_gamma_user <- !is.null(opt$estimator.args[["mgm_gamma"]])
+    if (!mgm_gamma_user) {
+      opt$estimator.args$mgm_gamma <- "nt"
+    }
+    opt$estimator.args$mgm_gamma <-
+      tolower(opt$estimator.args[["mgm_gamma"]])
+    if (!opt$estimator.args[["mgm_gamma"]] %in% c("nt", "adf")) {
+      lav_msg_stop(gettextf(
+        "unknown value for estimator_args$mgm_gamma option: %s.",
+        opt$estimator.args[["mgm_gamma"]]))
+    }
+    # se = "robust": the delta-method standard errors with the ADF
+    # (distribution-free) moment ACOV -- the infinitesimal-jackknife
+    # (sandwich) flavor of this estimator family
+    if (opt$se == "robust") {
+      if (mgm_gamma_user &&
+          opt$estimator.args[["mgm_gamma"]] == "nt") {
+        lav_msg_warn(gettext(
+          "se = \"robust\" overrides estimator_args$mgm_gamma = \"nt\";
+           using the ADF moment covariance."))
+      }
+      opt$estimator.args$mgm_gamma <- "adf"
+    }
+    # Jacobian of the estimation map for the delta-method standard
+    # errors: "analytic" (default; classic branch, with an automatic
+    # numerical fallback for the other branches) or "numeric"
+    if (is.null(opt$estimator.args[["mgm_jacobian"]])) {
+      opt$estimator.args$mgm_jacobian <- "analytic"
+    }
+    opt$estimator.args$mgm_jacobian <-
+      tolower(opt$estimator.args[["mgm_jacobian"]])
+    if (!opt$estimator.args[["mgm_jacobian"]] %in%
+          c("analytic", "numeric")) {
+      lav_msg_stop(gettextf(
+        "unknown value for estimator_args$mgm_jacobian option: %s.",
+        opt$estimator.args[["mgm_jacobian"]]))
+    }
+    # simple (a == b) equality constraints (e.g., group.equal = "loadings")
+    # are handled by a pooled solve; represent them compactly
+    opt$ceq.simple <- TRUE
   }
   # brute-force override
   opt$optim.method <- "noniter"
@@ -665,13 +893,213 @@ lav_options_est_fabin <- function(opt) {
   opt
 }
 
+lav_options_est_js <- function(opt) {
+  # James-Stein (JS) and aggregated James-Stein (JSA)                ####
+  # Burghgraeve, De Neve & Rosseel (2021)
+  label <- lav_options_estimatorgroup(opt$estimator)
+
+  if (isTRUE(opt$.categorical)) {
+    lav_msg_stop(gettextf(
+      "estimator %s does not support categorical data (yet).", label))
+  }
+  if (isTRUE(opt$.multilevel)) {
+    lav_msg_stop(gettextf(
+      "estimator %s does not support multilevel data (yet).", label))
+  }
+
+  # the JS estimator.args use snake_case names (dot.case spellings were
+  # mapped to them by lav_args_canonical() in lavOptions())
+
+  # brute-force override
+  opt$optim.method <- "noniter"
+  opt$start <- "simple"
+  # the estimator relies on the scaling-indicator convention for the means:
+  # E(eta) = E(y_marker), so the marker intercepts are fixed to zero and the
+  # latent means are freed
+  opt$marker.int.zero <- TRUE
+  opt$fixed.x <- FALSE # for now
+  opt$loglik <- FALSE
+
+  # ceq.simple lets the equation-by-equation estimator honor simple equality
+  # constraints via a pooled (system) solve -- see
+  # lav_sem_miiv_pool_directed()
+  opt$ceq.simple <- TRUE
+
+  # missing data
+  # - two.stage / robust.two.stage: use the (saturated) EM moments for point
+  #   estimation, with standard errors based on the two-stage moment
+  #   covariance (see lav_sem_js_vcov()); anything else falls back to
+  #   listwise deletion
+  two_stage <- any(opt$missing == c("two.stage", "robust.two.stage"))
+  if (!two_stage) {
+    opt$missing <- "listwise" # for now
+  }
+
+  # se: delta-method standard errors over the sample moments (the estimator
+  # has its own machinery; see lav_sem_js_vcov). The general missing =
+  # two.stage handling (in lav_options()) sets se to (robust.)two.stage;
+  # reset to "standard" (the JS machinery reads opt$missing to pick the
+  # two-stage moment covariance)
+  if (any(opt$se == c("default", "two.stage", "robust.two.stage"))) {
+    opt$se <- "standard"
+  } else if (opt$se == "robust" && two_stage) {
+    # under two-stage missing data the moment ACOV is governed by the
+    # missing= argument (two.stage vs robust.two.stage), not by the
+    # Gamma flavor
+    lav_msg_warn(gettext(
+      "se = \"robust\" is not available with two-stage missing data;
+       use missing = \"robust.two.stage\" for the robust two-stage moment
+       covariance. Se is set to \"standard\"."))
+    opt$se <- "standard"
+  } else if (!opt$se %in% c("none", "standard", "robust", "bootstrap")) {
+    lav_msg_warn(gettextf(
+      "estimator %s only supports se = \"standard\", \"robust\",
+       \"bootstrap\" or \"none\"; se is set to \"standard\".", label))
+    opt$se <- "standard"
+  }
+  # bounds
+  if (!is.null(opt$bounds) && opt$bounds == "default" &&
+      length(opt$optim.bounds) == 0L) {
+    opt$bounds <- "standard"
+  }
+  # test: only the Browne residual tests are meaningful for this estimator;
+  # the default is the normal-theory version (as for the IV estimator).
+  # With missing data the sample-based version is not available, so use the
+  # model-based variant.
+  if ((length(opt$test) == 1L && opt$test == "default") || two_stage) {
+    opt$test <- if (two_stage) {
+      "browne.residual.nt.model"
+    } else {
+      "browne.residual.nt" # sample-based (also for the baseline)
+    }
+  } else if (!all(opt$test %in% c(
+    "none", "browne.residual.nt", "browne.residual.adf",
+    "browne.residual.nt.model", "browne.residual.adf.model"
+  ))) {
+    lav_msg_warn(gettextf(
+      "estimator %s only supports the browne.residual.nt/adf test
+       statistics; test is set to \"none\".", label))
+    opt$test <- "none"
+  }
+  if (length(opt$test) > 0L && opt$test[1] != "none") {
+    opt$standard.test <- opt$test[1]
+  }
+
+  # estimator options
+  # NOTE: read with [[ ]] -- $ would partially match (e.g. ea$js_theta
+  # picks up js_theta_bounds when js_theta itself is absent)
+  ea <- opt$estimator.args
+  if (is.null(ea)) {
+    ea <- list()
+  }
+  if (is.null(ea[["js_small_sample"]])) {
+    ea$js_small_sample <- TRUE
+  } else if (!is.logical(ea[["js_small_sample"]])) {
+    lav_msg_stop(gettext(
+      "js_small_sample in estimator_args must be TRUE or FALSE."))
+  }
+  if (is.null(ea[["js_theta"]])) {
+    ea$js_theta <- "spearman"
+  } else {
+    ea$js_theta <- tolower(ea[["js_theta"]])
+    if (!ea[["js_theta"]] %in% c("spearman", "user")) {
+      lav_msg_stop(gettextf(
+        "js_theta value in estimator_args must be either %s.",
+        lav_msg_view(c("spearman", "user"), log_sep = "or")))
+    }
+  }
+  if (ea[["js_theta"]] == "user") {
+    values <- ea[["js_theta_values"]]
+    if (is.null(values) || !is.numeric(values) || is.null(names(values))) {
+      lav_msg_stop(gettext(
+        "js_theta = \"user\" requires js_theta_values in estimator_args: a
+         named numeric vector with the residual variances of the
+         indicators."))
+    }
+  }
+  if (is.null(ea[["js_theta_bounds"]])) {
+    ea$js_theta_bounds <- "wide"
+  } else {
+    ea$js_theta_bounds <- tolower(ea[["js_theta_bounds"]])
+    if (!ea[["js_theta_bounds"]] %in% c("wide", "standard", "none")) {
+      lav_msg_stop(gettextf(
+        "js_theta_bounds value in estimator_args must be either %s.",
+        lav_msg_view(c("wide", "standard", "none"), log_sep = "or")))
+    }
+  }
+  js_gamma_user <- !is.null(ea[["js_gamma"]])
+  if (is.null(ea[["js_gamma"]])) {
+    ea$js_gamma <- "nt"
+  } else {
+    ea$js_gamma <- tolower(ea[["js_gamma"]])
+    if (!ea[["js_gamma"]] %in% c("nt", "adf")) {
+      lav_msg_stop(gettextf(
+        "js_gamma value in estimator_args must be either %s.",
+        lav_msg_view(c("nt", "adf"), log_sep = "or")))
+    }
+  }
+  # se = "robust": the delta-method standard errors with the ADF
+  # (distribution-free) moment ACOV -- the infinitesimal-jackknife
+  # (sandwich) flavor of this estimator family
+  if (opt$se == "robust") {
+    if (js_gamma_user && ea[["js_gamma"]] == "nt") {
+      lav_msg_warn(gettext(
+        "se = \"robust\" overrides estimator_args$js_gamma = \"nt\";
+         using the ADF moment covariance."))
+    }
+    ea$js_gamma <- "adf"
+  }
+  if (is.null(ea[["js_vcov_gamma_modelbased"]])) {
+    ea$js_vcov_gamma_modelbased <- TRUE
+  } else if (!is.logical(ea[["js_vcov_gamma_modelbased"]])) {
+    lav_msg_stop(gettext(
+      "js_vcov_gamma_modelbased in estimator_args must be TRUE or FALSE."))
+  }
+  if (is.null(ea[["js_varcov_method"]])) {
+    ea$js_varcov_method <- "RLS"
+  } else {
+    ea$js_varcov_method <- toupper(ea[["js_varcov_method"]])
+    if (!ea[["js_varcov_method"]] %in%
+          c("ULS", "GLS", "2RLS", "RLS", "NONE")) {
+      lav_msg_stop(gettextf(
+        "js_varcov_method value in estimator_args must be either %s.",
+        lav_msg_view(c("ULS", "GLS", "2RLS", "RLS", "NONE"), log_sep = "or")))
+    }
+  }
+  if (is.null(ea[["js_mean_structure"]])) {
+    ea$js_mean_structure <- "wls"
+  } else {
+    ea$js_mean_structure <- tolower(ea[["js_mean_structure"]])
+    if (!ea[["js_mean_structure"]] %in% c("wls", "moments")) {
+      lav_msg_stop(gettextf(
+        "js_mean_structure value in estimator_args must be either %s.",
+        lav_msg_view(c("wls", "moments"), log_sep = "or")))
+    }
+  }
+  if (is.null(ea[["js_jacobian"]])) {
+    ea$js_jacobian <- "analytic"
+  } else {
+    ea$js_jacobian <- tolower(ea[["js_jacobian"]])
+    # accept 'numerical' as an alias
+    if (ea[["js_jacobian"]] == "numerical") {
+      ea$js_jacobian <- "numeric"
+    }
+    if (!ea[["js_jacobian"]] %in% c("analytic", "numeric")) {
+      lav_msg_stop(gettextf(
+        "js_jacobian value in estimator_args must be either %s.",
+        lav_msg_view(c("analytic", "numeric"), log_sep = "or")))
+    }
+  }
+  opt$estimator.args <- ea
+
+  opt
+}
+
 lav_options_est_iv <- function(opt) {
   # (MI)IV-2SLS and friends                                          ####
 
-  # the IV estimator.args use snake_case names
-  if (is.list(opt$estimator.args) && length(opt$estimator.args) > 0L) {
-    opt$estimator.args <- lav_snake_case(opt$estimator.args)
-  }
+  # the IV estimator.args use snake_case names (dot.case spellings were
+  # mapped to them by lav_args_canonical() in lavOptions())
 
   # brute-force override
   opt$optim.method <- "noniter"
@@ -703,6 +1131,15 @@ lav_options_est_iv <- function(opt) {
   # "standard" here
   if (any(opt$se == c("default", "two.stage", "robust.two.stage"))) {
     opt$se <- "standard" # for now
+  } else if (opt$se == "robust") {
+    # the IV standard errors pick their moment ACOV internally (ADF for
+    # categorical data, two-stage under two-stage missing data,
+    # normal-theory otherwise); a distribution-free flavor for complete
+    # continuous data is not available (yet)
+    lav_msg_stop(gettext(
+      "se = \"robust\" is not available (yet) for estimator IV; note that
+       with categorical data the IV standard errors already use the ADF
+       moment covariance."))
   }
   # bounds
   if (!is.null(opt$bounds) && opt$bounds == "default" &&
@@ -745,6 +1182,7 @@ lav_options_est_iv <- function(opt) {
   if (is.null(opt$estimator.args)) {
     # create default list
     opt$estimator.args <- list(iv_method = "2SLS",
+                               iv_fuller_c = 1,
                                iv_samplestats = TRUE,
                                iv_varcov_method = "RLS",
                                iv_sargan = TRUE,
@@ -761,8 +1199,21 @@ lav_options_est_iv <- function(opt) {
   } else {
     if (is.null(opt$estimator.args$iv_method)) {
       opt$estimator.args$iv_method <- "2SLS"
-    } else if (!opt$estimator.args$iv_method %in% "2SLS") {
-      lav_msg_stop(gettext("iv_method should be 2SLS (for now)."))
+    } else if (!toupper(opt$estimator.args$iv_method) %in%
+               c("2SLS", "LIML", "FULLER")) {
+      lav_msg_stop(gettext("iv_method should be 2SLS, LIML or FULLER."))
+    } else {
+      opt$estimator.args$iv_method <- toupper(opt$estimator.args$iv_method)
+    }
+    # Fuller (1977) modification constant c: k = lambda - c/(N - nz - 1)
+    if (is.null(opt$estimator.args[["iv_fuller_c"]])) {
+      opt$estimator.args$iv_fuller_c <- 1
+    } else if (!is.numeric(opt$estimator.args[["iv_fuller_c"]]) ||
+               length(opt$estimator.args[["iv_fuller_c"]]) != 1L ||
+               !is.finite(opt$estimator.args[["iv_fuller_c"]]) ||
+               opt$estimator.args[["iv_fuller_c"]] <= 0) {
+      lav_msg_stop(gettext(
+        "iv_fuller_c should be a single positive number."))
     }
     if (is.null(opt$estimator.args$iv_samplestats)) {
       opt$estimator.args$iv_samplestats <- TRUE
@@ -888,7 +1339,7 @@ lav_options_est_iv <- function(opt) {
   opt
 }
 
-# normalize the rbm.method estimator.arg (short forms allowed)
+# normalize the rbm_method estimator.arg (short forms allowed)
 # ("none" is an undocumented value that falls back to plain ML; kept for
 #  debugging / parity checks)
 lav_options_est_rbm_method <- function(x) {
@@ -904,7 +1355,7 @@ lav_options_est_rbm_method <- function(x) {
     "implicit" # implicit, irbm, i
   } else {
     lav_msg_stop(gettextf(
-      "estimator.args$rbm.method must be one of %s.",
+      "estimator_args$rbm_method must be one of %s.",
       lav_msg_view(c("implicit", "explicit"), log_sep = "or")))
   }
 }
@@ -915,14 +1366,14 @@ lav_options_est_rbm <- function(opt) {
   # penalized-ML point estimation; the discrepancy, implied moments, loglik,
   # test and information matrices are all the ML ones, so we keep the estimator
   # as "ml" internally. The dedicated fit function is triggered in step 11 by
-  # the presence of estimator.args$rbm.method (the optimizer itself is nlminb).
+  # the presence of estimator.args$rbm_method (the optimizer itself is nlminb).
 
   # estimator.args
   if (is.null(opt$estimator.args)) {
-    opt$estimator.args <- list(rbm.method = "implicit")
+    opt$estimator.args <- list(rbm_method = "implicit")
   } else {
-    opt$estimator.args$rbm.method <-
-      lav_options_est_rbm_method(opt$estimator.args$rbm.method)
+    opt$estimator.args$rbm_method <-
+      lav_options_est_rbm_method(opt$estimator.args$rbm_method)
   }
 
   # information: the penalty/bias need the observed information
@@ -950,7 +1401,7 @@ lav_options_est_rbm <- function(opt) {
   }
 
   # the actual optimizer is nlminb (the rbm fit is triggered in step 11 by
-  # estimator.args$rbm.method)
+  # estimator.args$rbm_method)
   opt$optim.method <- "nlminb"
 
   # internally, treat as ML for all downstream machinery

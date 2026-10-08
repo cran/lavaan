@@ -101,7 +101,7 @@ lav_step02_options <- function(slot_options = NULL,
       # stop or warning?? stop for now (there could be more)
       lav_msg_stop(ngettext(length(wrong_idx),
         "unknown argument:", "unknown arguments:"),
-        lav_msg_view(dot_names[wrong_idx], "none", FALSE)
+        lav_msg_view(lav_msg_optnames(dot_names[wrong_idx]), "none", FALSE)
       )
     }
 
@@ -114,6 +114,9 @@ lav_step02_options <- function(slot_options = NULL,
     }
     if (is.list(dotdotdot$em.h1.args)) {
       dotdotdot$em.h1.args <- lav_snake_case(dotdotdot$em.h1.args)
+    }
+    if (is.list(dotdotdot$gn.args)) {
+      dotdotdot$gn.args <- lav_snake_case(dotdotdot$gn.args)
     }
     opt <- modifyList(opt, dotdotdot)
 
@@ -167,13 +170,18 @@ lav_step02_options <- function(slot_options = NULL,
       opt$.categorical <- FALSE
     }
 
-    # IV estimator: default to two-stage missing-data handling when the data
-    # contain missing values among the modeled variables and the user did not
-    # request a 'missing' option. (opt$missing is still "default" here; it is
-    # resolved to "listwise" later in lav_options_set().) This must happen
-    # before lav_options_set() so the two.stage option cascade (meanstructure,
-    # information, ...) and lavData (no listwise deletion) are set up correctly.
-    if (toupper(estimator) == "IV" && identical(opt$missing, "default") &&
+    # IV/JS/MGM estimators: default to two-stage missing-data handling when
+    # the data contain missing values among the modeled variables and the user
+    # did not request a 'missing' option. (opt$missing is still "default" here;
+    # it is resolved to "listwise" later in lav_options_set().) This must
+    # happen before lav_options_set() so the two.stage option cascade
+    # (meanstructure, information, ...) and lavData (no listwise deletion) are
+    # set up correctly.
+    if (toupper(estimator) %in% c("IV", "MIIV", "MIIV.2SLS", "JS", "JSA",
+                                  "JAMES.STEIN", "JAMES.STEIN.AGGREGATED",
+                                  "MGM", "GUTTMAN", "GUTMAN", "GUTMANN",
+                                  "GUTTMAN1952") &&
+        identical(opt$missing, "default") &&
         !opt$.categorical && is.data.frame(data)) {
       tmp_ov <- unique(c(unlist(ov_names_y), unlist(ov_names_x)))
       tmp_ov <- tmp_ov[tmp_ov %in% names(data)]
@@ -234,13 +242,26 @@ lav_step02_options <- function(slot_options = NULL,
     # YR 17/06/26: only force se/test if the user did not explicitly
     #              request a value for them; if the user insists on a
     #              different se=/test=, we honor that choice
+    # YR 03/10/26: not for two-stage missing data, which has its own
+    #              (weighted) se/test (two.stage/robust.two.stage +
+    #              satorra.bentler); see lav_options_set()
     if (!is.null(sampling_weights) && !opt$.categorical &&
-      toupper(estimator) %in% c("DEFAULT", "ML", "PML")) {
+      toupper(estimator) %in% c("DEFAULT", "ML", "PML") &&
+      !any(tolower(opt$missing) == c("two.stage", "robust.two.stage"))) {
       if (opt$se != "none" && is.null(dotdotdot$se)) {
         opt$se <- "robust.huber.white"
       }
       if (opt$se != "none" && is.null(dotdotdot$test)) {
         opt$test <- "yuan.bentler.mplus"
+        # new in 0.7-3: also add Browne's residual test by default; with
+        # sampling weights the ADF-based version is needed (all NT
+        # statistics, including the standard test, are inflated)
+        if (toupper(estimator) != "PML" &&
+            !opt$.clustered && !opt$.multilevel &&
+            opt$missing %in% c("default", "listwise") &&
+            !isTRUE(opt$conditional.x)) {
+          opt$test <- c("yuan.bentler.mplus", "browne.residual.adf")
+        }
       }
     }
 
@@ -264,7 +285,7 @@ lav_step02_options <- function(slot_options = NULL,
       # if explicitly set to TRUE, give warning
       if (is.logical(dotdotdot$conditional.x) && dotdotdot$conditional.x) {
         lav_msg_warn(gettext(
-          "no exogenous covariates; conditional.x will be set to FALSE"))
+          "no exogenous covariates; conditional_x will be set to FALSE"))
       }
       opt$conditional.x <- FALSE
     }
@@ -284,12 +305,35 @@ lav_step02_options <- function(slot_options = NULL,
     # allow.empty.cell
     if (opt$allow.empty.cell && opt$do.fit && toupper(estimator) != "BAYES") {
       lav_msg_warn(gettext(
-        "allow.empty.cell is not intended to salvage estimation of this model,",
+        "allow_empty_cell is not intended to salvage estimation of this model,",
         " see ?lavOptions"))
     }
 
     # fill in remaining "default" values
     lavoptions <- lav_options_set(opt)
+
+    # composites (the '<~' operator, composites = TRUE) + conditional.x:
+    # the conditional (residual) moment machinery has no composite support
+    # (yet); stop with a clean message here instead of failing later inside
+    # the optimizer with a cryptic "non-conformable arrays" error. (With
+    # composites = FALSE, the '<~' rows have already been rewritten as
+    # regressions in step01, and this check does not apply.)
+    if (isTRUE(lavoptions$conditional.x) && any(flat_model$op == "<~")) {
+      lav_msg_stop(gettext(
+        "conditional_x = TRUE is not supported (yet) for models with
+         composites (the \"<~\" operator); please use
+         conditional_x = FALSE."))
+    }
+
+    # composites + parameterization = "theta": the implicit-Delta chain
+    # rule for the derived composite variances is not implemented (yet)
+    if (identical(lavoptions$parameterization, "theta") &&
+        any(flat_model$op == "<~")) {
+      lav_msg_stop(gettext(
+        "parameterization = \"theta\" is not supported (yet) for models
+         with composites (the \"<~\" operator); please use the (default)
+         \"delta\" parameterization."))
+    }
 
     # correlation = TRUE with observed product (interaction) terms: the
     # product of standardized variables does not have unit variance, so the

@@ -10,16 +10,17 @@ lav_optim_noniter <- function(lavmodel = NULL, lavsamplestats = NULL,
   lavpartable <- lav_pt_set_cache(lavpartable, lavpta)
 
   # no support for many things:
-  # (the IV estimator supports multiple groups, including cross-group equality
-  # constraints for measurement invariance)
-  if (lavmodel@ngroups > 1L && !identical(lavoptions$estimator, "IV")) {
+  # (the IV, JS/JSA and MGM estimators support multiple groups, including
+  # cross-group equality constraints for measurement invariance)
+  if (lavmodel@ngroups > 1L &&
+      !lavoptions$estimator %in% c("IV", "JS", "JSA", "MGM")) {
     lav_msg_stop(gettext(
-      "multiple groups not supported (yet) with optim.method = 'NONITER'."))
+      "multiple groups not supported (yet) with optim_method = 'NONITER'."))
   }
 
   if (lavdata@nlevels > 1L) {
     lav_msg_stop(gettext(
-      "multilevel not supported (yet) with optim.method = 'NONITER'."))
+      "multilevel not supported (yet) with optim_method = 'NONITER'."))
   }
 
   # no support (yet) for nonlinear constraints
@@ -29,24 +30,27 @@ lav_optim_noniter <- function(lavmodel = NULL, lavsamplestats = NULL,
   )
   if (length(nonlinear_idx) > 0L) {
     lav_msg_stop(gettext(
-      "nonlinear constraints not supported (yet) with optim.method = 'NONITER'."
+      "nonlinear constraints not supported (yet) with optim_method = 'NONITER'."
       ))
   }
 
   # no support (yet) for inequality constraints
   if (!lavmodel@cin.simple.only && !is.null(body(lavmodel@cin.function))) {
     lav_msg_stop(gettext(
-    "inequality constraints not supported (yet) with optim.method = 'NONITER'."
+    "inequality constraints not supported (yet) with optim_method = 'NONITER'."
     ))
   }
 
-  # linear equality constraints are supported by the IV estimator (handled by
-  # a constrained system solve); other noniterative estimators do not (yet)
-  # support them
+  # linear equality constraints are supported by the IV and JS/JSA
+  # estimators (handled by a constrained system solve); the MGM estimator
+  # handles SIMPLE (a == b) constraints among the loadings (which are
+  # absorbed by ceq.simple and never reach ceq.linear.idx -- anything that
+  # remains here is checked inside lav_cfa_guttman1952_internal); other
+  # noniterative estimators do not (yet) support them
   if (length(lavmodel@ceq.linear.idx) > 0L &&
-      !identical(lavoptions$estimator, "IV")) {
+      !lavoptions$estimator %in% c("IV", "JS", "JSA", "MGM")) {
     lav_msg_stop(gettext(
-      "equality constraints not supported (yet) with optim.method = 'NONITER'."
+      "equality constraints not supported (yet) with optim_method = 'NONITER'."
       ))
   }
 
@@ -67,8 +71,9 @@ lav_optim_noniter <- function(lavmodel = NULL, lavsamplestats = NULL,
     x <- try(lav_cfa_guttman1952_internal(
       lavmodel = lavmodel,
       lavsamplestats = lavsamplestats, lavpartable = lavpartable,
+      lavdata = lavdata, lavh1 = lavh1,
       lavoptions = lavoptions
-    ), silent = TRUE)
+    ), silent = FALSE)
   } else if (lavoptions$estimator == "BENTLER1982") {
     x <- try(lav_cfa_bentler1982_internal(
       lavmodel = lavmodel,
@@ -76,12 +81,14 @@ lav_optim_noniter <- function(lavmodel = NULL, lavsamplestats = NULL,
       lavoptions = lavoptions
     ), silent = TRUE)
   } else if (lavoptions$estimator %in% c("JS", "JSA")) {
-    x <- try(lav_cfa_jamesstein_internal(
-      lavmodel = lavmodel,
+    # no try(): the JS/JSA checks raise informative errors that should
+    # reach the user, rather than a generic "estimation failed"
+    x <- lav_sem_js_internal(
+      lavmodel = lavmodel, lavh1 = lavh1,
       lavsamplestats = lavsamplestats, lavpartable = lavpartable,
       lavdata = lavdata,
       lavoptions = lavoptions
-    ), silent = TRUE)
+    )
   } else if (lavoptions$estimator == "BENTLER1982") {
     x <- try(lav_cfa_bentler1982_internal(
       lavmodel = lavmodel,

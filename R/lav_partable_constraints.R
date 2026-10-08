@@ -151,15 +151,16 @@ lav_pt_con_def <- function(partable, con = NULL, debug = FALSE, # nolint start
     return(body_txt)
   }
 
-  # put the results in 'out'
+  # Put the results in 'out' in parameter-table order, not the sorted order used
+  # above, as callers assign them to the ':=' rows by position.
   body_txt <- paste(body_txt, "\nout <- ",
-    paste("c(", paste(lhs_names, collapse = ","), ")\n", sep = ""),
+    paste("c(", paste(lab_unsorted, collapse = ","), ")\n", sep = ""),
     sep = ""
   )
   # what to do with NA values? -> return +Inf???
   body_txt <- paste(body_txt, "out[is.na(out)] <- Inf\n", sep = "")
   body_txt <- paste(body_txt, "names(out) <- ",
-    paste("c(\"", paste(lhs_names, collapse = "\",\""), "\")\n", sep = ""),
+    paste("c(\"", paste(lab_unsorted, collapse = "\",\""), "\")\n", sep = ""),
     sep = ""
   )
   body_txt <- paste(body_txt, "return(out)\n}\n", sep = "")
@@ -517,6 +518,8 @@ lav_pt_con_ciq <- function(partable, con = NULL, debug = FALSE, # nolint start
   body_txt <- paste(body_txt, "\n# inequality constraints\n", sep = "")
   free <- partable$free
   free[free > 0] <- seq_along(free[free > 0])
+  # Use row position: a two-sided bound appears in both index vectors.
+  n_upper_rows <- length(upper_idx)
   for (i in seq_along(ineq_idx)) {
     lhs <- partable$lhs[ineq_idx[i]]
     op <- partable$op[ineq_idx[i]]
@@ -534,12 +537,12 @@ lav_pt_con_ciq <- function(partable, con = NULL, debug = FALSE, # nolint start
       } else if (rhs != "0" && op == "<") {
         ineq_string <- paste(rhs, " - (", lhs, ")", sep = "")
       }
-    } else if (ineq_idx[i] %in% upper_idx) {
+    } else if (i <= n_upper_rows) {
       # simple upper bound
       val <- partable$upper[ineq_idx[i]]
       xlab <- paste(".x.[", free[ineq_idx[i]], "]", sep = "")
       ineq_string <- paste(val, " - (", xlab, ")", sep = "")
-    } else if (ineq_idx[i] %in% lower_idx) {
+    } else {
       # simple lower bound
       val <- partable$lower[ineq_idx[i]]
       xlab <- paste(".x.[", free[ineq_idx[i]], "]", sep = "")

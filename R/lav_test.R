@@ -89,6 +89,12 @@ lavTest <- function(lavobject, test = "standard",               # nolint
       # get requested test statistics
       test_1 <- lav_model_test(lavobject = lavobject)
     }
+  } else {
+    # no 'test' argument given: we return the 'standard' test, unless it is
+    # not available (e.g. estimator = "IV", where the @test slot only holds
+    # a NA placeholder for the standard test); in the latter case, we return
+    # the test statistic(s) that ARE available instead
+    test <- lav_test_default_names(test_1)
   }
 
   if (output == "list") {
@@ -152,11 +158,28 @@ lav_test_synonyms <- list(
   )
 )
 
+# canonical spelling of test names: lowercase with dots (see
+# lav_keyword_canonical()), EXCEPT for the FMG tests, whose grammar uses the
+# underscore as separator ("pall_ug_ml", "peba4_rls", "fmg_ug", ...): there
+# the dotted spelling is mapped back onto the underscore one
+lav_test_keyword_canonical <- function(test) {
+  if (!is.character(test) || length(test) == 0L) {
+    return(test)
+  }
+  test <- lav_keyword_canonical(test)
+  test_us <- chartr(".", "_", test)
+  fmg_idx <- which(vapply(test_us, lav_test_fmg_is_fmg, logical(1L)))
+  if (length(fmg_idx) > 0L) {
+    test[fmg_idx] <- test_us[fmg_idx]
+  }
+  test
+}
+
 # allow for 'flexible' names for the test statistics
 # 0.6-13: if multiple names, order them in such a way
 #         that the 'scaled' variants appear after the others
 lav_test_rename <- function(test, check = FALSE) {
-  test <- tolower(test)
+  test <- lav_test_keyword_canonical(test)
 
   for (canonical in names(lav_test_synonyms)) {
     target_idx <- which(test %in% lav_test_synonyms[[canonical]])
@@ -420,7 +443,7 @@ lav_model_test <- function(lavobject = NULL,
     } else {
       chisq_group <- rep(as.numeric(NA), lavdata@ngroups)
     }
-  } else if (lavoptions$estimator %in% c("IV")) {
+  } else if (lavoptions$estimator %in% c("IV", "JS", "JSA", "MGM")) {
     # no 'standard' chi-square statistic
     chisq_group <- rep(as.numeric(NA), lavdata@ngroups)
   } else {
@@ -598,19 +621,32 @@ lav_model_test <- function(lavobject = NULL,
         model_based <- TRUE
       }
 
-      out <- lav_test_browne(
-        lavobject = NULL,
-        lavdata = lavdata,
-        lavsamplestats = lavsamplestats,
-        lavmodel = lavmodel,
-        lavpartable = lavpartable,
-        lavoptions = lavoptions,
-        lavh1 = lavh1,
-        lavimplied = lavimplied,
-        adf = adf,
-        model_based = model_based
+      # a failing (additional) test statistic should not abort the whole
+      # fit (e.g., the browne tests are not available (yet) when nonlinear
+      # equality constraints are involved, which the options layer cannot
+      # know); warn and drop the test instead
+      out <- tryCatch(
+        lav_test_browne(
+          lavobject = NULL,
+          lavdata = lavdata,
+          lavsamplestats = lavsamplestats,
+          lavmodel = lavmodel,
+          lavpartable = lavpartable,
+          lavoptions = lavoptions,
+          lavh1 = lavh1,
+          lavimplied = lavimplied,
+          adf = adf,
+          model_based = model_based
+        ),
+        error = function(e) e
       )
-      test_1[[this_test]] <- out
+      if (inherits(out, "error")) {
+        lav_msg_warn(gettextf(
+          "test = %1$s could not be computed and is ignored: %2$s",
+          dQuote(this_test), conditionMessage(out)))
+      } else {
+        test_1[[this_test]] <- out
+      }
     } else if (this_test %in% c(
       "satorra.bentler",
       "mean.var.adjusted",
@@ -629,6 +665,7 @@ lav_model_test <- function(lavobject = NULL,
         lavmodel = lavmodel,
         lavimplied = lavimplied,
         lavdata = lavdata,
+        lavh1 = lavh1,
         lavoptions = lavoptions,
         test_unscaled = unscaled_test,
         e_inv = attr(vcov_1, "E.inv"),

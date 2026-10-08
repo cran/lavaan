@@ -10,6 +10,7 @@ lav_pt_flat <- function(flat = NULL,
                               orthogonal_efa = FALSE,
                               std_lv = FALSE,
                               correlation = FALSE,
+                              correlation_delta_free = FALSE,
                               composites = TRUE,
                               composites_cov_free = FALSE,
                               conditional_x = FALSE,
@@ -328,12 +329,17 @@ lav_pt_flat <- function(flat = NULL,
   }
 
   # same for correlation structures, but now for ALL variables (or a
-  # subset, if 'correlation' is a character vector of variable names)
+  # subset, if 'correlation' is a character vector of variable names);
+  # under conditional.x the exogenous x variables are not part of the
+  # (y-side) model matrices, so they get no scaling parameter
   if (!categorical && (isTRUE(correlation) || is.character(correlation))) {
     cor_ov <- if (is.character(correlation)) {
       ov_names[ov_names %in% correlation]
     } else {
       ov_names
+    }
+    if (conditional_x) {
+      cor_ov <- cor_ov[!cor_ov %in% ov_names_x]
     }
     lhs <- c(lhs, cor_ov)
     rhs <- c(rhs, cor_ov)
@@ -825,8 +831,22 @@ lav_pt_flat <- function(flat = NULL,
 
     delta_idx <- which(op == "~*~" &
       user == 0L)
-    ustart[delta_idx] <- 1.0
-    free[delta_idx] <- 0L
+    if (correlation_delta_free) {
+      # Delta-augmented ML: the scaling parameters are FREE scale (sd)
+      # parameters -- Sigma = Delta P(theta) Delta with unit-diagonal P.
+      # Exception: under fixed.x = TRUE the x-block moments are fixed at
+      # their sample values and carry no information; the exo scales are
+      # then FIXED sds (filled in later, like the other fixed-x values)
+      ustart[delta_idx] <- as.numeric(NA)
+      free[delta_idx] <- 1L
+      if (fixed_x) {
+        delta_x_idx <- delta_idx[lhs[delta_idx] %in% ov_names_x]
+        free[delta_x_idx] <- 0L
+      }
+    } else {
+      ustart[delta_idx] <- 1.0
+      free[delta_idx] <- 0L
+    }
   }
 
   # group proportions (group 1L)

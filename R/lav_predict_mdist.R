@@ -49,7 +49,7 @@ lav_predict_mdist_cat <- function(lavobject = NULL, # for convenience
                                   ndraws = 2000L) {
   # full object?
   if (inherits(lavobject, "lavaan")) {
-    lavmodel <- lavobject@Model
+    lavmodel <- lav_model_delta_absorb(lavobject@Model)
     lavdata <- lavobject@Data
     lavimplied <- lavobject@implied
   } else {
@@ -62,7 +62,7 @@ lav_predict_mdist_cat <- function(lavobject = NULL, # for convenience
       multilevel data with categorical variables."))
   }
 
-  type <- tolower(type)
+  type <- lav_keyword_canonical(type)
   stopifnot(type %in% c("lv", "resid", "yhat"))
 
   # Bartlett (ML) or regression (EB/EBM) factor-score mapping?

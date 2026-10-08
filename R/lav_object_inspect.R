@@ -59,8 +59,9 @@ lav_lavaan_lavinspect <- function(object,
                           "what"))
   }
 
-  # be case insensitive
-  what <- tolower(what)
+  # be case insensitive; dots and underscores are interchangeable
+  # ("cov_lv" == "cov.lv"); the internal matching uses the dotted spelling
+  what <- lav_keyword_canonical(what)
 
   #### model matrices, with different contents ####
   if (what == "free") {
@@ -222,6 +223,53 @@ lav_lavaan_lavinspect <- function(object,
     lav_inspect_wls_v(object,
       add_labels = add_labels, add_class = add_class,
       drop_list_single_group = drop_list_single_group)
+  } else if (what == "wls.vd") {
+    lav_inspect_wls_vd(object,
+      add_labels = add_labels, add_class = add_class,
+      drop_list_single_group = drop_list_single_group)
+
+    #### sample variances, inverse covariance, log-determinant ####
+  } else if (what == "var" || what == "sampstat.var") {
+    lav_inspect_sampstat_var(object, res = FALSE,
+      add_labels = add_labels, add_class = add_class,
+      drop_list_single_group = drop_list_single_group)
+  } else if (what == "res.var" || what == "sampstat.res.var") {
+    lav_inspect_sampstat_var(object, res = TRUE,
+      add_labels = add_labels, add_class = add_class,
+      drop_list_single_group = drop_list_single_group)
+  } else if (what == "icov" || what == "sampstat.icov") {
+    lav_inspect_sampstat_icov(object, res = FALSE, icov = TRUE,
+      add_labels = add_labels, add_class = add_class,
+      drop_list_single_group = drop_list_single_group)
+  } else if (what == "res.icov" || what == "sampstat.res.icov") {
+    lav_inspect_sampstat_icov(object, res = TRUE, icov = TRUE,
+      add_labels = add_labels, add_class = add_class,
+      drop_list_single_group = drop_list_single_group)
+  } else if (what == "cov.log.det" || what == "sampstat.cov.log.det") {
+    lav_inspect_sampstat_icov(object, res = FALSE, icov = FALSE,
+      add_labels = add_labels, add_class = add_class,
+      drop_list_single_group = drop_list_single_group)
+  } else if (what == "res.cov.log.det" ||
+             what == "sampstat.res.cov.log.det") {
+    lav_inspect_sampstat_icov(object, res = TRUE, icov = FALSE,
+      add_labels = add_labels, add_class = add_class,
+      drop_list_single_group = drop_list_single_group)
+  } else if (what == "res.th.nox" || what == "th.nox") {
+    lav_inspect_sampstat_th_nox(object,
+      add_labels = add_labels, add_class = add_class,
+      drop_list_single_group = drop_list_single_group)
+
+    #### group weights, loglikelihoods ####
+  } else if (what == "group.w" || what == "group.weights") {
+    lav_inspect_group_w(object,
+      add_labels = add_labels, add_class = add_class)
+  } else if (what == "logl" || what == "loglik" || what == "logl.group") {
+    lav_inspect_logl_group(object, h1 = FALSE,
+      add_labels = add_labels, add_class = add_class)
+  } else if (what == "h1.logl" || what == "h1.loglik" ||
+             what == "logl.h1" || what == "h1.logl.group") {
+    lav_inspect_logl_group(object, h1 = TRUE,
+      add_labels = add_labels, add_class = add_class)
 
 
 
@@ -295,6 +343,24 @@ lav_lavaan_lavinspect <- function(object,
       drop_list_single_group = drop_list_single_group)
   } else if (what %in% c("patterns", "pattern")) {
     lav_inspect_mi_patterns(object,
+      add_labels = add_labels, add_class = add_class,
+      drop_list_single_group = drop_list_single_group)
+  } else if (what %in% c("patterns.freq", "pattern.freq")) {
+    lav_inspect_mi_patterns_freq(object,
+      add_labels = add_labels, add_class = add_class,
+      drop_list_single_group = drop_list_single_group)
+  } else if (what %in% c("patterns.stats", "pattern.stats",
+                         "missing.stats")) {
+    lav_inspect_mi_patterns_stats(object,
+      add_labels = add_labels, add_class = add_class,
+      drop_list_single_group = drop_list_single_group)
+  } else if (what %in% c("response.patterns", "resp.patterns",
+                         "response.pattern", "resp.pattern")) {
+    lav_inspect_resp_patterns(object,
+      add_labels = add_labels, add_class = add_class,
+      drop_list_single_group = drop_list_single_group)
+  } else if (what %in% c("sampling.weights", "weights")) {
+    lav_inspect_sampling_weights(object,
       add_labels = add_labels, add_class = add_class,
       drop_list_single_group = drop_list_single_group)
   } else if (what == "empty.idx") {
@@ -375,31 +441,21 @@ lav_lavaan_lavinspect <- function(object,
       fs_method = "regression",
       add_labels = add_labels, add_class = add_class,
       drop_list_single_group = drop_list_single_group)
-  } else if (what %in% c("fs_determinacy", "fs.det", "fs.determin",
+  } else if (what %in% c("fs.determinacy", "fs.det", "fs.determin",
                          "fs.determinacies")) {
     lav_inspect_fs_determinacy(object, squared = FALSE,
       fs_method = "regression",
       add_labels = add_labels, add_class = add_class,
       drop_list_single_group = drop_list_single_group)
-  } else if (what %in% c("fs_reliability_bartlett",
-                         "fs_reliability_Bartlett",
-                         "fs.reliability.Bartlett",
-                         "fs.reliability.bartlett",
-                         "fs.rel.bartlett", "fs.rel.Bartlett",
-                         "fs.reliabilities.bartlett",
-                         "fs.reliabilities.Bartlett")) {
+  } else if (what %in% c("fs.reliability.bartlett", "fs.rel.bartlett",
+                         "fs.reliabilities.bartlett")) {
     lav_inspect_fs_determinacy(object, squared = TRUE,
       fs_method = "Bartlett",
       add_labels = add_labels, add_class = add_class,
       drop_list_single_group = drop_list_single_group)
-  } else if (what %in% c("fs_determinacy_bartlett",
-                         "fs_determinacy_Bartlett",
-                         "fs.determinacy.Bartlett",
-                         "fs.determinacy.bartlett",
-                         "fs.det.bartlett", "fs.det.Bartlett",
-                         "fs.determin.bartlett", "fs.determin.Bartlett",
-                         "fs.determinacies.bartlett",
-                         "fs.determinacies.Bartlett")) {
+  } else if (what %in% c("fs.determinacy.bartlett", "fs.det.bartlett",
+                         "fs.determin.bartlett",
+                         "fs.determinacies.bartlett")) {
     lav_inspect_fs_determinacy(object, squared = FALSE,
       fs_method = "Bartlett",
       add_labels = add_labels, add_class = add_class,
@@ -460,6 +516,19 @@ lav_lavaan_lavinspect <- function(object,
       type = "free", add_labels = add_labels, add_class = add_class,
       list_by_group =  list_by_group,
       drop_list_single_group = drop_list_single_group)
+
+
+    #### constraints ####
+  } else if (what == "constraints" || what == "con") {
+    lav_inspect_con(object,
+      add_labels = add_labels, add_class = add_class)
+  } else if (what == "constraints.jacobian" || what == "con.jac") {
+    lav_inspect_con_jac(object,
+      add_labels = add_labels, add_class = add_class)
+  } else if (what == "constraints.nullspace" || what == "constraints.k" ||
+    what == "eq.constraints.k" || what == "con.k") {
+    lav_inspect_con_nullspace(object,
+      add_labels = add_labels, add_class = add_class)
 
 
     #### NACOV samplestats ####
@@ -652,6 +721,11 @@ lav_lavaan_lavinspect <- function(object,
     lav_inspect_ranef(object,
       add_labels = add_labels, add_class = add_class,
       drop_list_single_group = drop_list_single_group)
+  } else if (what %in% c("sampstat.2l", "sampstat.twolevel",
+                         "sampstat.cluster")) {
+    lav_inspect_sampstat_2l(object,
+      add_labels = add_labels, add_class = add_class,
+      drop_list_single_group = drop_list_single_group)
 
     # instrumental variables
   } else if (what %in% c("iv", "ivs", "miiv", "miivs", "instr", "instruments")) {
@@ -672,7 +746,7 @@ lav_lavaan_lavinspect <- function(object,
     fit_pa <- lav_sam_struc_object(object)
     if (is.null(fit_pa)) {
       lav_msg_stop(gettext(
-        "no stored structural fit found: either sam.method = \"global\" was
+        "no stored structural fit found: either sam_method = \"global\" was
          used, or this sam object was created by an older version of lavaan."))
     }
     fit_pa
@@ -700,6 +774,9 @@ lav_lavaan_lavinspect <- function(object,
     # optim
   } else if (what == "optim") {
     object@optim
+  } else if (what %in% c("rstarts", "random.starts", "x.rstarts")) {
+    lav_inspect_rstarts(object,
+      add_labels = add_labels, add_class = add_class)
 
     # test
   } else if (what == "test") {
@@ -868,7 +945,7 @@ lav_inspect_modelmatrices <- function(object, what = "free",
     if (object@Model@multilevel || object@Model@categorical ||
         object@Model@conditional.x) {
       lav_msg_stop(gettext("dx.all is not available for multilevel,
-        categorical or conditional.x models"))
+        categorical or conditional_x models"))
     }
     if (lav_verbose(FALSE)) on.exit(lav_verbose(current_verbose), TRUE)
     glist <- lav_model_grad(
@@ -3112,6 +3189,10 @@ lav_inspect_delta_rownames <- function(
 
   categorical    <- lavmodel@categorical
   correlation    <- lavmodel@correlation
+  # Delta-augmented ML mode (free ~*~ scales): full vech layout
+  if (correlation && lav_model_delta_free(lavmodel)) {
+    correlation <- FALSE
+  }
   conditional_x  <- lavmodel@conditional.x
   group_w_free   <- lavmodel@group.w.free
   nvar           <- lavmodel@nvar
@@ -3162,6 +3243,9 @@ lav_inspect_delta_rownames <- function(
       names_var <- diag(tmp)[num_idx[[g]]]
     } else if (correlation) {
       names_cor <- lav_mat_vechru(tmp, diagonal = FALSE)
+      # partial correlation structure: the non-standardized variables
+      # keep a variance row (before the off-diagonal elements)
+      names_var <- diag(tmp)[num_idx[[g]]]
     } else {
       names_cov <- lav_mat_vechru(tmp, diagonal = TRUE)
     }
@@ -3176,6 +3260,22 @@ lav_inspect_delta_rownames <- function(
     if (conditional_x && lavmodel@nexo[g] > 0L) {
       names_pi <- apply(expand.grid(ov_names, ov_names_x), 1L,
         paste, collapse = "~")
+      # continuous single-level: the statistics are in
+      # vecr(cbind(res.int, res.slopes)) order (all coefficients of y1,
+      # then all coefficients of y2, ...), so the intercept labels are
+      # interleaved with the slope labels
+      if (!categorical && !lavmodel@multilevel) {
+        if (lavmodel@meanstructure) {
+          names_pi <- unlist(lapply(ov_names, function(v) {
+            c(paste0(v, "~1"), paste(v, ov_names_x, sep = "~"))
+          }))
+          names_mu <- character(0L)
+        } else {
+          names_pi <- unlist(lapply(ov_names, function(v) {
+            paste(v, ov_names_x, sep = "~")
+          }))
+        }
+      }
     }
 
     # th
@@ -3455,9 +3555,9 @@ lav_inspect_ranef <- function(object, add_labels = FALSE,
     } else {
       out <- lav_mvn_cl_implied22l(lp = tmp_lp, implied = implied_group)
       mb_j <- lav_mvn_cl_em_estep_ranef(ylp = tmp_ylp, lp = tmp_lp,
-        sigma_w = out$sigma.w, sigma_b = out$sigma.b,
-        sigma_zz = out$sigma.zz, sigma_yz = out$sigma.yz,
-        mu_z = out$mu.z, mu_w = out$mu.w, mu_b = out$mu.b,
+        sigma_w = out$sigma_w, sigma_b = out$sigma_b,
+        sigma_zz = out$sigma_zz, sigma_yz = out$sigma_yz,
+        mu_z = out$mu_z, mu_w = out$mu_w, mu_b = out$mu_b,
         se = FALSE)
     }
     return_value[[g]] <- mb_j
@@ -3762,6 +3862,19 @@ lav_inspect_sargan <- function(object, drop_list_single_group = FALSE) {
     adjust <- "none"
   }
 
+  # k-class estimators (LIML/FULLER): the classic Sargan statistic is
+  # replaced by the T_2NT statistic (which reduces to Sargan under 2SLS);
+  # label the columns accordingly
+  iv_method <- object@Options$estimator.args[["iv_method"]]
+  if (is.null(iv_method)) {
+    iv_method <- "2SLS"
+  }
+  classic_lab <- if (toupper(iv_method) %in% c("LIML", "FULLER")) {
+    "t2nt"
+  } else {
+    "sargan"
+  }
+
   # helper to pull a named element from a per-equation test vector (the
   # 'browne' slot may be absent in objects fitted by older versions)
   pull <- function(eqs, slot, what) {
@@ -3791,8 +3904,10 @@ lav_inspect_sargan <- function(object, drop_list_single_group = FALSE) {
       table[[b]] <- data.frame(
         lhs = lhs, rhs = rhs,
         df = sargan_df,
-        sargan.stat = sargan_stat, sargan.pval = sargan_pvalue
+        stat = sargan_stat, pval = sargan_pvalue
       )
+      names(table[[b]])[4:5] <- paste(classic_lab, c("stat", "pval"),
+        sep = ".")
     }
 
     # remove rows for which the test was not computed (just-identified
@@ -3809,8 +3924,9 @@ lav_inspect_sargan <- function(object, drop_list_single_group = FALSE) {
         table[[b]]$browne.pval.adj <- stats::p.adjust(
           table[[b]]$browne.pval, method = adjust)
       } else {
-        table[[b]]$sargan.pval.adj <- stats::p.adjust(
-          table[[b]]$sargan.pval, method = adjust)
+        pval_col <- paste0(classic_lab, ".pval")
+        table[[b]][[paste0(pval_col, ".adj")]] <- stats::p.adjust(
+          table[[b]][[pval_col]], method = adjust)
       }
     }
 
@@ -3827,6 +3943,59 @@ lav_inspect_sargan <- function(object, drop_list_single_group = FALSE) {
     if (length(lavdata@group.label) > 0L) {
       names(return_value) <- unlist(lavdata@group.label)
     }
+  }
+
+  return_value
+}
+
+# the results of the random-start runs (rstarts > 0): one element per run,
+# holding the final free parameter vector of that run, with the attributes
+# "converged", "fx" (the discrepancy function value at the solution),
+# "start" (the random starting values that were used) and "iterations";
+# a run that failed with an error becomes an all-NA vector with
+# converged = FALSE and the error message in the "error" attribute
+lav_inspect_rstarts <- function(object, add_labels = FALSE,
+                                add_class = FALSE) {
+
+  x_rstarts <- object@optim$x.rstarts
+  if (is.null(x_rstarts)) {
+    lav_msg_stop(gettext(
+      "no random-start results are available; refit with rstarts > 0."))
+  }
+
+  # free parameter labels
+  if (add_labels) {
+    par_names <- lav_pt_labels(object@ParTable, type = "free")
+  }
+
+  npar <- length(object@optim$x)
+  return_value <- vector("list", length(x_rstarts))
+  for (i in seq_along(x_rstarts)) {
+    x_i <- x_rstarts[[i]]
+    if (inherits(x_i, "try-error")) {
+      out <- rep(as.numeric(NA), npar)
+      attr(out, "converged") <- FALSE
+      attr(out, "fx") <- as.numeric(NA)
+      attr(out, "start") <- rep(as.numeric(NA), npar)
+      attr(out, "iterations") <- 0L
+      attr(out, "error") <- as.character(x_i)
+    } else {
+      out <- as.numeric(x_i)
+      attr(out, "converged") <- isTRUE(attr(x_i, "converged"))
+      attr(out, "fx") <- as.numeric(attr(x_i, "fx"))[1]
+      attr(out, "start") <- as.numeric(attr(x_i, "start"))
+      attr(out, "iterations") <- as.integer(attr(x_i, "iterations"))
+    }
+    if (add_labels && length(out) == length(par_names)) {
+      names(out) <- par_names
+      if (length(attr(out, "start")) == length(par_names)) {
+        names(attr(out, "start")) <- par_names
+      }
+    }
+    if (add_class) {
+      class(out) <- c("lavaan.vector", "numeric")
+    }
+    return_value[[i]] <- out
   }
 
   return_value

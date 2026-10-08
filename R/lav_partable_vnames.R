@@ -105,6 +105,8 @@ lav_pt_vnames <- function(partable, type = NULL, ...,
     "eqs.y", # y's in regression
     "eqs.x" # x's in regression
   )
+  # dots and underscores are interchangeable in type= (ov_nox == ov.nox)
+  type <- lav_keyword_canonical(type)
   if (type[1L] != "all" && type[1L] != "*" && !all(type %in% type_list)) {
     wrongtypes <- type[!(type %in% type_list)]
     lav_msg_stop(sprintf(
@@ -542,7 +544,7 @@ lav_pt_vnames <- function(partable, type = NULL, ...,
                 now be treated as random introducing additional free parameters.
                 If you wish to treat those variables as fixed, remove these
                 formulas from the model syntax. Otherwise, consider adding the
-                fixed.x = FALSE option.", lav_msg_view(ov_x[idx_no_x], "none")))
+                fixed_x = FALSE option.", lav_msg_view(ov_x[idx_no_x], "none")))
             ov_x <- ov_x[-idx_no_x]
           }
           ov_tmp_x <- ov_x
@@ -1103,7 +1105,7 @@ lav_pt_vnames <- function(partable, type = NULL, ...,
                 now be treated as random introducing additional free parameters.
                 If you wish to treat those variables as fixed, remove these
                 formulas from the model syntax. Otherwise, consider adding the
-                fixed.x = FALSE option.", lav_msg_view(ov_x[idx_no_x], "none")))
+                fixed_x = FALSE option.", lav_msg_view(ov_x[idx_no_x], "none")))
             ov_x <- ov_x[-idx_no_x]
           }
           ov_tmp_x <- ov_x

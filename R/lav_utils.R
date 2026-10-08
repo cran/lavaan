@@ -197,11 +197,48 @@ lav_char2hash <- function(s = "") {
   as.hexmode(rval)
 }
 
+# ----------------------- parsed-syntax cache ------------------------------ #
+# The parsers store each parsed model string in lavaan_cache_env, keyed by
+# lav_char2hash() of the source text. That hash is 32 bits (and not
+# cryptographic), so distinct model strings can share a key; issue #636
+# (near-identical models fitted in a loop: about 1 in 1000 one-predictor
+# models collided, and the colliding model was silently fitted with
+# another model's parse). The key is therefore only a bucket: every entry
+# keeps its own source text, entries with the same key are chained, and a
+# lookup returns a cached parse only when the source text is identical.
+lav_syntax_cache_get <- function(key = "", modelsrc = "") {
+  bucket <- get0(key, envir = lavaan_cache_env, inherits = FALSE)
+  if (is.null(bucket)) {
+    return(NULL)
+  }
+  for (entry in bucket) {
+    if (identical(entry$src, modelsrc)) {
+      return(entry$flat)
+    }
+  }
+  NULL
+}
+lav_syntax_cache_set <- function(key = "", modelsrc = "", flat = NULL) {
+  bucket <- get0(key, envir = lavaan_cache_env, inherits = FALSE)
+  if (is.null(bucket)) {
+    bucket <- list()
+  }
+  bucket[[length(bucket) + 1L]] <- list(src = modelsrc, flat = flat)
+  assign(key, bucket, envir = lavaan_cache_env)
+  invisible(flat)
+}
+
 # vectorize all (h0 or h1) sample statistics, in the same order
 # as Gamma
 lav_implied_to_vec <- function(implied = NULL, lavmodel = NULL,
                                drop_list = TRUE) {
   ngroups <- lavmodel@ngroups
+
+  # Delta-augmented ML mode (free ~*~ scales): full covariance moment space
+  correlation <- lavmodel@correlation
+  if (correlation && lav_model_delta_free(lavmodel)) {
+    correlation <- FALSE
+  }
 
   wls_obs <- vector("list", ngroups)
   for (g in seq_len(ngroups)) {
@@ -236,7 +273,7 @@ lav_implied_to_vec <- function(implied = NULL, lavmodel = NULL,
       categorical = lavmodel@categorical,
       conditional_x = lavmodel@conditional.x,
       meanstructure = lavmodel@meanstructure,
-      correlation = lavmodel@correlation,
+      correlation = correlation,
       slopestructure = lavmodel@conditional.x,
       group_w_free = lavmodel@group.w.free
     )
@@ -533,6 +570,59 @@ lav_snake_case <- function(old) {
   } else {
     varnames_new
   }
+}
+# ----------------------- lav_args_canonical ------------------------------ #
+# normalize the element names of a list of (sub)options to a set of known
+# 'canonical' names: a user-supplied name that differs from a canonical name
+# only in case, or in the use of dots versus underscores (eg rmsea.ci.level
+# versus rmsea_ci_level, or dls.a versus dls_a) is renamed to the canonical
+# spelling. Names that do not match any canonical name are left untouched
+# (they may be meant for another consumer, or trigger an 'unknown option'
+# error downstream). Unlike lav_snake_case(), this accepts both the dot.case
+# and the snake_case spelling whatever the canonical spelling happens to be,
+# so the stored names always match what the internal code reads.
+lav_args_canonical <- function(x, canonical) {
+  if (!is.list(x) || length(x) == 0L || is.null(names(x)) ||
+      length(canonical) == 0L) {
+    return(x)
+  }
+  key <- function(s) {
+    tolower(gsub("([a-z0-9])([A-Z])", "\\1_\\2", chartr(".", "_", s)))
+  }
+  nms <- names(x)
+  idx <- which(nzchar(nms) & !nms %in% canonical)
+  if (length(idx) == 0L) {
+    return(x)
+  }
+  m <- match(key(nms[idx]), key(canonical))
+  ok <- !is.na(m)
+  nms[idx[ok]] <- canonical[m[ok]]
+  named <- nms[nzchar(nms)]
+  if (anyDuplicated(named)) {
+    lav_msg_stop(gettextf(
+      "option(s) %s specified more than once (in different spellings).",
+      lav_msg_view(unique(named[duplicated(named)]), "none", FALSE)))
+  }
+  names(x) <- nms
+  x
+}
+# ----------------------- lav_keyword_canonical --------------------------- #
+# normalize a user-supplied keyword -- the what= argument of lavInspect()/
+# lavTech(), the type= argument of lavNames(), lavResiduals() and
+# standardizedSolution(), the fit.measures= names, the test= names, ... --
+# to the spelling the internal code matches against: lowercase, with dots.
+# The snake_case spelling is the documented one, but the dotted (and any
+# mixed-case) spelling must be accepted too, always: "cov_lv", "cov.lv" and
+# "Cov_LV" all select the same output. Non-character input is returned as is.
+# NOTE: this is a matching key, not a replacement for what the user typed.
+# Where the internal spelling itself may contain an underscore (the fit
+# measures: srmr_bentler, gfi_lrt, cn_05, ...), the key must be mapped back
+# onto the internal name -- see lav_fit_measures_canonical().
+lav_keyword_canonical <- function(x) {
+  if (!is.character(x) || length(x) == 0L) {
+    return(x)
+  }
+  chartr("_", ".", tolower(x))
 }
 # ----------------------- lav_option_names -------------------------------- #
 # function to transform specified names of options to valid option names

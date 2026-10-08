@@ -64,13 +64,13 @@ lav_model_efa_target_set <- function(x = NULL, set_name = NULL,
   }
   if (length(set_name) == 0L || is.na(set_name)) {
     lav_msg_stop(gettextf(
-      "rotation.args$%s is a named list, but the efa block labels could not be found in the model.",
+      "rotation_args$%s is a named list, but the efa block labels could not be found in the model.",
       what))
   }
   idx <- match(set_name, x_names)
   if (is.na(idx)) {
     lav_msg_stop(gettextf(
-      "rotation.args$%1$s is a named list, but contains no element for efa block \"%2$s\".",
+      "rotation_args$%1$s is a named list, but contains no element for efa block \"%2$s\".",
       what, set_name))
   }
   x[[idx]]
@@ -95,7 +95,7 @@ lav_model_efa_check_target <- function(ropts = NULL, lavpartable = NULL,
     unknown <- setdiff(x_names, efa_values)
     if (length(unknown) > 0L) {
       lav_msg_stop(gettextf(
-        "some names of the rotation.args$%1$s list (%2$s) do not match any efa block label in the model (%3$s).",
+        "some names of the rotation_args$%1$s list (%2$s) do not match any efa block label in the model (%3$s).",
         what, lav_msg_view(unknown, log_sep = "none"),
         lav_msg_view(efa_values, log_sep = "none")))
     }
@@ -104,7 +104,7 @@ lav_model_efa_check_target <- function(ropts = NULL, lavpartable = NULL,
         lavpartable$efa == set]))
       if (nfac > 1L && !set %in% x_names) {
         lav_msg_stop(gettextf(
-          "the rotation.args$%1$s list contains no element for efa block \"%2$s\".",
+          "the rotation_args$%1$s list contains no element for efa block \"%2$s\".",
           what, set))
       }
     }
@@ -302,6 +302,8 @@ lav_model_efa_rotate_x <- function(x, lavmodel = NULL, lavoptions = NULL,
           reflect = ropts$reflect,
           order_lv_by = ropts$order_lv_by,
           gpa_tol = ropts$gpa_tol,
+          gpa_algorithm = ropts$gpa_algorithm,
+          gpa_fwindow = ropts$gpa_fwindow,
           tol = ropts$tol,
           max_iter = ropts$max_iter,
           group = g
@@ -611,9 +613,15 @@ lav_model_efa_rotate_border_x <- function(x, lavmodel = NULL,
       }
 
       # std.ov? we use diagonal of Sigma for this set of ov's only
+      # note: unlike in lav_model_efa_rotate(), 'a' is the *rotated* lambda
+      # here, so for oblique rotation the implied variances involve PSI
       if (ropts$std_ov) {
         mm_theta <- theta_g[ov_idx, ov_idx, drop = FALSE]
-        sigma_1 <- tcrossprod(a) + mm_theta
+        if (ropts$orthogonal) {
+          sigma_1 <- tcrossprod(a) + mm_theta
+        } else {
+          sigma_1 <- a %*% mm_psi %*% t(a) + mm_theta
+        }
         this_ov_var <- diag(sigma_1)
       } else {
         this_ov_var <- rep(1, p)

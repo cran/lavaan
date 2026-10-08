@@ -22,6 +22,8 @@ lav_step11_estoptim <- function(lavdata = NULL,
   #   case else
   #     set 1 in lavoptions$optim.attempts if it wasn't specified
   #     try x <- lav_model_est(...)
+  #     (the two attempts with optim.parscale = "standardized" are skipped
+  #      if the constraints do not allow rescaling the parameters)
   #     if not successful and optim.attempts > 1L
   #       try x <- lav_optim_estimate(...) with
   #         options$optim.parscale = "standardized"
@@ -53,8 +55,38 @@ lav_step11_estoptim <- function(lavdata = NULL,
   x <- NULL
   if (lavoptions$do.fit && lavoptions$estimator != "none" &&
     lavmodel@nx.free > 0L) {
+    # models with data-defined (":~") parameters need a casewise
+    # likelihood; lavaan cannot (yet) estimate them
+    if (any(lavpartable$op == ":~")) {
+      lav_msg_stop(gettext(
+        "models with data-defined (:~) parameters require a casewise
+        likelihood, and can not (yet) be estimated by lavaan itself;
+        use do_fit = FALSE to obtain the model specification (parameter
+        table, starting values, dv.function) for an external backend."))
+    }
     if (lav_verbose()) {
       cat("lavoptim           ... start:\n")
+    }
+
+    # stopgap: rescaling the parameters (optim.parscale) imposes the
+    # constraints on the SCALED parameters, which distorts all but the
+    # simplest constraints (see lav_con_parscale_safe()); if so, never
+    # rescale: ignore an explicit request (with a warning), and skip the
+    # rescaling attempts (2 and 4) of the retry cascade below; without
+    # this, a 'converged' solution could be returned that violates the
+    # constraints the user asked for
+    parscale_ok <- lav_con_parscale_safe(
+      lavmodel = lavmodel,
+      lavpartable = lavpartable
+    )
+    if (!parscale_ok && !is.null(lavoptions$optim.parscale) &&
+        lavoptions$optim.parscale != "none") {
+      lav_msg_warn(gettext(
+        "optim_parscale is ignored: parameter scaling is not (yet)
+        available when the model contains inequality constraints,
+        nonlinear equality constraints, or linear equality constraints
+        that are not of the form a == b."))
+      lavoptions$optim.parscale <- "none"
     }
 
     # the EM optimizer only supports two-level models with a single
@@ -72,8 +104,8 @@ lav_step11_estoptim <- function(lavdata = NULL,
          length(lavmodel@cin.nonlinear.idx) > 0L)) {
       if (!isTRUE(lavoptions$.optim.em.fallback)) {
         lav_msg_warn(gettext(
-          "optim.method = \"em\" is not available for this model;
-           using optim.method = \"nlminb\" instead."))
+          "optim_method = \"em\" is not available for this model;
+           using optim_method = \"nlminb\" instead."))
       }
       lavoptions$optim.method <- "nlminb"
     }
@@ -85,16 +117,56 @@ lav_step11_estoptim <- function(lavdata = NULL,
       if (length(em_reason) > 0L) {
         if (!isTRUE(lavoptions$.optim.em.fallback)) {
           lav_msg_warn(gettextf(
-            "optim.method = \"em\" is not available for this random-slope
-             model (%s); using optim.method = \"nlminb\" instead.",
+            "optim_method = \"em\" is not available for this random-slope
+             model (%s); using optim_method = \"nlminb\" instead.",
             paste(em_reason, collapse = "; ")))
         }
         lavoptions$optim.method <- "nlminb"
       }
     }
 
-    # non-iterative methods (fabin, miiv, ...)
-    if (lavoptions$optim.method == "noniter") {
+    # internal variable rescaling for badly scaled data (new in 0.7-2):
+    # fit the model in a well-scaled metric (a recursive call on
+    # rescaled data, with the fixed values transformed along) and map
+    # the solution back to the original metric exactly; on any failure
+    # fall through to the ordinary optimization below
+    rescale_prep <- lav_rescale_prep(
+      lavoptions = lavoptions, lavdata = lavdata,
+      lavmodel = lavmodel, lavpartable = lavpartable
+    )
+    if (!is.null(rescale_prep)) {
+      x <- lav_rescale_estimate(
+        lavdata = lavdata, lavmodel = lavmodel, lavcache = lavcache,
+        lavsamplestats = lavsamplestats, lavoptions = lavoptions,
+        lavpartable = lavpartable, prep = rescale_prep
+      )
+      if (!is.null(x)) {
+        lavoptions$.rescale.cj <- attr(x, "rescale_cj")
+        attr(x, "rescale_cj") <- NULL
+        if (!is.null(attr(x, "rescale_vcov"))) {
+          lavoptions$.rescale.vcov <- attr(x, "rescale_vcov")
+          attr(x, "rescale_vcov") <- NULL
+        }
+        if (!is.null(attr(x, "rescale_test"))) {
+          lavoptions$.rescale.test <- attr(x, "rescale_test")
+          attr(x, "rescale_test") <- NULL
+        }
+        if (!is.null(attr(x, "rescale_h1"))) {
+          lavoptions$.rescale.h1 <- attr(x, "rescale_h1")
+          attr(x, "rescale_h1") <- NULL
+        }
+        lav_msg_note(gettext(
+          "some model variables are badly scaled; the model was fitted
+          in an internally rescaled metric, and the solution was mapped
+          back to the original metric (see the rescale_data option)."))
+      }
+    }
+
+    if (!is.null(x)) {
+      # solution obtained via the internally rescaled fit
+
+      # non-iterative methods (fabin, miiv, ...)
+    } else if (lavoptions$optim.method == "noniter") {
       x <- try(
         lav_optim_noniter(
           lavmodel = lavmodel,
@@ -120,6 +192,23 @@ lav_step11_estoptim <- function(lavdata = NULL,
       if (!is.numeric(em_dx_tol)) {
         em_dx_tol <- 1e-04
       }
+
+      # optim.fix.saturated: if a whole block (within or between) is
+      # saturated, its h1 estimates are already available; hold those
+      # parameters fixed at their h1 values throughout the EM (and the
+      # nlminb hand-off), exactly as the NLMINB optimizer does. This is
+      # exact here because the (two-group) M-step factorizes across levels.
+      # Not for the random-slope EM (rv_flag).
+      fix_sat_ok <- (is.null(lavoptions$optim.fix.saturated) ||
+                     isTRUE(lavoptions$optim.fix.saturated)) && !rv_flag
+      h1_sat <- list(x.idx = integer(0L), value = numeric(0L))
+      if (fix_sat_ok) {
+        h1_sat <- lav_model_est_h1_saturated(
+          lavmodel = lavmodel, lavpartable = lavpartable,
+          lavdata = lavdata, lavh1 = lavh1
+        )
+      }
+      fix_sat <- length(h1_sat$x.idx) > 0L
 
       # run the EM iterations, starting from the current parameter
       # values of lavmodel_start
@@ -156,7 +245,9 @@ lav_step11_estoptim <- function(lavdata = NULL,
               max_iter = lavoptions$em.args$max_iter,
               mstep_verbose = isTRUE(lavoptions$em.args$verbose),
               acceleration = lavoptions$em.args$acceleration,
-              fused = lavoptions$em.args$fused
+              fused = lavoptions$em.args$fused,
+              sat_x_idx = h1_sat$x.idx,
+              sat_x_value = h1_sat$value
             ),
             silent = TRUE
           )
@@ -199,10 +290,11 @@ lav_step11_estoptim <- function(lavdata = NULL,
           ), silent = TRUE)
           lavoptions2 <- lavoptions
           lavoptions2$optim.method <- "nlminb"
-          # do NOT pin saturated blocks at their h1 values: the EM
-          # values are (at least as) good, and pinning would overwrite
-          # the warm start
-          lavoptions2$optim.fix.saturated <- FALSE
+          # keep the same saturated-block policy as the EM phase: if the
+          # EM pinned those blocks at their h1 values, nlminb should too
+          # (do not re-estimate them); otherwise leave them free. Either
+          # way the EM solution is the warm start.
+          lavoptions2$optim.fix.saturated <- fix_sat
           x2 <- try(
             lav_model_est(
               lavmodel = lavmodel_em, # warm start at the EM solution
@@ -286,7 +378,7 @@ lav_step11_estoptim <- function(lavdata = NULL,
 
       # reduced-bias M-estimation (RBM); optim.method is nlminb, so this is
       # keyed on the estimator.args marker instead
-    } else if (!is.null(lavoptions$estimator.args$rbm.method)) {
+    } else if (!is.null(lavoptions$estimator.args$rbm_method)) {
       x <- try(
         lav_model_est_rbm(
           lavmodel = lavmodel,
@@ -306,6 +398,18 @@ lav_step11_estoptim <- function(lavdata = NULL,
         lavoptions$optim.attempts <- 1L
       }
 
+      # an attempt is unusable if it failed, did not converge, or ran
+      # away (see lav_model_est_runaway()); the first runaway solution is
+      # kept aside as a last resort
+      unusable <- function(x) {
+        inherits(x, "try-error") || !attr(x, "converged") ||
+          isTRUE(attr(x, "runaway"))
+      }
+      x_runaway <- NULL
+
+      # note: the attempts that rescale the parameters (2 and 4) are
+      # skipped if parscale_ok is FALSE (see above)
+
       # try 1
       if (lav_verbose()) {
         cat("attempt 1 -- default options\n")
@@ -322,16 +426,18 @@ lav_step11_estoptim <- function(lavdata = NULL,
         ),
         silent = TRUE
       )
+      if (!inherits(x, "try-error") && isTRUE(attr(x, "runaway"))) {
+        x_runaway <- x
+      }
 
       # try 2: optim.parscale = "standardize" (new in 0.6-7)
-      if (lavoptions$optim.attempts > 1L &&
-        lavoptions$rstarts == 0L &&
-        (inherits(x, "try-error") || !attr(x, "converged"))) {
+      if (lavoptions$optim.attempts > 1L && parscale_ok &&
+        lavoptions$rstarts == 0L && unusable(x)) {
         lavoptions2 <- lavoptions
         lavoptions2$optim.parscale <- "standardized"
         if (lav_verbose()) {
           str(x)
-          cat("attempt 2 -- optim.parscale = \"standardized\"\n")
+          cat("attempt 2 -- optim_parscale = \"standardized\"\n")
         }
         x <- try(
           lav_model_est(
@@ -345,12 +451,15 @@ lav_step11_estoptim <- function(lavdata = NULL,
           ),
           silent = TRUE
         )
+        if (is.null(x_runaway) && !inherits(x, "try-error") &&
+            isTRUE(attr(x, "runaway"))) {
+          x_runaway <- x
+        }
       }
 
       # try 3: start = "simple"
       if (lavoptions$optim.attempts > 2L &&
-        lavoptions$rstarts == 0L &&
-        (inherits(x, "try-error") || !attr(x, "converged"))) {
+        lavoptions$rstarts == 0L && unusable(x)) {
         if (lav_verbose()) {
           str(x)
           cat("attempt 3 -- start = \"simple\"\n")
@@ -368,18 +477,21 @@ lav_step11_estoptim <- function(lavdata = NULL,
           ),
           silent = TRUE
         )
+        if (is.null(x_runaway) && !inherits(x, "try-error") &&
+            isTRUE(attr(x, "runaway"))) {
+          x_runaway <- x
+        }
       }
 
       # try 4: start = "simple" + optim.parscale = "standardize"
-      if (lavoptions$optim.attempts > 3L &&
-        lavoptions$rstarts == 0L &&
-        (inherits(x, "try-error") || !attr(x, "converged"))) {
+      if (lavoptions$optim.attempts > 3L && parscale_ok &&
+        lavoptions$rstarts == 0L && unusable(x)) {
         lavoptions2 <- lavoptions
         lavoptions2$optim.parscale <- "standardized"
         if (lav_verbose()) {
           str(x)
           cat(
-            "attempt 4 -- optim.parscale = \"standardized\" + ",
+            "attempt 4 -- optim_parscale = \"standardized\" + ",
             "start = \"simple\"\n"
           )
         }
@@ -396,6 +508,10 @@ lav_step11_estoptim <- function(lavdata = NULL,
           ),
           silent = TRUE
         )
+        if (is.null(x_runaway) && !inherits(x, "try-error") &&
+            isTRUE(attr(x, "runaway"))) {
+          x_runaway <- x
+        }
       }
 
 
@@ -434,13 +550,7 @@ lav_step11_estoptim <- function(lavdata = NULL,
         # pick best solution (if any)
         x_converged <- vector("list", length = 0L)
         fx_rstarts <- numeric(0L)
-        ok_flag <- sapply(x_rstarts, function(x) {
-            if (inherits(x, "try-error")) {
-              FALSE
-            } else {
-              attr(x, "converged")
-            }
-          })
+        ok_flag <- sapply(x_rstarts, function(x) !unusable(x))
         if (sum(ok_flag) > 0L) {
           x_converged <- x_rstarts[ok_flag]
         }
@@ -449,8 +559,8 @@ lav_step11_estoptim <- function(lavdata = NULL,
           x_best <- x_converged[[which.min(fx_rstarts)]]
           fx_best <- attr(x_best, "fx")[1]
 
-          # if we did not find a converged solution, use x.best
-          if (inherits(x, "try-error") || !attr(x, "converged")) {
+          # if we did not find a usable solution, use x.best
+          if (unusable(x)) {
             x <- x_best
 
 
@@ -465,6 +575,14 @@ lav_step11_estoptim <- function(lavdata = NULL,
 
         attr(x, "x.rstarts") <- x_rstarts
       } # random starts
+
+      # last resort: nothing usable, but we did see a converged (runaway)
+      # solution; return that one (with its warning) rather than a
+      # non-converged one
+      if (!is.null(x_runaway) &&
+          (inherits(x, "try-error") || !attr(x, "converged"))) {
+        x <- x_runaway
+      }
     }
 
     # optimization failed with error
@@ -518,6 +636,22 @@ lav_step11_estoptim <- function(lavdata = NULL,
     attr(x, "warn.txt") <- ""
     attr(x, "control") <- lavoptions$control
     attr(x, "dx") <- numeric(0L)
+
+    # the derived model-matrix elements (the scaling factors under
+    # parameterization = "theta", the residual variances of the ordinal
+    # indicators under parameterization = "delta", the composite
+    # variances) are only filled in by lav_model_set_parameters(); without
+    # it, the stored GLIST would be internally inconsistent with the
+    # starting values, and the objective below (and any later user call
+    # of lav_model_objective() on the @Model slot) would be wrong, or
+    # even +Inf (issue #635)
+    if (lavmodel@categorical || lavmodel@correlation ||
+        lavmodel@composites) {
+      lavmodel <- lav_model_set_parameters(lavmodel,
+        x = lav_model_get_parameters(lavmodel, type = "free")
+      )
+    }
+
     fx <- try(lav_model_objective(
       lavmodel = lavmodel,
       lavsamplestats = lavsamplestats, lavdata = lavdata,
@@ -531,7 +665,18 @@ lav_step11_estoptim <- function(lavdata = NULL,
       attr(x, "fx") <- fx
     }
 
+    # store the (starting) parameters in @ParTable$est; the derived
+    # elements are taken from the (now consistent) model matrices, all
+    # other rows (including :=/==/</> rows) keep their start value
     lavpartable$est <- lavpartable$start
+    if (lavmodel@categorical || lavmodel@correlation ||
+        lavmodel@composites) {
+      est_user <- lav_model_get_parameters(
+        lavmodel = lavmodel, type = "user", extra = FALSE
+      )
+      par_idx <- which(!lavpartable$op %in% c("==", "<", ">", ":="))
+      lavpartable$est[par_idx] <- est_user[par_idx]
+    }
   }
 
   # should we fake/force convergence? (eg. to enforce the

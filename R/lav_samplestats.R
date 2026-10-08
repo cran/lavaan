@@ -57,6 +57,45 @@ lav_samp_mi_aux_moments <- function(y = NULL, aux = NULL, wt = NULL,
   }
 }
 
+# helper: weighted sample mean and covariance matrix, allowing for missing
+# values (pairwise deletion). Without missing values, this is identical to
+# stats::cov.wt(y, wt = wt, method = "ML"). With missing values, the (j,k)
+# element is computed from the cases where both y_j and y_k are observed,
+# centered at the means of those same cases (like stats::cov(y, use =
+# "pairwise.complete.obs")). The weighted 'N' is the sum of the weights of
+# the complete pairs (w_sum); if unbiased = TRUE, the (j,k) element is
+# multiplied by w_sum[j,k] / (w_sum[j,k] - 1) (the 'N-1' version)
+lav_samp_cov_wt_pairwise <- function(y = NULL, wt = NULL, unbiased = FALSE) {
+  if (!anyNA(y)) {
+    out <- stats::cov.wt(y, wt = wt, method = "ML")
+    cov <- out$cov
+    center <- out$center
+    w_sum <- sum(wt)
+    if (unbiased) {
+      cov <- cov * (w_sum / (w_sum - 1))
+    }
+    return(list(cov = cov, center = center, w_sum = w_sum))
+  }
+  obs <- !is.na(y)
+  y0 <- y
+  y0[!obs] <- 0
+  w_obs <- obs * wt                    # weight if observed, 0 otherwise
+  w_sum <- crossprod(w_obs, obs)       # sum of weights of complete pairs
+  # [j,k]: weighted sum of y_j over the cases where y_j and y_k are observed
+  a_1 <- crossprod(y0 * wt, obs)
+  s_1 <- crossprod(y0 * wt, y0)        # weighted cross-products
+  m_jk <- a_1 / w_sum                  # pairwise means of y_j
+  cov <- s_1 / w_sum - m_jk * t(m_jk)
+  cov <- (cov + t(cov)) / 2
+  # missing by design (zero coverage): no information
+  cov[w_sum == 0] <- NA_real_
+  if (unbiased) {
+    cov <- cov * (w_sum / (w_sum - 1))
+  }
+  center <- colSums(y0 * wt) / colSums(w_obs)
+  list(cov = unname(cov), center = unname(center), w_sum = unname(w_sum))
+}
+
 lav_samp_from_data <- function(lavdata = NULL,        # nolint start
                                       lavoptions = NULL,
                                       wls_v = NULL,
@@ -69,6 +108,13 @@ lav_samp_from_data <- function(lavdata = NULL,        # nolint start
   # mimic <- lavoptions$mimic
   meanstructure <- lavoptions$meanstructure
   correlation <- lavoptions$correlation
+  # Delta-augmented ML mode (correlation structure with an ML-family
+  # estimator): the analysis runs in the FULL covariance moment space
+  # (Sigma = Delta P(theta) Delta with free scales), so at the
+  # samplestats level this is an ordinary covariance analysis
+  if (isTRUE(lavoptions$.correlation.ml)) {
+    correlation <- FALSE
+  }
   # partial correlation structure: only these observed variables are scaled
   # to unit variance (empty -> all of them, the usual correlation structure)
   correlation_ov <- lavoptions$.correlation.ov
@@ -85,8 +131,8 @@ lav_samp_from_data <- function(lavdata = NULL,        # nolint start
   zero_keep_margins <- lavoptions$zero.keep.margins
   zero_cell_warn <- lavoptions$zero.cell.warn
   allow_empty_cell <- lavoptions$allow.empty.cell
-  dls_a <- lavoptions$estimator.args$dls.a
-  dls_gamma_nt <- lavoptions$estimator.args$dls.GammaNT
+  dls_a <- lavoptions$estimator.args$dls_a
+  dls_gamma_nt <- lavoptions$estimator.args$dls_gamma_nt
 
   # sample.icov (new in 0.6-9; ensure it exists, for older objects)
   sample_icov <- TRUE
@@ -140,7 +186,7 @@ lav_samp_from_data <- function(lavdata = NULL,        # nolint start
   if (lavoptions$sample.cov.robust) {
     if (!is.null(wt[[1]])) {
       lav_msg_stop(gettext(
-        "sample.cov.robust = TRUE does not work (yet)
+        "sample_cov_robust = TRUE does not work (yet)
         if sampling weights are provided."))
     }
   }
@@ -370,6 +416,15 @@ lav_samp_from_data <- function(lavdata = NULL,        # nolint start
         cat("Estimating sample thresholds and correlations ... ")
       }
 
+      # mixed numeric/ordinal data: the 'bread' of the three-stage Gamma for
+      # the numeric variables is based on observed derivatives (correct for
+      # non-normal numeric variables); Mplus uses the information identity
+      # (crossproducts of scores), which we mimic if requested
+      m84_numeric_bread <- "observed"
+      if (!is.null(lavoptions$mimic) && lavoptions$mimic == "Mplus") {
+        m84_numeric_bread <- "identity"
+      }
+
       # cluster-robust SEs/test for categorical data (issue #254): pass the
       # cluster index so muthen1984() can also return a cluster-robust WLS.W
       if (length(lavdata@cluster) > 0L && nlevels == 1L) {
@@ -405,7 +460,8 @@ lav_samp_from_data <- function(lavdata = NULL,        # nolint start
           zero_cell_warn = FALSE,
           zero_cell_tables = TRUE,
           allow_empty_cell = allow_empty_cell,
-          cluster_idx = cluster_idx_cat
+          cluster_idx = cluster_idx_cat,
+          numeric_bread = m84_numeric_bread
         )
       } else {
         cat_1 <- muthen1984(
@@ -424,7 +480,8 @@ lav_samp_from_data <- function(lavdata = NULL,        # nolint start
           zero_cell_warn = FALSE,
           zero_cell_tables = TRUE,
           allow_empty_cell = allow_empty_cell,
-          cluster_idx = cluster_idx_cat
+          cluster_idx = cluster_idx_cat,
+          numeric_bread = m84_numeric_bread
         )
       }
       lav_verbose(current_verbose)
@@ -539,7 +596,7 @@ lav_samp_from_data <- function(lavdata = NULL,        # nolint start
           "two.stage", "robust.two.stage"
         )) {
           lav_msg_stop(gettextf(
-            "missing = %s + conditional.x + two.level not supported yet",
+            "missing = %s + conditional_x + two.level not supported yet",
             missing))
         }
 
@@ -619,22 +676,14 @@ lav_samp_from_data <- function(lavdata = NULL,        # nolint start
     # continuous -- single-level
     else {
       if (conditional_x) {
-        # FIXME!
-        # no correlation structures yet
-        if (correlation) {
-          lav_msg_stop(gettext(
-            "conditional.x = TRUE is not supported (yet) for
-            correlation structures."))
-        }
-
         # missing values in the exogenous x variables cannot be handled
         # when we condition on x
         if (missing == "ml.x") {
           lav_msg_stop(gettext(
-            "missing = \"ml.x\" is not supported when conditional.x = TRUE
+            "missing = \"ml.x\" is not supported when conditional_x = TRUE
             (missing values in the exogenous variables); use missing = \"ml\"
             (listwise deletion of cases with missing x values), or
-            conditional.x = FALSE."))
+            conditional_x = FALSE."))
         }
 
         # residual covariances!
@@ -688,11 +737,11 @@ lav_samp_from_data <- function(lavdata = NULL,        # nolint start
           } else {
             # two-stage: the sample statistics ARE the EM estimates
             missing_flag <- FALSE
-            if (estimator %in% c("ULS", "GLS", "WLS", "DLS")) {
+            if (estimator %in% c("ULS", "GLS", "WLS", "DLS", "DWLS")) {
               lav_msg_stop(gettextf(
-                "missing = %1$s + conditional.x is not supported (yet) for
+                "missing = %1$s + conditional_x is not supported (yet) for
                 estimator %2$s; use estimator = \"ML\", or
-                conditional.x = FALSE.", dQuote(missing), dQuote(estimator)))
+                conditional_x = FALSE.", dQuote(missing), dQuote(estimator)))
             }
           }
 
@@ -886,24 +935,24 @@ lav_samp_from_data <- function(lavdata = NULL,        # nolint start
           mean[[g]] <- colMeans(x[[g]], na.rm = TRUE)
         }
       } else {
-        # LISTWISE
+        # LISTWISE (or PAIRWISE)
         if (!is.null(wt[[g]])) {
-          out <- stats::cov.wt(x[[g]],
+          # without missing values, this is cov.wt(method = "ML"), which
+          # divides by sum(wt) (the 'N' version). If rescale is FALSE (e.g.
+          # GLS/ULS/(D)WLS), the unweighted path uses the unbiased 'N-1'
+          # version; mirror that here so that supplying sampling weights does
+          # not change the covariance normalization (nobs[[g]] == sum(wt[[g]]);
+          # see top of this function). With missing values (pairwise), the
+          # moments are computed per pair of variables, like in the
+          # unweighted path (issue #639)
+          out <- lav_samp_cov_wt_pairwise(x[[g]],
             wt = wt[[g]],
-            method = "ML"
+            unbiased = !rescale
           )
-      cov_1 <- out$cov
+          cov_1 <- out$cov
           # if we have missing values (missing by design?), replace them by 0
           cov_1[is.na(cov_1)] <- 0
           cov[[g]] <- cov_1
-          # cov.wt(method = "ML") divides by sum(wt) (the 'N' version). If
-          # rescale is FALSE (e.g. GLS/ULS/(D)WLS), the unweighted path uses
-          # the unbiased 'N-1' version; mirror that here so that supplying
-          # sampling weights does not change the covariance normalization
-          # (nobs[[g]] == sum(wt[[g]]); see top of this function).
-          if (!rescale) {
-            cov[[g]] <- (nobs[[g]] / (nobs[[g]] - 1)) * cov[[g]]
-          }
           if (ridge) {
             diag(cov[[g]]) <- diag(cov[[g]]) + ridge_eps
           }
@@ -940,19 +989,33 @@ lav_samp_from_data <- function(lavdata = NULL,        # nolint start
       # correlation structure?
       if (correlation) {
         # which variables are scaled to unit variance? (all, or a subset
-        # for a 'partial' correlation structure)
+        # for a 'partial' correlation structure); under conditional.x the
+        # joint matrix is [y, x], so use the joint name vector
+        cor_names <- if (conditional_x) {
+          c(ov_names[[g]], ov_names_x[[g]])
+        } else {
+          ov_names[[g]]
+        }
         if (length(correlation_ov) > 0L) {
-          cor_idx <- which(ov_names[[g]] %in% correlation_ov)
+          cor_idx <- which(cor_names %in% correlation_ov)
         } else {
           cor_idx <- seq_len(ncol(cov[[g]]))
         }
         cov[[g]] <- lav_cov2cor_partial(cov[[g]], cor_idx)
         var[[g]] <- diag(cov[[g]])
         if (conditional_x) {
-          res_cov[[g]] <- lav_cov2cor_partial(res_cov[[g]], cor_idx)
-          res_var[[g]] <- diag(res_cov[[g]])
-          cov_x[[g]] <- cov2cor(cov_x[[g]])
-          # FIXME: slopes? more?
+          # re-partition the standardized JOINT matrix: the residual
+          # moments in the correlation metric (note that the diagonal of
+          # res.cov is 1 - R^2, NOT 1; the unit-variance constraint lives
+          # on the marginal (joint) metric)
+          a_1 <- cov[[g]][-x_idx[[g]], -x_idx[[g]], drop = FALSE]
+          m_b <- cov[[g]][-x_idx[[g]], x_idx[[g]], drop = FALSE]
+          c_1 <- cov[[g]][x_idx[[g]], x_idx[[g]], drop = FALSE]
+          res_slopes[[g]] <- m_b %*% solve(c_1)
+          res_cov[[g]] <- a_1 - res_slopes[[g]] %*% t(m_b)
+          res_var[[g]] <- diag(cov[[g]])
+          res_int[[g]] <- (mean[[g]][-x_idx[[g]]] -
+            drop(res_slopes[[g]] %*% mean[[g]][x_idx[[g]]]))
         }
       }
 
@@ -1013,16 +1076,22 @@ lav_samp_from_data <- function(lavdata = NULL,        # nolint start
     # fill in the other slots
     if (!is.null(exo[[g]])) {
       if (!is.null(wt[[g]])) {
-        if (missing != "listwise") {
+        if (!is.null(missing_h1[[g]])) {
+          # weighted EM moments (missing = "ml"/"two.stage"): the x-part
           cov_x[[g]] <- missing_h1[[g]]$sigma[x_idx[[g]],
             x_idx[[g]],
             drop = FALSE
           ]
           mean_x[[g]] <- missing_h1[[g]]$mu[x_idx[[g]]]
         } else {
-          out <- stats::cov.wt(exo[[g]],
+          # listwise, or pairwise (e.g. categorical data; issue #639): no EM
+          # moments are available; use the weighted sample moments (the
+          # exogenous x variables are complete, as lavData removes cases
+          # with missing x values), using the same 'N' vs 'N-1' convention
+          # as the unweighted path (see the cov[[g]] listwise branch above)
+          out <- lav_samp_cov_wt_pairwise(exo[[g]],
             wt = wt[[g]],
-            method = "ML"
+            unbiased = !rescale
           )
           cov_x[[g]] <- out$cov
           mean_x[[g]] <- out$center
@@ -1036,13 +1105,23 @@ lav_samp_from_data <- function(lavdata = NULL,        # nolint start
         }
         mean_x[[g]] <- colMeans(exo[[g]])
       }
+      # correlation structure: keep cov.x consistent with the standardized
+      # joint matrix (exact unit diagonal for the standardized x variables)
+      if (correlation && conditional_x && !categorical) {
+        cx_idx <- if (length(correlation_ov) > 0L) {
+          which(ov_names_x[[g]] %in% correlation_ov)
+        } else {
+          seq_len(ncol(cov_x[[g]]))
+        }
+        cov_x[[g]] <- lav_cov2cor_partial(cov_x[[g]], cx_idx)
+      }
     }
 
     # nacov (=GAMMA)
     if (!nacov_user && nlevels == 1L) {
       if (nacov_compute && !categorical &&
           any(missing == c("two.stage", "robust.two.stage")) &&
-          estimator %in% c("ULS", "GLS", "WLS", "DLS")) {
+          estimator %in% c("ULS", "GLS", "WLS", "DLS", "DWLS")) {
         # two-stage missing data: the NACOV of the (saturated) EM moments,
         # in (mean, vech(cov)) order, to be used by the robust.sem sandwich
         # and the satorra.bentler test
@@ -1082,12 +1161,20 @@ lav_samp_from_data <- function(lavdata = NULL,        # nolint start
         if (correlation) {
           # (partial) correlation ADF Gamma via the delta method (handles
           # fixed.x); cor_idx lists the unit-variance variables (all, unless
-          # a subset was requested via correlation = c(...))
-          cor_idx_g <- lav_gamma_recipe_cor_idx(gamma_recipe, ov_names[[g]])
+          # a subset was requested via correlation = c(...)); under
+          # conditional.x, y is the joint (y, x) data and the Gamma lives in
+          # the standardized conditional metric (JOINT cor_idx)
+          cor_names <- if (conditional_x) {
+            c(ov_names[[g]], ov_names_x[[g]])
+          } else {
+            ov_names[[g]]
+          }
+          cor_idx_g <- lav_gamma_recipe_cor_idx(gamma_recipe, cor_names)
           nacov[[g]] <- lav_samp_partial_cor_gamma(
             m_y = y, cor_idx = cor_idx_g,
             meanstructure = meanstructure,
-            fixed_x = fixed_x, x_idx = x_idx[[g]]
+            fixed_x = fixed_x, x_idx = x_idx[[g]],
+            conditional_x = conditional_x
           )
     } else {
           nacov[[g]] <-
@@ -1161,12 +1248,18 @@ lav_samp_from_data <- function(lavdata = NULL,        # nolint start
           }
       if (correlation) {
             # (partial) correlation ADF Gamma via the delta method (handles
-            # fixed.x)
-            cor_idx_g <- lav_gamma_recipe_cor_idx(gamma_recipe, ov_names[[g]])
+            # fixed.x and conditional.x; JOINT cor_idx under conditional.x)
+            cor_names <- if (conditional_x) {
+              c(ov_names[[g]], ov_names_x[[g]])
+            } else {
+              ov_names[[g]]
+            }
+            cor_idx_g <- lav_gamma_recipe_cor_idx(gamma_recipe, cor_names)
             nacov[[g]] <- lav_samp_partial_cor_gamma(
               m_y = y, cor_idx = cor_idx_g,
               meanstructure = meanstructure,
-              fixed_x = fixed_x, x_idx = x_idx[[g]]
+              fixed_x = fixed_x, x_idx = x_idx[[g]],
+              conditional_x = conditional_x
             )
       } else {
             # the NT flavor may only replace the ADF Gamma for the
@@ -1263,13 +1356,20 @@ lav_samp_from_data <- function(lavdata = NULL,        # nolint start
       if (estimator == "DLS" && dls_gamma_nt == "sample" && dls_a < 1.0) {
         # compute GammaNT here
         if (correlation) {
-          cor_idx_g <- lav_gamma_recipe_cor_idx(gamma_recipe, ov_names[[g]])
+          cor_names <- if (conditional_x) {
+            c(ov_names[[g]], ov_names_x[[g]])
+          } else {
+            ov_names[[g]]
+          }
+          cor_idx_g <- lav_gamma_recipe_cor_idx(gamma_recipe, cor_names)
           gamma_nt <- lav_samp_partial_cor_gamma_nt(
             m_cov         = cov[[g]],
             cor_idx       = cor_idx_g,
             meanstructure = meanstructure,
             fixed_x       = fixed_x,
-            x_idx         = x_idx[[g]]
+            x_idx         = x_idx[[g]],
+            conditional_x = conditional_x,
+            m_mean        = mean[[g]]
           )
         } else {
           gamma_nt <- lav_samp_gamma_nt(
@@ -1303,8 +1403,14 @@ lav_samp_from_data <- function(lavdata = NULL,        # nolint start
           m_cov         = cov[[g]],
           m_mean        = mean[[g]],
           m_icov        = icov[[g]],
-          cor_idx       = lav_gamma_recipe_cor_idx(gamma_recipe,
-                                                   ov_names[[g]]),
+          cor_idx       = lav_gamma_recipe_cor_idx(
+            gamma_recipe,
+            if (conditional_x) {
+              c(ov_names[[g]], ov_names_x[[g]])
+            } else {
+              ov_names[[g]]
+            }
+          ),
           correlation   = correlation,
           x_idx         = x_idx[[g]],
           fixed_x       = fixed_x,
@@ -1326,8 +1432,15 @@ lav_samp_from_data <- function(lavdata = NULL,        # nolint start
           if (estimator == "WLS" || estimator == "DLS") {
             if (!fixed_x) {
               if (estimator != "DLS") {
-                # Gamma should be po before we invert
-                ev <- eigen(nacov[[g]], # symmetric=FALSE,
+                # Gamma should be po before we invert; run the check on
+                # the diagonally standardized matrix: the eigenvalue
+                # signs are invariant under the congruence, while badly
+                # scaled variables blow up the raw spectrum (by the
+                # fourth power of the sds) until the check trips on
+                # numerical noise
+                d_g <- sqrt(abs(diag(nacov[[g]])))
+                d_g[!is.finite(d_g) | d_g < .Machine$double.eps] <- 1
+                ev <- eigen(nacov[[g]] / tcrossprod(d_g),
                   only.values = TRUE
                 )$values
                 if (is.complex(ev)) {
@@ -1588,6 +1701,10 @@ lav_samp_from_moments <- function(sample_cov = NULL,
   # mimic <- lavoptions$mimic
   meanstructure <- lavoptions$meanstructure
   correlation <- lavoptions$correlation
+  # Delta-augmented ML mode: ordinary covariance analysis at this level
+  if (isTRUE(lavoptions$.correlation.ml)) {
+    correlation <- FALSE
+  }
   correlation_ov <- lavoptions$.correlation.ov
   if (is.null(correlation_ov)) {
     correlation_ov <- character(0L)
@@ -1654,6 +1771,18 @@ lav_samp_from_moments <- function(sample_cov = NULL,
   } else {
     conditional_x <- FALSE
     fixed_x <- FALSE
+  }
+
+  # new in 0.7-2: conditional.x = TRUE with a plain (joint) sample.cov and
+  # no precomputed residual statistics: partition the joint moments into
+  # the residual (y | x) statistics below, exactly as lav_samp_from_data()
+  # does for full data
+  conditional_x_joint <- FALSE
+  if (!conditional_x && isTRUE(lavoptions$conditional.x) &&
+      length(unlist(ov_names_x)) > 0L) {
+    conditional_x <- TRUE
+    conditional_x_joint <- TRUE
+    fixed_x <- TRUE
   }
 
   # matrix -> list
@@ -1859,7 +1988,38 @@ lav_samp_from_moments <- function(sample_cov = NULL,
 
     tmp_cov <- sample_cov[[g]]
 
-    # make sure that the matrix is fully symmetric (NEEDED?)
+    # is the matrix symmetric? (allow for tiny numerical noise); if not,
+    # warn -- this is often a typo in a hand-entered matrix -- and use the
+    # lower triangle. A lower-triangular input (upper triangle all zero or
+    # NA) is taken to be intentional.
+    if (is.matrix(tmp_cov) && nrow(tmp_cov) == ncol(tmp_cov) &&
+        is.numeric(tmp_cov) && nrow(tmp_cov) > 1L &&
+        !all(tmp_cov[upper.tri(tmp_cov)] %in% c(0, NA))) {
+      asym <- abs(tmp_cov - t(tmp_cov))
+      asym_tol <- sqrt(.Machine$double.eps) *
+        max(1, max(abs(diag(tmp_cov)), na.rm = TRUE))
+      if (any(asym > asym_tol, na.rm = TRUE)) {
+        rc <- which(asym == max(asym, na.rm = TRUE) & lower.tri(asym),
+                    arr.ind = TRUE)[1L, ]
+        cov_rc_names <- if (!is.null(rownames(tmp_cov))) {
+          rownames(tmp_cov)
+        } else if (!is.null(colnames(tmp_cov))) {
+          colnames(tmp_cov)
+        } else {
+          as.character(seq_len(nrow(tmp_cov)))
+        }
+        n_asym <- sum(asym > asym_tol & lower.tri(asym), na.rm = TRUE)
+        lav_msg_warn(gettextf(
+          "sample.cov (group %1$s) is not symmetric: %2$s pair(s) of
+          elements differ; only the lower triangle is used. Largest
+          difference: [%3$s, %4$s] = %5$s versus [%4$s, %3$s] = %6$s.",
+          g, n_asym, cov_rc_names[rc[1L]], cov_rc_names[rc[2L]],
+          format(tmp_cov[rc[1L], rc[2L]], digits = 4L),
+          format(tmp_cov[rc[2L], rc[1L]], digits = 4L)))
+      }
+    }
+
+    # make sure that the matrix is fully symmetric
     t_1 <- t(tmp_cov)
     tmp_cov[upper.tri(tmp_cov)] <- t_1[upper.tri(t_1)]
 
@@ -1874,7 +2034,18 @@ lav_samp_from_moments <- function(sample_cov = NULL,
     }
 
     # extract only the part we need (using ov.names)
-    if (conditional_x) {
+    joint_names_g <- NULL
+    if (conditional_x && conditional_x_joint) {
+      # joint sample.cov: reorder as [y, x] (x last, in ov.names.x order),
+      # matching the joint layout of lav_samp_from_data() under
+      # conditional.x
+      joint_names_g <- c(
+        ov_names[[g]][-x_idx[[g]]],
+        ov_names_x[[g]]
+      )
+      idx <- match(joint_names_g, cov_names)
+      x_idx[[g]] <- length(ov_names[[g]]) - nexo + seq_len(nexo)
+    } else if (conditional_x) {
       idx <- match(ov_names[[g]][-x_idx[[g]]], cov_names)
     } else {
       idx <- match(ov_names[[g]], cov_names)
@@ -1914,7 +2085,10 @@ lav_samp_from_moments <- function(sample_cov = NULL,
         }
         if (length(num_idx) > 0L) {
           ord_var_idx <- unique(th_idx[[g]][th_idx[[g]] > 0])
-          th_g[num_idx] <- -1 * sample_mean[[g]][-ord_var_idx]
+          # the numeric-variable slots of the combined threshold/mean
+          # vector hold the (positive) mean; lav_samp_wls_obs() negates
+          # them when it assembles the WLS vector (do NOT negate here too)
+          th_g[num_idx] <- sample_mean[[g]][-ord_var_idx]
         }
         res_th[[g]] <- th_g
         res_th_nox[[g]] <- sample_th[[g]]
@@ -1947,7 +2121,10 @@ lav_samp_from_moments <- function(sample_cov = NULL,
         }
         if (length(num_idx) > 0L) {
           ord_var_idx <- unique(th_idx[[g]][th_idx[[g]] > 0])
-          th_g[num_idx] <- -1 * sample_mean[[g]][-ord_var_idx]
+          # the numeric-variable slots of the combined threshold/mean
+          # vector hold the (positive) mean; lav_samp_wls_obs() negates
+          # them when it assembles the WLS vector (do NOT negate here too)
+          th_g[num_idx] <- sample_mean[[g]][-ord_var_idx]
         }
         th[[g]] <- th_g
 
@@ -1977,8 +2154,92 @@ lav_samp_from_moments <- function(sample_cov = NULL,
 
       # single level
     } else {
-      # single-level + continuous + conditional.x = TRUE
-      if (conditional_x) {
+      # single-level + continuous + conditional.x = TRUE with a JOINT
+      # sample.cov: partition into the residual (y | x) statistics, as
+      # lav_samp_from_data() does for full data (tmp_cov is already in
+      # [y, x] order, with x_idx pointing at the trailing x block)
+      if (conditional_x && conditional_x_joint) {
+        cov[[g]] <- tmp_cov
+        mean[[g]] <- tmp_mean
+
+        # Delta-augmented ML mode: standardize (and center) only the x
+        # block of the joint matrix -- the moment-level analogue of the
+        # data-level scale() of the exogenous x (BEFORE the (n-1)/n
+        # rescale, so raw-data and moment input match exactly); y stays
+        # in its original metric (the free ~*~ scales absorb the sds).
+        # For a partial structure only the LISTED x are standardized.
+        if (isTRUE(lavoptions$.correlation.ml)) {
+          x_std_idx <- x_idx[[g]]
+          if (length(correlation_ov) > 0L) {
+            x_std_idx <- x_std_idx[joint_names_g[x_std_idx] %in%
+                                   correlation_ov]
+          }
+          if (length(x_std_idx) > 0L) {
+            s_x <- sqrt(diag(cov[[g]])[x_std_idx])
+            cov[[g]][x_std_idx, ] <- cov[[g]][x_std_idx, ] / s_x
+            cov[[g]][, x_std_idx] <-
+              t(t(cov[[g]][, x_std_idx, drop = FALSE]) / s_x)
+            mean[[g]][x_std_idx] <- 0
+          }
+        }
+
+        # rescale cov by (N-1)/N?
+        if (rescale) {
+          cov[[g]] <- ((nobs[[g]] - 1) / nobs[[g]]) * cov[[g]]
+        }
+        if (ridge) {
+          diag(cov[[g]]) <- diag(cov[[g]]) + ridge_eps
+        }
+        var[[g]] <- diag(cov[[g]])
+
+        # correlation structure: standardize the JOINT matrix first (the
+        # residual moments then live in the correlation metric; note that
+        # the diagonal of res.cov is 1 - R^2, NOT 1); for a partial
+        # correlation structure only the listed variables are standardized
+        if (correlation) {
+          if (length(correlation_ov) > 0L) {
+            cor_idx <- which(joint_names_g %in% correlation_ov)
+          } else {
+            cor_idx <- seq_len(ncol(cov[[g]]))
+          }
+          cov[[g]] <- lav_cov2cor_partial(cov[[g]], cor_idx)
+          var[[g]] <- diag(cov[[g]])
+        }
+
+        # partition
+        a_1 <- cov[[g]][-x_idx[[g]], -x_idx[[g]], drop = FALSE]
+        m_b <- cov[[g]][-x_idx[[g]], x_idx[[g]], drop = FALSE]
+        c_1 <- cov[[g]][x_idx[[g]], x_idx[[g]], drop = FALSE]
+        res_slopes[[g]] <- m_b %*% solve(c_1)
+        res_cov[[g]] <- a_1 - res_slopes[[g]] %*% t(m_b)
+        res_var[[g]] <- diag(cov[[g]])
+        res_int[[g]] <- (mean[[g]][-x_idx[[g]]] -
+          drop(res_slopes[[g]] %*% mean[[g]][x_idx[[g]]]))
+        cov_x[[g]] <- c_1
+        mean_x[[g]] <- mean[[g]][x_idx[[g]]]
+
+        # icov and cov.log.det (joint and residual)
+        out <- lav_samp_icov(
+          cov_1 = cov[[g]],
+          ridge = 1e-05,
+          x_idx = x_idx[[g]],
+          ngroups = ngroups, g = g
+        )
+        icov[[g]] <- out$icov
+        cov_log_det[[g]] <- out$cov.log.det
+
+        out <- lav_samp_icov(
+          cov_1 = res_cov[[g]],
+          ridge = 1e-05,
+          x_idx = x_idx[[g]],
+          ngroups = ngroups, g = g
+        )
+        res_icov[[g]] <- out$icov
+        res_cov_log_det[[g]] <- out$cov.log.det
+
+        # single-level + continuous + conditional.x = TRUE with
+        # precomputed residual statistics (res.slopes/cov.x attributes)
+      } else if (conditional_x) {
         res_cov[[g]] <- tmp_cov
         if (ridge) {
           diag(res_cov[[g]]) <- diag(res_cov[[g]]) + ridge_eps
@@ -2024,6 +2285,20 @@ lav_samp_from_moments <- function(sample_cov = NULL,
         }
         var[[g]] <- diag(cov[[g]])
 
+        # correlation structure? standardize BEFORE icov, cov.log.det and
+        # cov.x are derived from cov (as in lav_samp_from_data); which
+        # variables are scaled to unit variance? (all, or a subset for a
+        # 'partial' correlation structure)
+        if (correlation) {
+          if (length(correlation_ov) > 0L) {
+            cor_idx <- which(ov_names[[g]] %in% correlation_ov)
+          } else {
+            cor_idx <- seq_len(ncol(cov[[g]]))
+          }
+          cov[[g]] <- lav_cov2cor_partial(cov[[g]], cor_idx)
+          var[[g]] <- diag(cov[[g]])
+        }
+
         # icov and cov.log.det
         # if(lavoptions$sample.icov) {
         out <- lav_samp_icov(
@@ -2057,23 +2332,16 @@ lav_samp_from_moments <- function(sample_cov = NULL,
         }
       }
 
-      # correlation structure?
-      if (correlation) {
-        # which variables are scaled to unit variance? (all, or a subset
-        # for a 'partial' correlation structure)
-        if (length(correlation_ov) > 0L) {
-          cor_idx <- which(ov_names[[g]] %in% correlation_ov)
-        } else {
-          cor_idx <- seq_len(ncol(cov[[g]]))
-        }
-        cov[[g]] <- lav_cov2cor_partial(cov[[g]], cor_idx)
-        var[[g]] <- diag(cov[[g]])
-        if (conditional_x) {
-          res_cov[[g]] <- lav_cov2cor_partial(res_cov[[g]], cor_idx)
-          res_var[[g]] <- diag(res_cov[[g]])
-          cov_x[[g]] <- cov2cor(cov_x[[g]])
-          # FIXME: slopes? more?
-        }
+      # correlation structure? (standardized above, before icov/cov.x are
+      # derived: the joint matrix before partitioning under conditional.x,
+      # cov itself otherwise)
+      if (correlation && conditional_x && !conditional_x_joint) {
+        # precomputed residual statistics: we cannot recover the joint
+        # correlation metric from the residual moments alone
+        lav_msg_stop(gettext(
+          "correlation = TRUE with conditional_x = TRUE requires the joint
+          sample.cov (a correlation matrix including the exogenous
+          x-variables), not precomputed residual statistics."))
       }
     }
 
@@ -2088,7 +2356,13 @@ lav_samp_from_moments <- function(sample_cov = NULL,
       categorical = categorical, conditional_x = conditional_x,
       meanstructure = meanstructure, correlation = correlation,
       num_idx = if (correlation && length(correlation_ov) > 0L) {
-        which(!(ov_names[[g]] %in% correlation_ov))
+        if (conditional_x) {
+          # y (res.cov) block indices
+          y_names_g <- ov_names[[g]][!ov_names[[g]] %in% ov_names_x[[g]]]
+          which(!(y_names_g %in% correlation_ov))
+        } else {
+          which(!(ov_names[[g]] %in% correlation_ov))
+        }
       } else {
         integer(0L)
       },
@@ -2110,14 +2384,27 @@ lav_samp_from_moments <- function(sample_cov = NULL,
         #    if(mimic == "Mplus") { # is this a bug in Mplus?
         #        V11 <- V11 * nobs[[g]]/(nobs[[g]]-1)
         #    }
+        cor_names <- if (conditional_x && !is.null(joint_names_g)) {
+          # joint [y, x] metric
+          joint_names_g
+        } else {
+          ov_names[[g]]
+        }
+        # the normal-theory weight matrix needs the joint (y, x) moments
+        if (conditional_x && is.null(cov[[g]])) {
+          lav_msg_stop(gettext("estimator GLS is not available if
+            conditional_x = TRUE and only the residual (y | x) sample
+            statistics are provided; provide the joint sample statistics,
+            or use another estimator."))
+        }
         wls_v[[g]] <- lav_samp_wls_v_nt_g(
           m_cov         = cov[[g]],
           m_mean        = mean[[g]],
           m_icov        = icov[[g]],
           cor_idx       = if (length(correlation_ov) > 0L) {
-            which(ov_names[[g]] %in% correlation_ov)
+            which(cor_names %in% correlation_ov)
           } else {
-            seq_along(ov_names[[g]])
+            seq_along(cor_names)
           },
           correlation   = correlation,
           x_idx         = x_idx[[g]],
@@ -2550,14 +2837,14 @@ lav_samp_cl_patterns <- function(y = NULL, lp = NULL,
         exo_wb2 <- matrix(1, nrow(y2), 1L)
       }
 
-      # sample beta.wb (level 1)
+      # sample beta_wb (level 1)
       sample_wb <- solve(crossprod(exo_wb1), crossprod(exo_wb1, y1_wb))
       sample_yhat_wb1 <- exo_wb1 %*% sample_wb
       sample_yres_wb1 <- y1_wb - sample_yhat_wb1
       sample_yyres_wb1 <- crossprod(sample_yres_wb1)
       sample_xx_wb1 <- crossprod(exo_wb1)
 
-      # sample beta.wb (level 2)
+      # sample beta_wb (level 2)
       xx_wb2 <- crossprod(exo_wb2)
       sample_wb2 <- try(solve(xx_wb2, crossprod(exo_wb2, y2_wb)),
         silent = TRUE

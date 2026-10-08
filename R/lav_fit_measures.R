@@ -18,13 +18,13 @@ setMethod(
   "fitMeasures", signature(object = "lavaan"),
   function(object, fit_measures = "all", baseline_model = NULL, h1_model = NULL,
            fm_args = list(
-             standard.test = "default",
-             scaled.test = "default",
-             rmsea.ci.level = 0.90,
-             rmsea.close.h0 = 0.05,
-             rmsea.notclose.h0 = 0.08,
+             standard_test = "default",
+             scaled_test = "default",
+             rmsea_ci_level = 0.90,
+             rmsea_close_h0 = 0.05,
+             rmsea_notclose_h0 = 0.08,
              robust = TRUE,
-             cat.nonpd = "na"
+             cat_nonpd = "na"
            ),
            output = "vector", level = NULL, ...) {
     dotdotdot <- list(...)
@@ -44,13 +44,13 @@ setMethod(
   "fitmeasures", signature(object = "lavaan"),
   function(object, fit_measures = "all", baseline_model = NULL, h1_model = NULL,
            fm_args = list(
-             standard.test = "default",
-             scaled.test = "default",
-             rmsea.ci.level = 0.90,
-             rmsea.close.h0 = 0.05,
-             rmsea.notclose.h0 = 0.08,
+             standard_test = "default",
+             scaled_test = "default",
+             rmsea_ci_level = 0.90,
+             rmsea_close_h0 = 0.05,
+             rmsea_notclose_h0 = 0.08,
              robust = TRUE,
-             cat.nonpd = "na"
+             cat_nonpd = "na"
            ),
            output = "vector", level = NULL, ...) {
     dotdotdot <- list(...)
@@ -72,13 +72,13 @@ lav_efalist_fitmeasures <- function(
     fit_measures = "all",
     baseline_model = NULL, h1_model = NULL,
     fm_args = list(
-      standard.test = "default",
-      scaled.test = "default",
-      rmsea.ci.level = 0.90,
-      rmsea.close.h0 = 0.05,
-      rmsea.notclose.h0 = 0.08,
+      standard_test = "default",
+      scaled_test = "default",
+      rmsea_ci_level = 0.90,
+      rmsea_close_h0 = 0.05,
+      rmsea_notclose_h0 = 0.08,
       robust = TRUE,
-      cat.nonpd = "na"
+      cat_nonpd = "na"
     ),
     output = "list", ...) {
   dotdotdot <- list(...)
@@ -182,6 +182,29 @@ lav_fit_measures_names <- function() {
   )
 }
 
+# map user-supplied fit-measure names onto the spelling used by the catalog
+# (which is also the spelling of the elements of the 'indices' container):
+# case is ignored, and dots and underscores are interchangeable, but the
+# catalog spelling is what comes out. We can not simply replace the request
+# by its canonical (lowercase, dotted) form: 24 catalog names do contain an
+# underscore (gfi_lrt.ci.lower, srmr_bentler, cn_05, ...), and the canonical
+# form of those names matches nothing at all.
+# Names that are not in the catalog are returned in canonical form (they are
+# dropped, with a warning, by the caller).
+lav_fit_measures_canonical <- function(fit_measures) {
+  if (!is.character(fit_measures) || length(fit_measures) == 0L) {
+    return(fit_measures)
+  }
+  catalog <- lav_fit_measures_names()
+  out <- lav_keyword_canonical(fit_measures)
+  idx <- match(out, lav_keyword_canonical(catalog))
+  found_idx <- which(!is.na(idx))
+  if (length(found_idx) > 0L) {
+    out[found_idx] <- catalog[idx[found_idx]]
+  }
+  out
+}
+
 # if fit_measures is a list, the element holding the measures is classically
 # named "fit.measures"; accept the snake_case spelling "fit_measures" as an
 # alias, matching the name of the formal argument
@@ -194,18 +217,38 @@ lav_fit_measures_list_alias <- function(fit_measures) {
   fit_measures
 }
 
+# the fit-measure options use snake_case names (rmsea_ci_level, ...); accept
+# the dot.case spelling too (rmsea.ci.level, the canonical spelling before
+# 0.7-2), as well as the names that summary() used for the close-fit cutoffs
+lav_fit_measures_args_canonical <- function(x) {
+  if (!is.list(x) || is.null(names(x))) {
+    return(x)
+  }
+  alias <- c(rmsea.h0.closefit = "rmsea_close_h0",
+             rmsea_h0_closefit = "rmsea_close_h0",
+             rmsea.h0.notclosefit = "rmsea_notclose_h0",
+             rmsea_h0_notclosefit = "rmsea_notclose_h0")
+  idx <- which(names(x) %in% names(alias))
+  if (length(idx) > 0L) {
+    names(x)[idx] <- alias[names(x)[idx]]
+  }
+  lav_args_canonical(x, c("fit.measures", "standard_test", "scaled_test",
+    "rmsea_ci_level", "rmsea_close_h0", "rmsea_notclose_h0", "robust",
+    "cat_nonpd", "cat_check_pd", "gfi_ci_level"))
+}
+
 lav_fit <- function(object, fit_measures = "all",
                              baseline_model = NULL, h1_model = NULL,
                              fm_args = list(
-                               standard.test = "default",
-                               scaled.test = "default",
-                               rmsea.ci.level = 0.90,
-                               rmsea.close.h0 = 0.05,
-                               rmsea.notclose.h0 = 0.08,
+                               standard_test = "default",
+                               scaled_test = "default",
+                               rmsea_ci_level = 0.90,
+                               rmsea_close_h0 = 0.05,
+                               rmsea_notclose_h0 = 0.08,
                                robust = TRUE,
-                               cat.nonpd = "na"
+                               cat_nonpd = "na"
                              ),
-                             output = "vector", level = NULL) {
+                             output = "vector", level = NULL, rmsea_n = NULL) {
   # check object
   object <- lav_object_check_version(object)
 
@@ -214,17 +257,20 @@ lav_fit <- function(object, fit_measures = "all",
   if (!is.null(level)) {
     target <- lav_fit_by_level_target(object, level = level)
     fit_l <- lav_fit_by_level_get(object, level = level)
+    if (is.null(rmsea_n)) {
+      rmsea_n <- lav_fit_by_level_rmsea_n(object, target)
+    }
     if (missing(fm_args)) {
       out <- lav_fit(
         object = fit_l, fit_measures = fit_measures,
         baseline_model = baseline_model, h1_model = h1_model,
-        output = output
+        output = output, rmsea_n = rmsea_n
       )
     } else {
       out <- lav_fit(
         object = fit_l, fit_measures = fit_measures,
         baseline_model = baseline_model, h1_model = h1_model,
-        fm_args = fm_args, output = output
+        fm_args = fm_args, output = output, rmsea_n = rmsea_n
       )
     }
     if (output %in% c("vector", "text")) {
@@ -280,22 +326,24 @@ lav_fit <- function(object, fit_measures = "all",
 
   # default fm_args
   default_fm_args <- list(
-    standard.test = "default",
-    scaled.test = "default",
-    rmsea.ci.level = 0.90,
-    rmsea.close.h0 = 0.05,
-    rmsea.notclose.h0 = 0.08,
+    standard_test = "default",
+    scaled_test = "default",
+    rmsea_ci_level = 0.90,
+    rmsea_close_h0 = 0.05,
+    rmsea_notclose_h0 = 0.08,
     robust = TRUE,
-    cat.nonpd = "na"
+    cat_nonpd = "na"
   )
   if (!missing(fm_args)) {
     lav_deprecated_args("fit_measures", "fm_args")
+    fm_args <- lav_fit_measures_args_canonical(fm_args)
     fm_args <- modifyList(default_fm_args, fm_args)
   } else {
     fm_args <- default_fm_args
   }
   if (is.list(fit_measures)) {
     fit_measures <- lav_fit_measures_list_alias(fit_measures)
+    fit_measures <- lav_fit_measures_args_canonical(fit_measures)
     if (is.null(names(fit_measures)) ||
         is.null(fit_measures$fit.measures)) {
       lav_msg_stop(gettextf(
@@ -317,34 +365,34 @@ lav_fit <- function(object, fit_measures = "all",
   #    "smooth" -> smooth the matrix, but keep the (DWLS) parameter
   #                estimates (as in lavaan <= 0.6-13)
   # the older cat.check.pd = FALSE is a deprecated alias for "refit"
-  if (!is.null(fm_args$cat.check.pd) && !isTRUE(fm_args$cat.check.pd) &&
-      identical(fm_args$cat.nonpd, "na")) {
-    fm_args$cat.nonpd <- "refit"
+  if (!is.null(fm_args$cat_check_pd) && !isTRUE(fm_args$cat_check_pd) &&
+      identical(fm_args$cat_nonpd, "na")) {
+    fm_args$cat_nonpd <- "refit"
   }
-  if (!is.character(fm_args$cat.nonpd) ||
-      !fm_args$cat.nonpd %in% c("na", "refit", "smooth")) {
+  if (!is.character(fm_args$cat_nonpd) ||
+      !fm_args$cat_nonpd %in% c("na", "refit", "smooth")) {
     lav_msg_warn(gettextf(
       "invalid cat.nonpd value [%s] set to default \"na\".",
-      fm_args$cat.nonpd
+      fm_args$cat_nonpd
     ))
-    fm_args$cat.nonpd <- "na"
+    fm_args$cat_nonpd <- "na"
   }
 
   # standard test
-  if (fm_args$standard.test == "default") {
-    fm_args$standard.test <- object@Options$standard.test
+  if (fm_args$standard_test == "default") {
+    fm_args$standard_test <- object@Options$standard.test
     # usually "standard", but could have been changed
-    if (is.null(fm_args$standard.test)) { # <older objects
-      fm_args$standard.test <- "standard"
+    if (is.null(fm_args$standard_test)) { # <older objects
+      fm_args$standard_test <- "standard"
     }
   }
 
   # scaled test
-  if (fm_args$scaled.test == "default") {
-    fm_args$scaled.test <- object@Options$scaled.test
+  if (fm_args$scaled_test == "default") {
+    fm_args$scaled_test <- object@Options$scaled.test
     # usually "standard", but could have been changed
-    if (is.null(fm_args$scaled.test)) { # <older objects
-      fm_args$scaled.test <- "standard"
+    if (is.null(fm_args$scaled_test)) { # <older objects
+      fm_args$scaled_test <- "standard"
     }
   }
 
@@ -376,8 +424,8 @@ lav_fit <- function(object, fit_measures = "all",
     #FIXME: allow RMRs, log.likelihoods, info criteria, npar, ntotal
   }
 
-  standard_test <- fm_args$standard.test
-  scaled_test <- fm_args$scaled.test
+  standard_test <- fm_args$standard_test
+  scaled_test <- fm_args$scaled_test
 
   # check standard.test
   standard_test <- lav_test_rename(standard_test, check = TRUE)[1] # only 1
@@ -657,8 +705,13 @@ lav_fit <- function(object, fit_measures = "all",
     }
   }
 
-  # lower case
-  fit_measures <- fit_measures_orig <- tolower(fit_measures)
+  # lower case; dots and underscores are interchangeable (rmsea_ci_lower ==
+  # rmsea.ci.lower); known measures are mapped onto the spelling of the
+  # catalog, which is the spelling of the returned names (and which is not
+  # always the dotted one: srmr_bentler, gfi_lrt.ci.lower, cn_05, ...)
+  # fit_measures_input keeps what the user asked for, for the warning below
+  fit_measures_input <- fit_measures
+  fit_measures <- fit_measures_orig <- lav_fit_measures_canonical(fit_measures)
 
   # select 'default' fit measures
   if (length(fit_measures) == 1L) {
@@ -708,7 +761,7 @@ lav_fit <- function(object, fit_measures = "all",
     if (length(bad_idx) > 0L) {
       lav_msg_warn(ngettext(length(bad_idx),
         "unknown fit measure:", "unknown fit measures:"),
-        lav_msg_view(fit_measures_orig[bad_idx], "none", FALSE)
+        lav_msg_view(fit_measures_input[bad_idx], "none", FALSE)
       )
       fit_measures <- fit_measures[-bad_idx]
     }
@@ -759,7 +812,7 @@ lav_fit <- function(object, fit_measures = "all",
         standard_test = standard_test,
         scaled_test = scaled_test,
         robust = fm_args$robust,
-        cat_nonpd = fm_args$cat.nonpd
+        cat_nonpd = fm_args$cat_nonpd
       )
     )
   }
@@ -784,9 +837,9 @@ lav_fit <- function(object, fit_measures = "all",
     rmsea_ci_level <- 0.90
     rmsea_close_h0 <- 0.05
     rmsea_notclose_h0 <- 0.08
-    if (!is.null(fm_args$rmsea.ci.level) &&
-        is.finite(fm_args$rmsea.ci.level)) {
-      rmsea_ci_level <- fm_args$rmsea.ci.level
+    if (!is.null(fm_args$rmsea_ci_level) &&
+        is.finite(fm_args$rmsea_ci_level)) {
+      rmsea_ci_level <- fm_args$rmsea_ci_level
       if (rmsea_ci_level < 0 || rmsea_ci_level > 1.0) {
         lav_msg_warn(gettextf(
           "invalid rmsea.ci.level value [%s] set to default 0.90.",
@@ -794,16 +847,16 @@ lav_fit <- function(object, fit_measures = "all",
         rmsea_ci_level <- 0.90
       }
     }
-    if (!is.null(fm_args$rmsea.close.h0) &&
-        is.finite(fm_args$rmsea.close.h0)) {
-      rmsea_close_h0 <- fm_args$rmsea.close.h0
+    if (!is.null(fm_args$rmsea_close_h0) &&
+        is.finite(fm_args$rmsea_close_h0)) {
+      rmsea_close_h0 <- fm_args$rmsea_close_h0
       if (rmsea_close_h0 < 0) {
         rmsea_close_h0 <- 0
       }
     }
-    if (!is.null(fm_args$rmsea.notclose.h0) &&
-        is.finite(fm_args$rmsea.notclose.h0)) {
-      rmsea_notclose_h0 <- fm_args$rmsea.notclose.h0
+    if (!is.null(fm_args$rmsea_notclose_h0) &&
+        is.finite(fm_args$rmsea_notclose_h0)) {
+      rmsea_notclose_h0 <- fm_args$rmsea_notclose_h0
       if (rmsea_notclose_h0 < 0) {
         rmsea_notclose_h0 <- 0
       }
@@ -819,7 +872,8 @@ lav_fit <- function(object, fit_measures = "all",
         close_h0 = rmsea_close_h0,
         notclose_h0 = rmsea_notclose_h0,
         robust = fm_args$robust,
-        cat_nonpd = fm_args$cat.nonpd
+        cat_nonpd = fm_args$cat_nonpd,
+        n_override = rmsea_n
       )
     )
   }
@@ -841,9 +895,9 @@ lav_fit <- function(object, fit_measures = "all",
           %in% fit_measures)) {
     # check gfi.ci.level option (default 0.90)
     gfi_ci_level <- 0.90
-    if (!is.null(fm_args$gfi.ci.level) &&
-        is.finite(fm_args$gfi.ci.level)) {
-      gfi_ci_level <- fm_args$gfi.ci.level
+    if (!is.null(fm_args$gfi_ci_level) &&
+        is.finite(fm_args$gfi_ci_level)) {
+      gfi_ci_level <- fm_args$gfi_ci_level
       if (gfi_ci_level < 0 || gfi_ci_level > 1.0) {
         lav_msg_warn(gettextf(
           "invalid gfi.ci.level value [%s] set to default 0.90.",
@@ -860,7 +914,7 @@ lav_fit <- function(object, fit_measures = "all",
         scaled_test = scaled_test,
         ci_level = gfi_ci_level,
         robust = fm_args$robust,
-        cat_nonpd = fm_args$cat.nonpd
+        cat_nonpd = fm_args$cat_nonpd
       )
     )
     # return the value under the old (requested) name
@@ -915,18 +969,31 @@ lav_fit <- function(object, fit_measures = "all",
     class(out) <- c("lavaan.fitMeasures", "lavaan.vector", "numeric")
   }
 
-  # attributes?
-  # only if fit_measures == "all" or "default"
-  if (length(fit_measures_orig) == 1L &&
-      fit_measures_orig %in% c("all", "default")) {
-    x2_label <- test[[test_idx]]$label # NULL if "standard"
-    x2_baseline_label <- object@baseline$test[[test_idx]]$label
-    attr(out, "X2.label") <- x2_label
-    attr(out, "X2.baseline.label") <- x2_baseline_label
-    if (standard_test != "standard") {
-      attr(out, "standard.test") <- standard_test
+  # attributes: record which test statistic(s) the fit measures are based
+  # on, so that developers (eg semTools) do not need to re-read the call or
+  # parse labels; "standard.test" is always present (new in 0.7-3; before,
+  # only if the test was not "standard"), "scaled.test" only if a scaled
+  # test statistic was used
+  # only if ALL (default) fit measures are requested, or for the text
+  # output (which needs them for its note about a non-standard test): an
+  # explicit subset (eg fitMeasures(fit, "cfi")) is often used as a plain
+  # (named) scalar downstream (eg ShortForm compares
+  # unname(fitMeasures(fit, "cfi")) with max(...) using expect_equal(),
+  # which also compares attributes), so it must stay attribute-free
+  # the print methods (lavaan.vector/lavaan.matrix/lavaan.fitMeasures) hide
+  # these attributes; the plain-list output has no print method, so we
+  # leave it unadorned
+  if (output == "text" ||
+      (output != "list" && length(fit_measures_orig) == 1L &&
+       fit_measures_orig %in% c("all", "default"))) {
+    attr(out, "X2.label") <- test[[test_idx]]$label # NULL if "standard"
+    baseline_test <- object@baseline$test
+    baseline_idx <- which(names(baseline_test) == standard_test)
+    if (length(baseline_idx) > 0L) {
+      attr(out, "X2.baseline.label") <- baseline_test[[baseline_idx[1]]]$label
     }
-    if (scaled_flag && scaled_test != "standard") {
+    attr(out, "standard.test") <- standard_test
+    if (scaled_flag) {
       attr(out, "scaled.test") <- scaled_test
     }
   }
@@ -958,6 +1025,8 @@ lav_fit_rv <- function(object, fit_measures = "all",
 
   available <- c(names(indices), "scaling.factor.h0")
 
+  fit_measures <- lav_fit_measures_canonical(fit_measures)
+
   if (length(fit_measures) == 1L &&
       fit_measures %in% c("all", "default")) {
     fit_measures <- names(indices)
@@ -965,7 +1034,6 @@ lav_fit_rv <- function(object, fit_measures = "all",
       fit_measures <- c(fit_measures, "scaling.factor.h0")
     }
   } else {
-    fit_measures <- tolower(fit_measures)
     bad <- fit_measures[!fit_measures %in% available]
     if (length(bad) > 0L) {
       lav_msg_stop(gettextf(
@@ -1144,7 +1212,9 @@ lav_fitmeasures_print <- function(x, ..., nd = 3L, add_h0 = TRUE) {
 
   # print information about standard.test? (new in 0.6-21)
   # (only if "standard.test" is not "standard")
-  if (!is.null(attr(x, "standard.test"))) {
+  if (!is.null(attr(x, "standard.test")) &&
+      attr(x, "standard.test") != "standard" &&
+      !is.null(attr(x, "X2.label"))) {
     cat("\nNote: fit measures based on the chi-square test statistic\n",
         "     use", attr(x, "X2.label"), "\n")
   }

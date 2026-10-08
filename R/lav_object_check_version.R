@@ -177,7 +177,11 @@ lav_object_check_version <- function(object = NULL) {
         lavobject@vcov <- list(se = lavobject@Options$se[1],
                                information = lavobject@Options$information[1],
                                vcov = matrix(0, 0, 0)) # for now
-        lavobject@test <- lavTest(lavobject)
+        # the pre-0.5-19 test statistics live in the (old) @Fit slot; the
+        # @test slot does not exist yet, so we must not read it here (calling
+        # lavTest() would simply return the empty prototype). Note that this
+        # list is not named yet; this is taken care of below.
+        lavobject@test <- lavobject@Fit@test
         lavobject@external <- vector("list", 0L)
       }
     }
@@ -563,6 +567,11 @@ lav_object_check_version <- function(object = NULL) {
   new_options$h1.information.meat <- "structured"
   new_options$mega.h1.information <- "unstructured"
 
+  # 0.7-3
+  if (is.null(new_options$information.meat.hc)) {
+    new_options$information.meat.hc <- "HC0"
+  }
+
   # 0.7-1
   if (is.null(new_options$rotation.args$mg_agreement)) {
     new_options$rotation.args$mg_agreement <- FALSE
@@ -573,6 +582,19 @@ lav_object_check_version <- function(object = NULL) {
   }
   if (is.null(new_options$rotation.args$mg_agreement_weight)) {
     new_options$rotation.args$mg_agreement_weight <- 0.5
+  }
+
+  # 0.7-2: the elements of estimator.args and optim.bounds use snake_case
+  # names (before: dls.a, mgm.gamma, lower.factor, ...)
+  if (is.list(new_options$estimator.args) &&
+      length(new_options$estimator.args) > 0L) {
+    new_options$estimator.args <- lav_args_canonical(
+      new_options$estimator.args, lav_options_estimator_args_names())
+  }
+  if (is.list(new_options$optim.bounds) &&
+      length(new_options$optim.bounds) > 0L) {
+    new_options$optim.bounds <- lav_args_canonical(
+      new_options$optim.bounds, lav_options_optim_bounds_names())
   }
 
   lavobject@Options <- new_options

@@ -50,7 +50,7 @@ lav_options_checkvalues <- function(optname, optvalue, chr) {
         "invalid value in %1$s option: %2$s.",
         "invalid values in %1$s option: %2$s."
       ),
-      optname,
+      lav_msg_optnames(optname),
       lav_msg_view(optvalue[is.na(optvalsok)], log_sep = "none")
     ))
   }
@@ -69,7 +69,8 @@ lav_options_check <- function(opts, opt_check, subname) {
   if (any(is.na(match_opt))) {
     lav_msg_stop(gettextf(
       "Some option(s) unknown: %s !",
-      lav_msg_view(opt_names[is.na(match_opt)], log_sep = "none")
+      lav_msg_view(lav_msg_optnames(opt_names[is.na(match_opt)]),
+        log_sep = "none")
     ))
   }
   for (j in seq_along(opts)) {
@@ -87,20 +88,20 @@ lav_options_check <- function(opts, opt_check, subname) {
     if (length(opt_value) < opt_check1$oklen[1]) {
       lav_msg_stop(gettextf(
         "Length of option '%1$s' value must be at least %2$s.",
-        paste0(subname, opt_name), opt_check1$oklen[1]
+        lav_msg_optnames(paste0(subname, opt_name)), opt_check1$oklen[1]
       ))
     }
     if (length(opt_value) > abs(opt_check1$oklen[2])) {
       if (opt_check1$oklen[2] > 0L) {
         lav_msg_stop(gettextf(
           "Length of option '%1$s' value must be maximum %2$s.",
-          paste0(subname, opt_name), opt_check1$oklen[2]
+          lav_msg_optnames(paste0(subname, opt_name)), opt_check1$oklen[2]
         ))
       } else {
         lav_msg_warn(gettextf(
           "Length of option '%1$s' value should be maximum %2$s.
           Only first %3$s elements used.",
-          paste0(subname, opt_name), -opt_check1$oklen[2],
+          lav_msg_optnames(paste0(subname, opt_name)), -opt_check1$oklen[2],
           -opt_check1$oklen[2]
         ))
       }
@@ -115,7 +116,7 @@ lav_options_check <- function(opts, opt_check, subname) {
           if (!lav_options_checkinterval(opt_value, opt_check1$nm, num2int)) {
             lav_msg_stop(gettextf(
               "Value(s) of option %1$s out of range (%2$s)!",
-              paste0(subname, opt_name),
+              lav_msg_optnames(paste0(subname, opt_name)),
               paste0(
                 opt_check1$nm$bounds[1],
                 if (opt_check1$nm$first.in) " <= " else " < ",
@@ -178,9 +179,44 @@ lav_options_set <- function(opt = NULL) {
         opt[[optname]][[optname]] <- opt[[optname]][["R"]]
         opt[[optname]][["R"]] <- NULL
       }
-      opt[[optname_args]] <- opt[[optname]]
-      opt[[optname_args]][[optname]] <- NULL
-      opt[[optname]] <- opt[[optname]][[optname]]
+      # allow the 'positional' convention (as used by efa()) where the
+      # value is given as the first, unnamed element of the list, e.g.
+      # rotation = list("geomin", geomin.epsilon = 0.01). Promote that
+      # first element to a named element (matching optname) so the split
+      # below works as it does for the named convention
+      # (e.g. rotation = list(rotation = "geomin", geomin.epsilon = 0.01)).
+      arg_names <- names(opt[[optname]])
+      if (is.null(arg_names)) {
+        arg_names <- rep("", length(opt[[optname]]))
+      }
+      if (length(arg_names) > 0L && !(optname %in% arg_names) &&
+        !nzchar(arg_names[1L])) {
+        arg_names[1L] <- optname
+        names(opt[[optname]]) <- arg_names
+      }
+      # separate the value (eg the rotation method) from the extra arguments
+      new_value <- opt[[optname]][[optname]]
+      new_args <- opt[[optname]]
+      new_args[[optname]] <- NULL
+      # snake_case the argument names for the options whose OPT.args sublist
+      # uses snake_case (see below); this must happen *before* merging with
+      # the (snake_cased) defaults, otherwise a user-supplied dot.case name
+      # (eg geomin.epsilon) and its default (geomin_epsilon) would coexist
+      # and lav_snake_case() would flag a duplicate.
+      if (length(new_args) &&
+        optname %in% c("rotation", "em", "em.h1", "gn")) {
+        new_args <- lav_snake_case(new_args)
+      }
+      # merge the user-supplied arguments into the (default) OPT.args, so
+      # arguments that were not specified keep their default value. This
+      # mirrors the recursive modifyList() merge that happens when OPT.args
+      # is passed directly (eg via efa()), rather than as part of OPT.
+      if (is.list(opt[[optname_args]])) {
+        opt[[optname_args]] <- modifyList(opt[[optname_args]], new_args)
+      } else {
+        opt[[optname_args]] <- new_args
+      }
+      opt[[optname]] <- new_value
     }
   }
 
@@ -192,6 +228,14 @@ lav_options_set <- function(opt = NULL) {
   }
   if (is.list(opt$em.h1.args)) {
     opt$em.h1.args <- lav_snake_case(opt$em.h1.args)
+  }
+  if (is.list(opt$gn.args)) {
+    opt$gn.args <- lav_snake_case(opt$gn.args)
+  }
+  # optim.bounds uses dot.case element names; accept snake_case too
+  if (is.list(opt$optim.bounds) && length(opt$optim.bounds) > 0L) {
+    opt$optim.bounds <- lav_args_canonical(opt$optim.bounds,
+      lav_options_optim_bounds_names())
   }
 
   # 'correlation' may be a character vector of (observed) variable names:
@@ -220,6 +264,10 @@ lav_options_set <- function(opt = NULL) {
   }
 
   # first of all: set estimator ####
+  # (remember whether the user chose the estimator explicitly; the
+  #  correlation block below quietly falls back to GLS when a *defaulted*
+  #  ML cannot handle the setting, but warns when the user asked for ML)
+  estimator_default <- (opt$estimator == "default")
   if (opt$estimator == "default") {
     if (opt$.categorical) {
       opt$estimator <- "wlsmv"
@@ -269,6 +317,10 @@ lav_options_set <- function(opt = NULL) {
     if (opt$test[1] == "default") opt$test <- "none"
   }
 
+  # did the user explicitly request meanstructure = FALSE? (needed further
+  # below, as opt$meanstructure may be forced to TRUE along the way)
+  meanstructure_false <- is.logical(opt$meanstructure) && !opt$meanstructure
+
   # marker.int.fixed ####
   if (opt$marker.int.zero) {
     opt$meanstructure <- TRUE
@@ -276,12 +328,12 @@ lav_options_set <- function(opt = NULL) {
     if ((is.logical(opt$effect.coding) && opt$effect.coding) ||
       (is.character(opt$effect.coding) && nchar(opt$effect.coding) > 0L)) {
       lav_msg_stop(gettext(
-        "effect coding cannot be combined with marker.int.zero = TRUE option"
+        "effect coding cannot be combined with marker_int_zero = TRUE option"
       ))
     }
     if (opt$std.lv) {
       lav_msg_stop(gettext(
-        "std.lv = TRUE cannot be combined with marker.int.zero = TRUE"
+        "std_lv = TRUE cannot be combined with marker_int_zero = TRUE"
       ))
     }
   }
@@ -299,6 +351,12 @@ lav_options_set <- function(opt = NULL) {
                          "means", "thresholds", "regressions", "residuals",
                          "residual.covariances", "lv.variances",
                          "lv.covariances")
+    # ... unless the user explicitly requested meanstructure = FALSE: then
+    # the model contains no intercepts/means, and "all" should not add
+    # them (github issue #631)
+    if (is.logical(opt$meanstructure) && !opt$meanstructure) {
+      opt$group.equal <- setdiff(opt$group.equal, c("intercepts", "means"))
+    }
   }
 
   if (is.null(opt$group.partial) || all(nchar(opt$group.partial) == 0L)) {
@@ -464,7 +522,7 @@ lav_options_set <- function(opt = NULL) {
     if (isTRUE(opt$conditional.x) && any(opt$information == "expected")) {
       lav_msg_stop(gettext(
         "information = \"expected\" is not supported (yet) for two-level
-         models with conditional.x = TRUE; use \"observed\" (the default)
+         models with conditional_x = TRUE; use \"observed\" (the default)
          or \"first.order\"."))
     }
 
@@ -477,8 +535,8 @@ lav_options_set <- function(opt = NULL) {
     if (isTRUE(opt$conditional.x) &&
         any(opt$h1.information == "unstructured")) {
       lav_msg_stop(gettext(
-        "h1.information = \"unstructured\" is not supported (yet) for
-         two-level models with conditional.x = TRUE."))
+        "h1_information = \"unstructured\" is not supported (yet) for
+         two-level models with conditional_x = TRUE."))
     }
 
     # two-level least-squares estimation? (WLS/WLSM(V)/ULS(M,MV)/DWLS)
@@ -495,7 +553,7 @@ lav_options_set <- function(opt = NULL) {
       }
       if (isTRUE(opt$conditional.x) && !opt$.categorical) {
         lav_msg_stop(gettext(
-          "conditional.x = TRUE is not supported for two-level (D)WLS
+          "conditional_x = TRUE is not supported for two-level (D)WLS
           estimation with continuous-only data (yet)."))
       }
       if (opt$.categorical) {
@@ -642,7 +700,7 @@ lav_options_set <- function(opt = NULL) {
     if (isTRUE(opt$conditional.x)) {
       lav_msg_stop(gettext(
         "random slopes (rv() modifier) are not supported in combination
-         with conditional.x = TRUE."))
+         with conditional_x = TRUE."))
     }
     # note: fixed.x = FALSE may simply mean that the model contains no
     # observed exogenous covariates at all (e.g., all random slopes
@@ -689,7 +747,7 @@ lav_options_set <- function(opt = NULL) {
     # optimizer: nlminb (default) or em
     if (opt$optim.method == "gn") {
       lav_msg_warn(gettext(
-        "optim.method = \"gn\" is not available for models with random
+        "optim_method = \"gn\" is not available for models with random
          slopes; switching to nlminb."))
       opt$optim.method <- "nlminb"
     }
@@ -725,10 +783,13 @@ lav_options_set <- function(opt = NULL) {
         dQuote(opt$missing)
       ))
     }
-    # for the (continuous) least-squares estimators, ML is not available;
-    # interpret missing = "ml"/"fiml" as a generic request to handle missing
-    # values, and silently switch to two-stage estimation
-    if (any(opt$estimator == c("uls", "gls", "wls", "dls"))) {
+    # for the (continuous) least-squares estimators and the noniterative
+    # moment estimators, ML is not available; interpret missing =
+    # "ml"/"fiml" as a generic request to handle missing values, and
+    # silently switch to two-stage estimation (the EM-estimated
+    # unrestricted/h1 moments become the input)
+    if (any(opt$estimator == c("uls", "gls", "wls", "dls",
+                               "iv", "js", "jsa", "mgm"))) {
       opt$missing <- "two.stage"
     } else if (any(opt$estimator == c(
       "mlm", "mlmv", "wlsm", "wlsmv", "ulsm", "ulsmv", "pml"
@@ -747,7 +808,8 @@ lav_options_set <- function(opt = NULL) {
       ))
     }
     # see missing = "ml" above: handle missing values via two-stage
-    if (any(opt$estimator == c("uls", "gls", "wls", "dls"))) {
+    if (any(opt$estimator == c("uls", "gls", "wls", "dls",
+                               "iv", "js", "jsa", "mgm"))) {
       opt$missing <- "two.stage"
     } else if (any(opt$estimator == c(
       "mlm", "mlmv", "wlsm", "wlsmv", "ulsm", "ulsmv", "pml"
@@ -765,7 +827,7 @@ lav_options_set <- function(opt = NULL) {
         dQuote(opt$missing)
       ))
     }
-    # uls/gls/wls/dls are allowed (continuous data only): they use the
+    # uls/gls/wls/dls/dwls are allowed (continuous data only): they use the
     # two-stage EM moments for estimation and the robust.sem sandwich for SEs
     if (any(opt$estimator == c(
       "mlm", "mlmv", "wlsm", "wlsmv",
@@ -828,11 +890,23 @@ lav_options_set <- function(opt = NULL) {
   # checks if missing = "two.stage" or "robust.two.stage" ####
   if (any(opt$missing == c("two.stage", "robust.two.stage"))) {
     opt$meanstructure <- TRUE
+    # sampling weights: the stage-1 acov of the (weighted) EM moments must
+    # account for the variability of the weights, which only the sandwich
+    # (robust.two.stage) does; the plain I_1^{-1} under-estimates the SEs.
+    # The point estimates are identical, so silently use the sandwich (as
+    # the ML sandwich is forced for complete data with sampling weights)
+    if (opt$missing == "two.stage" && isTRUE(opt$.sampling.weights)) {
+      opt$missing <- "robust.two.stage"
+      if (opt$se == "two.stage") {
+        opt$se <- "robust.two.stage"
+      }
+    }
     # the (continuous) least-squares estimators do not have a dedicated
     # two-stage SE machinery; instead, they reuse the standard robust.sem
     # sandwich, with the two-stage NACOV of the EM moments (computed in
     # lav_samplestats); only the (point) estimation uses the EM moments
-    ls_two_stage <- any(opt$estimator == c("uls", "gls", "wls", "dls"))
+    ls_two_stage <- any(opt$estimator == c("uls", "gls", "wls", "dls",
+                                           "dwls"))
     # se
     if (ls_two_stage) {
       if (opt$se == "default") {
@@ -857,6 +931,10 @@ lav_options_set <- function(opt = NULL) {
     } else if (opt$missing == "robust.two.stage" &&
       opt$se == "robust.two.stage") {
       # nothing to do
+    } else if (opt$se == "bootstrap" &&
+      any(opt$estimator == c("iv", "js", "jsa", "mgm"))) {
+      # the noniterative estimators refit each bootstrap sample (the EM
+      # moments are re-estimated per draw); keep the bootstrap request
     } else {
       lav_msg_warn(gettextf(
         "se will be set to %1$s if missing = %2$s",
@@ -954,6 +1032,14 @@ lav_options_set <- function(opt = NULL) {
     }
   }
 
+  # estimator.args: accept both the dot.case and the snake_case spelling of
+  # the element names (the canonical spelling is estimator-specific, see
+  # lav_options_estimator_args_names())
+  if (is.list(opt$estimator.args) && length(opt$estimator.args) > 0L) {
+    opt$estimator.args <- lav_args_canonical(opt$estimator.args,
+      lav_options_estimator_args_names())
+  }
+
   # specific per estimator (group) ####
   opt <- switch(opt$estimator,
     ml = ,
@@ -982,9 +1068,9 @@ lav_options_set <- function(opt = NULL) {
     fabin2 = ,
     fabin3 = ,
     mgm = ,
-    js = ,
-    jsa = ,
     bentler1982 = lav_options_est_fabin(opt),
+    js = ,
+    jsa = lav_options_est_js(opt),
     iv = lav_options_est_iv(opt),
     rbm = lav_options_est_rbm(opt),
     lav_options_est_none(opt) # estimator = none
@@ -1016,6 +1102,10 @@ lav_options_set <- function(opt = NULL) {
       ))
     }
   }
+
+  # note: continuous data + missing = "pairwise" + robust se/test is checked
+  # in lav_step03_data(), once we know whether the data contain any missing
+  # values at all
 
   # link
   if (opt$link == "logit") {
@@ -1119,16 +1209,24 @@ lav_options_set <- function(opt = NULL) {
         "scaled.shifted",
         "scaled.shifted.corrected"
       ))) {
-        if (length(opt$test) > 1L) {
+        # the browne.residual.* tests do not use observed.information;
+        # ignore them when deciding between h1 and hessian (otherwise
+        # the browne test that is added by default since 0.7-3 would
+        # silently alter the scaled test statistics)
+        ntest_eff <- sum(!grepl("^browne", opt$test))
+        if (ntest_eff > 1L) {
           opt$observed.information[2] <- "h1" # CHANGED in 0.6-6!
           if (any(opt$test == "yuan.bentler.mplus")) {
             lav_msg_warn(gettext(
-              "observed.information for ALL test statistics is set to h1."
+              "observed_information for ALL test statistics is set to h1."
             ))
           }
         } else {
+          # the first non-browne test (a browne.residual.* test may
+          # have been sorted to the front)
+          test_eff <- opt$test[!grepl("^browne", opt$test)]
           if (opt$estimator == "PML" ||
-            opt$test[1] == "yuan.bentler.mplus") {
+            test_eff[1] == "yuan.bentler.mplus") {
             opt$observed.information[2] <- "hessian"
           } else {
             opt$observed.information[2] <- "h1" # CHANGED in 0.6-6!
@@ -1200,12 +1298,12 @@ lav_options_set <- function(opt = NULL) {
     # if(opt$conditional.x && opt$fixed.x == FALSE && !opt$.multilevel) {
     if (opt$conditional.x && opt$fixed.x == FALSE) {
       lav_msg_stop(gettext(
-        "fixed.x = FALSE is not supported when conditional.x = TRUE."
+        "fixed_x = FALSE is not supported when conditional_x = TRUE."
       ))
     }
     if (opt$fixed.x && is.character(opt$start) && opt$start == "simple") {
       lav_msg_warn(gettextf(
-        "start = %s implies fixed.x = FALSE", dQuote(opt$start)
+        "start = %s implies fixed_x = FALSE", dQuote(opt$start)
       ))
       opt$fixed.x <- FALSE
     }
@@ -1222,6 +1320,12 @@ lav_options_set <- function(opt = NULL) {
     opt$meanstructure <- TRUE
   }
   if (any(c("intercepts", "means") %in% opt$group.equal)) {
+    # warn if this overrides an explicit meanstructure = FALSE request
+    if (meanstructure_false && !opt$meanstructure) {
+      lav_msg_warn(gettextf(
+        "group_equal= contains %1$s or %2$s: forcing meanstructure = TRUE.",
+        dQuote("intercepts"), dQuote("means")))
+    }
     opt$meanstructure <- TRUE
   }
   # if(opt$se == "robust.huber.white" ||
@@ -1276,7 +1380,7 @@ lav_options_set <- function(opt = NULL) {
   if (any("loadings" == opt$effect.coding)) {
     if (opt$std.lv) {
       lav_msg_stop(gettextf(
-        "std.lv is set to FALSE but effect.coding contains %s",
+        "std_lv is set to FALSE but effect_coding contains %s",
         dQuote("loadings")
       ))
     }
@@ -1383,7 +1487,7 @@ lav_options_set <- function(opt = NULL) {
       opt$bounds <- "user"
     } else {
       lav_msg_stop(
-        gettext("bounds and optim.bounds arguments can not be used together;
+        gettext("bounds and optim_bounds arguments can not be used together;
                 remove the bounds= argument or set it to \"user\".")
       )
     }
@@ -1398,62 +1502,62 @@ lav_options_set <- function(opt = NULL) {
   } else if (opt$bounds == "user") {
     if (length(opt$optim.bounds) == 0L) {
       lav_msg_stop(gettextf(
-        "bounds= is %s but optim.bounds= argument is empty", dQuote("user")
+        "bounds= is %s but optim_bounds= argument is empty", dQuote("user")
       ))
     }
   } else if (opt$bounds == "default" || opt$bounds == "wide") {
     opt$optim.bounds <- list(
       lower = c("ov.var", "lv.var", "loadings", "covariances"),
       upper = c("ov.var", "lv.var", "loadings", "covariances"),
-      lower.factor = c(1.05, 1.0, 1.1, 1.0),
-      upper.factor = c(1.20, 1.3, 1.1, 1.0),
-      min.reliability.marker = 0.1,
-      min.var.lv.endo = 0.005
+      lower_factor = c(1.05, 1.0, 1.1, 1.0),
+      upper_factor = c(1.20, 1.3, 1.1, 1.0),
+      min_reliability_marker = 0.1,
+      min_var_lv_endo = 0.005
     )
   } else if (opt$bounds == "wide.zerovar") {
     opt$optim.bounds <- list(
       lower = c("ov.var", "lv.var", "loadings", "covariances"),
       upper = c("ov.var", "lv.var", "loadings", "covariances"),
-      lower.factor = c(1.00, 1.0, 1.1, 1.0),
-      upper.factor = c(1.20, 1.3, 1.1, 1.0),
-      min.reliability.marker = 0.1,
-      min.var.lv.endo = 0.005
+      lower_factor = c(1.00, 1.0, 1.1, 1.0),
+      upper_factor = c(1.20, 1.3, 1.1, 1.0),
+      min_reliability_marker = 0.1,
+      min_var_lv_endo = 0.005
     )
   } else if (opt$bounds == "standard") {
     opt$optim.bounds <- list(
       lower = c("ov.var", "lv.var", "loadings", "covariances"),
       upper = c("ov.var", "lv.var", "loadings", "covariances"),
-      lower.factor = c(1.0, 1.0, 1.0, 0.999),
-      upper.factor = c(1.0, 1.0, 1.0, 0.999),
-      min.reliability.marker = 0.1,
-      min.var.lv.endo = 0.005
+      lower_factor = c(1.0, 1.0, 1.0, 0.999),
+      upper_factor = c(1.0, 1.0, 1.0, 0.999),
+      min_reliability_marker = 0.1,
+      min_var_lv_endo = 0.005
     )
   } else if (opt$bounds == "pos.var") {
     opt$optim.bounds <- list(
       lower = c("ov.var", "lv.var"),
-      lower.factor = c(1, 1),
-      min.reliability.marker = 0.0,
-      min.var.lv.exo = 0.0,
-      min.var.lv.endo = 0.0
+      lower_factor = c(1, 1),
+      min_reliability_marker = 0.0,
+      min_var_lv_exo = 0.0,
+      min_var_lv_endo = 0.0
     )
   } else if (opt$bounds == "pos.ov.var") {
     opt$optim.bounds <- list(
       lower = c("ov.var"),
-      lower.factor = 1
+      lower_factor = 1
     )
   } else if (opt$bounds == "pos.lv.var") {
     opt$optim.bounds <- list(
       lower = c("lv.var"),
-      lower.factor = 1,
-      min.reliability.marker = 0.0,
-      min.var.lv.exo = 0.0,
-      min.var.lv.endo = 0.0
+      lower_factor = 1,
+      min_reliability_marker = 0.0,
+      min_var_lv_exo = 0.0,
+      min_var_lv_endo = 0.0
     )
   }
 
   # rotations.args
   if (!is.list(opt$rotation.args)) {
-    lav_msg_stop(gettext("rotation.args should be a list."))
+    lav_msg_stop(gettext("rotation_args should be a list."))
   }
 
   # transform names rotation.args to snake_case
@@ -1593,18 +1697,67 @@ lav_options_set <- function(opt = NULL) {
   }
 
   # correlation
+  opt$.correlation.ml <- FALSE
   if (opt$correlation) {
-    # standardize
-    opt$std.ov <- TRUE
-    # if ML, switch to GLS
-    if (opt$estimator == "ml") {
-      # lav_msg_warn(gettext(
-      #        "GLS should be used for correlation structures instead of ML."))
-      opt$estimator <- "gls"
+    # an ML-family estimator (single level, complete data,
+    # conditional.x = FALSE) uses the Delta-augmentation: the covariance
+    # model Sigma = Delta P(theta) Delta with FREE scale parameters
+    # Delta (the ~*~ rows) and unit-diagonal P, fit by ordinary
+    # covariance-metric ML in the FULL moment space. This is a genuine
+    # likelihood (also when sample.cov is a correlation matrix: the
+    # augmented model is exactly scale-equivariant, so the
+    # correlation-metric estimates, standard errors and test statistic
+    # do not depend on the scaling of the input). Since 0.7-1 this is
+    # also the DEFAULT route: when the estimator is left unspecified,
+    # we only fall back to GLS (quietly) for settings the
+    # Delta-augmentation does not support.
+    # missing = "ml" (FIML) is supported on the ML route (since 0.7-2):
+    # the casewise/pattern likelihood simply consumes the Delta-augmented
+    # implied moments Sigma = Delta P(theta) Delta and Mu.
+    # conditional.x = TRUE (since 0.7-2): the exogenous x are
+    # standardized at the DATA level (a fixed transformation -- we
+    # condition on x), the y-side scales are free ~*~ parameters, and
+    # the completion targets unit MARGINAL variances in the P metric
+    correlation_ml_ok <-
+      (!opt$conditional.x && any(opt$missing == c("listwise", "ml"))) ||
+      (opt$conditional.x && opt$missing == "listwise")
+    if (lav_options_estimatorgroup(opt$estimator) == "ML" &&
+        correlation_ml_ok) {
+      opt$.correlation.ml <- TRUE
+      # NO std.ov: the analysis runs in the original covariance metric,
+      # and the free Delta parameters absorb the scales
+    } else {
+      # standardize
+      opt$std.ov <- TRUE
+      # if ML (or any ML-family variant, e.g. MLR/MLM/MLF), switch to
+      # GLS: silently when the estimator was left at its default; with a
+      # warning for the (still unsupported) explicit-ML combinations.
+      # The ML-only se/test/information flavours (already resolved by
+      # the per-estimator dispatch above) are remapped to their GLS
+      # analogues.
+      if (lav_options_estimatorgroup(opt$estimator) == "ML") {
+        if (!estimator_default) {
+          lav_msg_warn(gettextf(
+            "estimator %s is not supported for correlation structures in
+            this setting; switching to estimator GLS.",
+            opt$estimator.orig))
+        }
+        if (opt$se == "robust.huber.white") {
+          opt$se <- "robust.sem"
+        }
+        yb_idx <- which(opt$test %in% c("yuan.bentler",
+                                        "yuan.bentler.mplus"))
+        if (length(yb_idx) > 0L) {
+          opt$test[yb_idx] <- "satorra.bentler"
+        }
+        opt$information[opt$information == "first.order"] <- "expected"
+        opt$estimator <- "gls"
+      }
     }
-    if (opt$missing == "ml") {
+    if (any(opt$missing == c("ml", "ml.x")) && !opt$.correlation.ml) {
       lav_msg_stop(gettext(
-        "correlation structures only work for complete data (for now)."
+        "correlation structures with missing = \"ml\" require an
+        ML-family estimator (and missing = \"ml.x\" is not supported)."
       ))
     }
     if (opt$.multilevel) {
@@ -1612,16 +1765,37 @@ lav_options_set <- function(opt = NULL) {
         "correlation structures only work for single-level data."
       ))
     }
-    if (opt$conditional.x) {
-      lav_msg_stop(gettext(
-        "correlation structures only work for conditional.x = FALSE (for now)."
-      ))
-    }
     if (opt$representation == "RAM") {
       lav_msg_stop(gettext(
         "correlation structures only work for representation = \"LISREL\"."
       ))
     }
+    # estimators with their own moment/vcov machinery cannot handle
+    # correlation structures (yet); fail early with a clear message (most
+    # of these would otherwise fail late, or silently return starting
+    # values)
+    if (any(lav_options_estimatorgroup(opt$estimator) ==
+            c("IV", "JS", "JSA", "MGM", "DLS", "NTRLS",
+              "FML", "REML", "MML"))) {
+      lav_msg_stop(gettextf(
+        "estimator %s does not support correlation structures.",
+        opt$estimator.orig))
+    }
+    # the two-stage missing data machinery works with covariance-metric
+    # (EM) moments only; note that missing = "ml" with a least-squares
+    # estimator is silently rerouted to two.stage (see above), so it ends
+    # up here as well
+    if (any(opt$missing == c("two.stage", "robust.two.stage"))) {
+      lav_msg_stop(gettext(
+        "correlation structures do not support two-stage missing data
+        (missing = \"two.stage\" or \"robust.two.stage\"); use an
+        ML-family estimator with missing = \"ml\" instead."))
+    }
+    # Delta-augmented ML + meanstructure (since 0.7-2): ALL mean
+    # parameters (nu/alpha, the ~1 rows) live in the STANDARDIZED metric;
+    # the implied mean vector is Mu = Delta (nu + Lambda (I-B)^-1 alpha),
+    # so the implied means still reproduce the raw sample means, while
+    # the intercept estimates (and their SEs) match the std.all solution.
   }
 
   # sample.cov.robust
@@ -1635,33 +1809,63 @@ lav_options_set <- function(opt = NULL) {
   if (opt$sample.cov.robust) {
     if (opt$missing != "listwise") {
       lav_msg_stop(gettext(
-        "sample.cov.robust = TRUE does not work (yet) if data is missing."
+        "sample_cov_robust = TRUE does not work (yet) if data is missing."
       ))
     }
     if (opt$.categorical) {
       lav_msg_stop(gettext(
-        "sample.cov.robust = TRUE does not work (yet) if data is categorical"
+        "sample_cov_robust = TRUE does not work (yet) if data is categorical"
       ))
     }
     if (opt$.clustered || opt$.multilevel) {
       lav_msg_stop(gettext(
-        "sample.cov.robust = TRUE does not work (yet) if data is clustered"
+        "sample_cov_robust = TRUE does not work (yet) if data is clustered"
       ))
     }
     if (opt$conditional.x) {
       lav_msg_stop(gettext(
-        "sample.cov.robust = TRUE does not work (yet) if conditional.x = TRUE"
+        "sample_cov_robust = TRUE does not work (yet) if conditional_x = TRUE"
       ))
     }
     if (all(lav_options_estimatorgroup(opt$estimator) != c("ML", "GLS"))) {
       lav_msg_stop(gettext(
-        "sample.cov.robust = TRUE does not work (yet)
+        "sample_cov_robust = TRUE does not work (yet)
         if estimator is not GLS or ML"
       ))
     }
   }
 
   opt$estimator <- lav_options_estimatorgroup(opt$estimator)
+
+  # categorical (D)WLS/ULS + sandwich standard errors: the bread of the
+  # robust vcov uses the observed (full-Hessian) information by default
+  # (new in 0.7-2). The classic (expected-information) bread ignores the
+  # second-order term of the hessian and underestimates the sampling
+  # variability whenever the model does not fit perfectly -- including the
+  # finite-sample misfit of a correctly specified model at small N; the
+  # observed bread is consistent regardless of model fit, and reduces to
+  # the classic bread for a perfectly fitting model. The classic behavior
+  # remains available via information.bread = "expected". Also applies to
+  # the two-level case (since 0.7-2); the test statistics are not affected.
+  if (opt$information.bread == "default" && opt$.categorical &&
+      opt$se == "robust.sem" &&
+      opt$estimator %in% c("DWLS", "ULS")) {
+    opt$information.bread <- "observed"
+  }
+
+  # information.meat.hc: the small-sample corrections of the casewise
+  # sandwich meat are defined for independent observations only; the
+  # cluster-robust (and two-level) meats already carry their own
+  # finite-sample (G/(G-1)) correction (new in 0.7-3)
+  if (is.null(opt$information.meat.hc)) {
+    opt$information.meat.hc <- "HC0"
+  }
+  if (opt$information.meat.hc != "HC0" &&
+      (opt$.clustered || opt$.multilevel)) {
+    lav_msg_stop(gettextf(
+      "information_meat_hc = %s is not available for clustered or
+       multilevel data.", dQuote(opt$information.meat.hc, q = FALSE)))
+  }
 
   # group.w.free
   # if(opt$group.w.free && opt$.categorical) {

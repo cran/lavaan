@@ -14,13 +14,14 @@
 # the vcov of the (combined step 1 + step 2) coefficients
 lav_sam_step2_se_bootstrap <- function(sam_object = NULL, bootstrap = list()) {
   default_args <- list(R = 1000L, type = "ordinary",
-                       show.progress = FALSE,
-                       check.post = TRUE, keep.idx = FALSE)
+                       show_progress = FALSE,
+                       check_post = TRUE, keep_idx = FALSE)
+  bootstrap <- lav_args_canonical(bootstrap, names(default_args))
   this_args <- modifyList(default_args, bootstrap)
   coef_1 <- lav_bootstrap_internal(object = sam_object,
-    r = this_args$R, show_progress = this_args$show.progress,
+    r = this_args$R, show_progress = this_args$show_progress,
     type = this_args$type, fun = "coef",
-    check_post = this_args$check.post, keep_idx = this_args$keep.idx)
+    check_post = this_args$check_post, keep_idx = this_args$keep_idx)
   coef_orig <- coef_1
   error_idx <- attr(coef_1, "error.idx")
   nfailed <- length(error_idx) # zero if NULL
@@ -195,6 +196,8 @@ lav_sam_step2_se_hw_v <- function(joint = NULL, step1 = NULL,
   g2c <- t(t(g2) - colMeans(g2))
   h1c <- t(t(h_full) - colMeans(h_full))
   list(
+    g2c = g2c, # the centered casewise rows (information.meat.hc)
+    h1c = h1c, # idem, cols = FULL joint numbering
     v22 = crossprod(g2c) / ntot,
     v21 = crossprod(g2c, h1c) / ntot, # cols = FULL joint numbering
     v11 = crossprod(h1c) / ntot # rows/cols = FULL joint numbering
@@ -278,6 +281,13 @@ lav_sam_step2_se_lv_var <- function(joint = NULL) {
   target <- target[vapply(target, function(i) {
     lavpartable$lhs[i] %in% lv_block[[lavpartable$block[i]]]
   }, logical(1L))]
+  # only the data-derived ones, which belong to the structural part (step 2);
+  # the residual variances of the first-order factors of a higher-order
+  # factor (under std.lv = TRUE) belong to a measurement block (step 1), and
+  # are genuinely fixed (to 1): their se should stay zero
+  if (!is.null(lavpartable$step)) {
+    target <- target[lavpartable$step[target] == 2L]
+  }
   if (length(target) == 0L) {
     return(se_out)
   }
@@ -344,8 +354,10 @@ lav_sam_step2_se <- function(fit = NULL, joint = NULL,
 
   # catch empty step2.free.idx
   if (length(step2_free_idx) == 0L) {
-    # no (free) structural parameters at all!
+    # no (free) structural parameters at all! (eg a higher-order factor
+    # with std.lv = TRUE); keep the se label, as it ends up in @Options$se
     out <- list(
+      se = lavoptions$se,
       V1 = matrix(0, 0, 0), V2 = matrix(0, 0, 0),
       VCOV = matrix(0, 0, 0)
     )
@@ -410,7 +422,7 @@ lav_sam_step2_se <- function(fit = NULL, joint = NULL,
     }
   }
 
-  if (lavoptions$se %in% c("naive", "twostep", "twostep.robust",
+  if (lavoptions$se %in% c("standard", "twostep", "twostep.robust",
                            "twostep.huber.white")) {
     info <- lavInspect(joint, "information")
     i_12 <- info[step1_free_idx, step2_free_idx, drop = FALSE]
@@ -517,6 +529,51 @@ lav_sam_step2_se <- function(fit = NULL, joint = NULL,
     } else {
       vcov_1 <- lav_sam_step2_se_vcov_pa(fit_pa, step2_rm_idx)
     }
+    # information.meat.hc (new in 0.7-3): small-sample correction of the
+    # local sandwich (see lav_vcov_hc.R); HC2/HC3 leverage-adjust the
+    # casewise part of Gamma.eta in influence space, HC1 is the global
+    # n/(n - p) factor with p the number of free structural parameters
+    hc <- lavoptions$information.meat.hc
+    if (is.null(hc)) {
+      hc <- "HC0"
+    }
+    if (lavoptions$se %in% c("local", "local.nt") && hc != "HC0") {
+      # gate: when a lambda truncation engaged in any measurement block
+      # (lambda_star < 1, first or second order), the local sandwich is
+      # already conservative -- it conditions on the data-dependent
+      # lambda_star, which is correlated with the sampling noise in the
+      # weak directions -- and the small-sample correction would only
+      # stack on top of that (Type I .035 -> .022 with HC2 at N = 200 in
+      # the reliability-.40 benchmark). The requested correction is then
+      # NOT applied (HC0), and summary() says so (hc_gated below)
+      lam <- unlist(step1$lambda)
+      trunc_engaged <- !is.null(lam) && is.numeric(lam) &&
+        any(is.finite(lam) & lam < 1)
+      if (trunc_engaged) {
+        out$hc_gated <- TRUE
+      } else if (lav_hc_leverage_flag(hc)) {
+        if (lavoptions$se == "local.nt") {
+          lav_msg_stop(gettextf(
+            "information_meat_hc = %s is not available for se = \"local.nt\"
+             (normal-theory Gamma); use se = \"local\".",
+            dQuote(hc, q = FALSE)))
+        }
+        if (isTRUE(step1$caseB)) {
+          lav_msg_stop(gettextf(
+            "information_meat_hc = %s is not available for the local
+             standard errors with across-group equality constraints in the
+             measurement model (or two-level data).",
+            dQuote(hc, q = FALSE)))
+        }
+        vcov_1 <- lav_sam_hc_local(
+          fit_pa = fit_pa, step1 = step1, fit = fit, hc = hc,
+          step2_rm_idx = step2_rm_idx
+        )
+      } else {
+        vcov_1 <- vcov_1 * lav_hc1_factor(
+          n = n, npar = lav_hc_npar_struc(fit_pa@ParTable))
+      }
+    }
     # order rows/cols of VCOV, so that they correspond with the (step 2)
     # parameters of the JOINT model, but remove := parameters first
     pt_idx <- step2$pt.idx
@@ -548,6 +605,7 @@ lav_sam_step2_se <- function(fit = NULL, joint = NULL,
     robust <- (lavoptions$se == "twostep.robust")
     huber_white <- (lavoptions$se == "twostep.huber.white")
     hw_v <- NULL
+    hc_adj <- NULL # information.meat.hc adjustment (twostep.huber.white)
     if (huber_white) {
       # casewise-score V pieces; on failure fall back to plain twostep
       hw_v <- tryCatch(
@@ -573,7 +631,7 @@ lav_sam_step2_se <- function(fit = NULL, joint = NULL,
       # step-2 estimator under conditional.x -> plain twostep
       lav_msg_warn(gettext(
         "robust standard errors (se = \"twostep.robust\") need Gamma.eta
-         under conditional.x = TRUE, which could not be computed; twostep
+         under conditional_x = TRUE, which could not be computed; twostep
          standard errors are reported instead."))
       robust <- FALSE
       lavoptions$se <- "twostep"
@@ -612,6 +670,31 @@ lav_sam_step2_se <- function(fit = NULL, joint = NULL,
       v2 <- 1 / n * (a_inv %*% v22 %*% a_inv)
       v1 <- 1 / n * (a_inv %*%
         (m_b %*% v12 + v21 %*% t(m_b) + m_b %*% v11 %*% t(m_b)) %*% a_inv)
+      # information.meat.hc (new in 0.7-3): the casewise influence rows of
+      # the stacked sandwich are IF_i = a_inv (g2_i + M_b h_i), and
+      # V2 + V1 = crossprod(IF) / n^2; HC2/HC3 leverage-adjust the columns
+      # of the structural regression coefficients (see lav_vcov_hc.R)
+      hc <- lavoptions$information.meat.hc
+      if (is.null(hc)) {
+        hc <- "HC0"
+      }
+      if (lav_hc_leverage_flag(hc)) {
+        u <- hw_v$g2c +
+          hw_v$h1c[, step1_free_idx, drop = FALSE] %*% t(m_b)
+        if_rows <- u %*% a_inv
+        npar_joint <- max(joint@ParTable$free)
+        free_map <- match(seq_len(npar_joint), step2_free_idx)
+        w <- lav_hc_weights_all(
+          hc = hc, lavmodel = joint@Model, lavdata = joint@Data,
+          lavsamplestats = joint@SampleStats, lavimplied = joint@implied,
+          lavpartable = joint@ParTable, npar = ncol(if_rows),
+          free_map = free_map, ntot = nrow(if_rows)
+        )
+        hc_adj <- lav_hc_crossprod_diff(if_rows, w) / (n * n)
+      } else if (hc == "HC1") {
+        hc_adj <- (lav_hc1_factor(
+          n = n, npar = lav_hc_npar_struc(fit_pa@ParTable)) - 1) * (v2 + v1)
+      }
     } else if (!robust) {
       v2 <- 1 / n * i_22_inv # not the same as FIT.PA@vcov$vcov!!
       v1 <- i_22_inv %*% i_21 %*% sigma_11 %*% i_12 %*% i_22_inv
@@ -626,7 +709,20 @@ lav_sam_step2_se <- function(fit = NULL, joint = NULL,
       # get V22 (= the robust covariance of the step 2 estimating function,
       # already aggregated over groups by lav_model_nvcov_robust_sem())
       if (is.null(joint@SampleStats@NACOV[[1]])) {
-        joint@SampleStats@NACOV <- lavTech(joint, "gamma")
+        # not stored (eg re-entry with a sam object fitted with another
+        # se=): recompute; the unbiased Gamma is not available for fixed.x
+        # (or clustered data): fall back to the biased Gamma, as elsewhere
+        gamma_joint <- tryCatch(lavTech(joint, "gamma"),
+                                error = function(e) NULL)
+        if (is.null(gamma_joint) && isTRUE(joint@Options$gamma.unbiased)) {
+          joint@Options$gamma.unbiased <- FALSE
+          gamma_joint <- lavTech(joint, "gamma")
+          joint@Options$gamma.unbiased <- TRUE
+        }
+        if (is.null(gamma_joint)) {
+          gamma_joint <- lavTech(joint, "gamma") # re-raise the error
+        }
+        joint@SampleStats@NACOV <- gamma_joint
       }
       tmp <- lav_model_nvcov_robust_sem(
         lavmodel = joint@Model, lavsamplestats = joint@SampleStats,
@@ -684,15 +780,21 @@ lav_sam_step2_se <- function(fit = NULL, joint = NULL,
     }
 
     # V for second step
-    if (!is.null(local_options$alpha.correction) &&
-      local_options$alpha.correction > 0) {
-      alpha_n1 <- lav_sam_alpha_n1(local_options$alpha.correction, n)
+    if (!is.null(local_options$alpha_correction) &&
+      local_options$alpha_correction > 0) {
+      alpha_n1 <- lav_sam_alpha_n1(local_options$alpha_correction, n)
       vcov_naive <- lav_sam_step2_se_vcov_pa(fit_pa, step2_rm_idx)
       vcov_corrected <- v2 + v1
+      if (!is.null(hc_adj)) {
+        vcov_corrected <- vcov_corrected + hc_adj
+      }
       vcov_1 <- alpha_n1 * vcov_naive + (1 - alpha_n1) * vcov_corrected
     } else {
       # no alpha correction
       vcov_1 <- v2 + v1
+      if (!is.null(hc_adj)) {
+        vcov_1 <- vcov_1 + hc_adj
+      }
     }
 
     # store in out

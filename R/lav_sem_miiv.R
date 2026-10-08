@@ -8,7 +8,11 @@ lav_sem_miiv_internal <- function(lavmodel = NULL, lavh1 = NULL,
                                   lavdata = NULL, lavoptions = NULL) {
   # IV options
   iv_method <- toupper(lavoptions$estimator.args$iv_method)
-  stopifnot(iv_method %in% "2SLS")
+  stopifnot(iv_method %in% c("2SLS", "LIML", "FULLER"))
+  iv_fuller_c <- lavoptions$estimator.args[["iv_fuller_c"]]
+  if (is.null(iv_fuller_c)) {
+    iv_fuller_c <- 1
+  }
   iv_varcov_method <- toupper(lavoptions$estimator.args$iv_varcov_method)
   iv_samplestats <- lavoptions$estimator.args$iv_samplestats
   if (lavdata@data.type == "moment") {
@@ -26,6 +30,15 @@ lav_sem_miiv_internal <- function(lavmodel = NULL, lavh1 = NULL,
   # ML divisor (N) instead of the unbiased N-P divisor for the residual
   # variances (see lav_options_est_iv())
   iv_mimic_ml <- isTRUE(lavoptions$estimator.args$iv_mimic_ml)
+  # do the sample moments feeding the samplestats engine carry the N-1
+  # divisor? (complete continuous data without rescaling; under
+  # iv_mimic_ml the covariance is rescaled to N, two-stage missing uses
+  # EM (ML-scale) moments, and categorical uses correlations). Needed to
+  # put the psi/N term of the per-equation intercept variance on the ML
+  # scale (see lav_sem_miiv_2sls_samp, step 5).
+  iv_cov_nm1 <- !lavmodel@categorical &&
+    !isTRUE(lavoptions$sample.cov.rescale) &&
+    !any(lavoptions$missing == c("two.stage", "robust.two.stage"))
   # just in case
   if (lavmodel@categorical) {
     iv_samplestats <- TRUE
@@ -117,7 +130,9 @@ lav_sem_miiv_internal <- function(lavmodel = NULL, lavh1 = NULL,
         lavdata = lavdata, lavsamplestats = lavsamplestats,
         lavh1 = lavh1, free_directed_idx = free_directed_idx,
         iv_vcov_stage1 = iv_vcov_stage1, iv_sargan = iv_sargan,
-        iv_vcov_stage2 = iv_vcov_stage2, iv_mimic_ml = iv_mimic_ml
+        iv_vcov_stage2 = iv_vcov_stage2, iv_mimic_ml = iv_mimic_ml,
+        iv_method = iv_method, iv_fuller_c = iv_fuller_c,
+        iv_cov_nm1 = iv_cov_nm1
       )
     } else {
       theta1 <- lav_sem_miiv_2sls(
@@ -125,7 +140,8 @@ lav_sem_miiv_internal <- function(lavmodel = NULL, lavh1 = NULL,
         lavmodel = lavmodel, lavpartable = lavpartable,
         lavdata = lavdata, free_directed_idx = free_directed_idx,
         iv_vcov_stage1 = iv_vcov_stage1, iv_sargan = iv_sargan,
-        iv_vcov_stage2 = iv_vcov_stage2, iv_mimic_ml = iv_mimic_ml
+        iv_vcov_stage2 = iv_vcov_stage2, iv_mimic_ml = iv_mimic_ml,
+        iv_method = iv_method, iv_fuller_c = iv_fuller_c
       )
     }
     # update equations
@@ -183,7 +199,8 @@ lav_sem_miiv_internal <- function(lavmodel = NULL, lavh1 = NULL,
 # are pooled jointly, reproducing the ML mean estimate (given Sigma). The "vcov"
 # attribute holds the GLS information inverse A^{-1} (= the SE covariance for
 # the continuous, complete-data case).
-lav_sem_miiv_mean_wls <- function(lavmodel, lavsamplestats, x, free_mean_idx) {
+lav_sem_miiv_mean_wls <- function(lavmodel, lavsamplestats, x, free_mean_idx,
+                                  sample_mean = NULL) {
   implied <- lav_model_implied(lav_model_set_parameters(lavmodel, x = x))
   delta_list <- lav_sem_miiv_delta(lav_model_set_parameters(lavmodel, x = x))
   # fixed mean contribution (free mean parameters set to 0)
@@ -197,7 +214,12 @@ lav_sem_miiv_mean_wls <- function(lavmodel, lavsamplestats, x, free_mean_idx) {
   for (g in seq_len(lavmodel@nblocks)) {
     nvar <- lavmodel@nvar[[g]]
     m_g <- delta_list[[g]][seq_len(nvar), free_mean_idx, drop = FALSE]
-    resid <- lavsamplestats@mean[[g]] - implied0$mean[[g]]
+    mean_g <- if (is.null(sample_mean)) {
+      lavsamplestats@mean[[g]]
+    } else {
+      sample_mean[[g]]
+    }
+    resid <- mean_g - implied0$mean[[g]]
     w_g <- try(lav_mat_sym_inverse(implied$cov[[g]]), silent = TRUE)
     if (inherits(w_g, "try-error")) {
       w_g <- diag(nvar)
@@ -307,7 +329,7 @@ lav_sem_miiv_aug_cat_moments <- function(lavdata = NULL, b = 1L,
   }
 
   list(R = R, th = th, th.idx = th_idx, nacov = nacov,
-       ov.names = c(model_ov, aux_names_b), p.model = p_model)
+       ov.names = c(model_ov, aux_names_b), p_model = p_model)
 }
 
 
@@ -439,7 +461,9 @@ lav_sem_miiv_aug_vec0 <- function(lavdata = NULL, lavmodel = NULL,
 lav_sem_miiv_jac_full_numeric <- function(eqs = NULL, lavmodel = NULL,
                                           lavpartable = NULL, lavdata = NULL,
                                           lavsamplestats = NULL, lavh1 = NULL,
-                                          free_directed_idx = NULL) {
+                                          free_directed_idx = NULL,
+                                          iv_method = "2SLS",
+                                          iv_fuller_c = 1) {
   av <- lav_sem_miiv_aug_vec0(lavdata = lavdata, lavmodel = lavmodel,
                               lavh1 = lavh1)
   numDeriv::jacobian(func = function(v) {
@@ -447,7 +471,8 @@ lav_sem_miiv_jac_full_numeric <- function(eqs = NULL, lavmodel = NULL,
       lavmodel = lavmodel, lavpartable = lavpartable, lavdata = lavdata,
       lavsamplestats = lavsamplestats, lavh1 = lavh1,
       free_directed_idx = free_directed_idx,
-      aug_vec = v, aug_pdim = av$pdim)
+      aug_vec = v, aug_pdim = av$pdim,
+      iv_method = iv_method, iv_fuller_c = iv_fuller_c)
   }, x = av$vec)
 }
 
@@ -580,7 +605,7 @@ lav_sem_miiv_weak <- function(eqs = NULL, lavpta = NULL, lavh1 = NULL,
     lav_msg_warn(gettextf(
       "[IV] weak instruments (first-stage F < %g) for:\n%s\nConsider supplying
        stronger instruments via the |~ operator, or set
-       estimator.args = list(..., iv_weak = \"prune\") to drop weak ones.",
+       estimator_args = list(..., iv_weak = \"prune\") to drop weak ones.",
       threshold, paste(" -", weak_msgs, collapse = "\n")))
   }
 
@@ -625,8 +650,23 @@ lav_sem_miiv_pool_directed <- function(blocks = NULL, con_jac = NULL,
   dvec <- numeric(n)
   for (bl in blocks) {
     p <- match(bl$gcol, free_slope_idx)
-    dmat[p, p] <- dmat[p, p] + bl$amat
-    dvec[p] <- dvec[p] + bl$bvec
+    if (anyDuplicated(p) > 0L) {
+      # a slope label repeated WITHIN one equation (eg y ~ a*x1 + a*x2):
+      # the equation's coefficients are b = C theta with C the duplication
+      # map, so its contribution to the pooled system is C'AC / C'b --
+      # sum the duplicated rows AND columns. (A plain dmat[p, p] <- ...
+      # assignment with duplicated p is last-write-wins per cell and
+      # silently drops the cross terms, giving inconsistent estimates.)
+      a_c <- rowsum(bl$amat, group = p)
+      a_c <- t(rowsum(t(a_c), group = p))
+      b_c <- drop(rowsum(matrix(bl$bvec, ncol = 1L), group = p))
+      pu <- sort(unique(p))
+      dmat[pu, pu] <- dmat[pu, pu] + a_c
+      dvec[pu] <- dvec[pu] + b_c
+    } else {
+      dmat[p, p] <- dmat[p, p] + bl$amat
+      dvec[p] <- dvec[p] + bl$bvec
+    }
   }
 
   if (!is.null(con_jac) && nrow(con_jac) > 0L) {
@@ -766,7 +806,8 @@ lav_sem_miiv_2sls <- function(eqs = NULL, lavmodel = NULL, lavpartable = NULL,
                               lavdata = NULL, free_directed_idx = NULL,
                               iv_vcov_stage1 = "lm.vcov.dfres",
                               iv_vcov_stage2 = "delta",
-                              iv_sargan = TRUE, iv_mimic_ml = FALSE) {
+                              iv_sargan = TRUE, iv_mimic_ml = FALSE,
+                              iv_method = "2SLS", iv_fuller_c = 1) {
   # this function is for continuous/raw-data only
   stopifnot(lavdata@data.type == "full")
   stopifnot(!lavmodel@categorical)
@@ -935,10 +976,86 @@ lav_sem_miiv_2sls <- function(eqs = NULL, lavmodel = NULL, lavpartable = NULL,
         )
       }
 
+      # 2b. k-class override (LIML / Fuller-LIML): recompute the intercept
+      # and slopes from the equation's ML moments via the shared k-class
+      # helpers (identical to the samplestats engine by construction);
+      # exactly identified LIML equations are left at the (algebraically
+      # identical) 2SLS solution. The downstream code (fill, resvar via the
+      # actual x columns, Browne test) then runs at the k-class estimates.
+      kclass <- iv_flag &&
+        (iv_method == "FULLER" ||
+          (iv_method == "LIML" && length(i_idx) > length(x_idx)))
+      eq_lambda <- eq_k <- as.numeric(NA)
+      ks <- NULL
+      nobs_e <- nrow(xy)
+      if (kclass) {
+        nx_e <- length(x_idx)
+        nz_e <- length(i_idx)
+        vz <- cbind(yvec, xmat, xy[, i_idx, drop = FALSE])
+        if (is.null(weights)) {
+          mom_mean <- colMeans(vz)
+          mom_cov <- crossprod(sweep(vz, 2L, mom_mean)) / nrow(vz)
+        } else {
+          tmp_wt <- stats::cov.wt(vz, wt = weights, method = "ML")
+          mom_mean <- tmp_wt$center
+          mom_cov <- tmp_wt$cov
+        }
+        yi <- 1L
+        xi <- 1L + seq_len(nx_e)
+        zi <- 1L + nx_e + seq_len(nz_e)
+        vi <- c(yi, xi)
+        if (nz_e == nx_e) {
+          # exactly identified (FULLER only): lambda == 1 identically
+          eq_lambda <- 1
+        } else {
+          s_vv <- mom_cov[vi, vi, drop = FALSE]
+          s_vz <- mom_cov[vi, zi, drop = FALSE]
+          s_vv_z <- s_vv - s_vz %*% lav_mat_sym_solve_spd(
+            mom_cov[zi, zi, drop = FALSE], t(s_vz)
+          )
+          lam <- lav_sem_miiv_kclass_lambda(s_vv = s_vv, s_vv_z = s_vv_z)
+          if (!lam$ok) {
+            lav_msg_warn(gettextf(
+              "[IV] LIML eigenvalue problem is degenerate for equation %s;
+               falling back to 2SLS for this equation.",
+              paste(eq$lhs_new, "~", paste(eq$rhs_new, collapse = " + "))))
+            kclass <- FALSE
+          } else {
+            eq_lambda <- lam$lambda
+          }
+        }
+      }
+      if (kclass) {
+        eq_k <- lav_sem_miiv_kclass_k(
+          lambda = eq_lambda, iv_method = iv_method,
+          nobs = nobs_e, nz = length(i_idx), iv_fuller_c = iv_fuller_c
+        )
+        ks <- lav_sem_miiv_kclass_solve(
+          s_xx = mom_cov[xi, xi, drop = FALSE],
+          s_xy = mom_cov[xi, yi, drop = FALSE],
+          s_xz = mom_cov[xi, zi, drop = FALSE],
+          s_zx = mom_cov[zi, xi, drop = FALSE],
+          s_zz = mom_cov[zi, zi, drop = FALSE],
+          s_zy = mom_cov[zi, yi, drop = FALSE],
+          k = eq_k
+        )
+        beta0_k <- as.vector(mom_mean[yi] -
+          sum(mom_mean[xi] * ks$beta))
+        fit_y_on_xhat$coefficients <- c(beta0_k, ks$beta)
+      }
+
       # store the (centered) slope system for the pooled solve that handles
       # simple equality constraints across equations (see below)
       if (length(x_idx) > 0L) {
-        if (is.null(weights)) {
+        if (kclass) {
+          # k-class system on the crossprod scale (matching the
+          # crossprod(xhat_c) scale of the 2SLS equations below)
+          sw <- if (is.null(weights)) nrow(xy) else sum(weights)
+          x_bar <- mom_mean[xi]
+          y_bar <- mom_mean[yi]
+          amat <- sw * ks$amat
+          bvec <- sw * ks$bvec
+        } else if (is.null(weights)) {
           x_bar <- colMeans(xhat)
           y_bar <- mean(yvec)
           xc <- sweep(xhat, 2L, x_bar)
@@ -1023,19 +1140,54 @@ lav_sem_miiv_2sls <- function(eqs = NULL, lavmodel = NULL, lavpartable = NULL,
       # 5. naive cov (for standard errors) (see summary.lm in base R)
       vcov <- NULL
       if (iv_vcov_stage1 %in% c("lm.vcov.dfres", "lm.vcov")) {
-        p1 <- 1L:fit_y_on_xhat$rank
-        r <- chol2inv(fit_y_on_xhat$qr$qr[p1, p1, drop = FALSE])
-        if (iv_vcov_stage1 == "lm.vcov") {
-          vcov <- r * resvar
+        if (kclass) {
+          # the (Xhat'Xhat)^{-1} route is 2SLS-only; build the k-class
+          # covariance from amat_k as in the samplestats engine
+          # (intercept first, then slopes)
+          this_resvar <- resvar_df_res
+          if (iv_vcov_stage1 == "lm.vcov") {
+            this_resvar <- resvar
+          }
+          sw <- if (is.null(weights)) nrow(xy) else sum(weights)
+          ainv <- lav_mat_sym_solve_spd(
+            ks$amat, diag(x = 1, nrow = nrow(ks$amat))
+          )
+          vcov_slopes <- (this_resvar / sw) * ainv
+          x_bar_k <- mom_mean[xi]
+          vcov_beta0 <- (this_resvar / sw) +
+            t(x_bar_k) %*% vcov_slopes %*% x_bar_k
+          cov_beta0_slopes <- -vcov_slopes %*% x_bar_k
+          vcov <- matrix(0, length(x_idx) + 1L, length(x_idx) + 1L)
+          vcov[1, 1] <- vcov_beta0
+          vcov[1, -1] <- t(cov_beta0_slopes)
+          vcov[-1, 1] <- cov_beta0_slopes
+          vcov[-1, -1] <- vcov_slopes
         } else {
-          vcov <- r * resvar_df_res
+          p1 <- 1L:fit_y_on_xhat$rank
+          r <- chol2inv(fit_y_on_xhat$qr$qr[p1, p1, drop = FALSE])
+          if (iv_vcov_stage1 == "lm.vcov") {
+            vcov <- r * resvar
+          } else {
+            vcov <- r * resvar_df_res
+          }
         }
       }
 
-      # 6. Sargan test (see summary.ivreg.R 363--371)
+      # 6. Sargan test (see summary.ivreg.R 363--371); k-class (LIML/FULLER)
+      # equations report the T_2NT statistic instead (which reduces to
+      # Sargan under 2SLS)
       if (iv_flag && iv_sargan && iv_vcov_stage1 != "none") {
         sargan["df"] <- length(i_idx) - length(x_idx)
-        if (sargan["df"] > 0L) {
+        if (sargan["df"] > 0L && kclass) {
+          g <- mom_cov[zi, yi, drop = FALSE] -
+            mom_cov[zi, xi, drop = FALSE] %*% ks$beta
+          sargan <- lav_sem_miiv_t2nt(
+            s_zz = mom_cov[zi, zi, drop = FALSE],
+            s_zx = mom_cov[zi, xi, drop = FALSE],
+            s_xz = mom_cov[xi, zi, drop = FALSE],
+            g = g, psi = resvar, nobs = length(res)
+          )
+        } else if (sargan["df"] > 0L) {
           if (is.null(weights)) {
             fit_yres_on_z <- lm.fit(x = imat, y = res)
             rssr <- sum((res - mean(res))^2)
@@ -1081,6 +1233,15 @@ lav_sem_miiv_2sls <- function(eqs = NULL, lavmodel = NULL, lavpartable = NULL,
       eqs[[b]][[j]]$vcov <- vcov
       eqs[[b]][[j]]$sargan <- sargan
       eqs[[b]][[j]]$browne <- browne
+      # k-class (LIML/FULLER) state; no analytic Jacobian here (the raw
+      # engine has no k_mat, so the vcov machinery falls back to the
+      # numerical directed Jacobian automatically)
+      if (kclass) {
+        eqs[[b]][[j]]$kclass <- list(
+          method = iv_method, k = eq_k, lambda = eq_lambda,
+          dk_vech = NULL, cxx_z = ks$cxx_z, cxy_z = ks$cxy_z
+        )
+      }
     } # eqs
   } # nblocks
 
@@ -1115,7 +1276,10 @@ lav_sem_miiv_2sls_samp <- function(x = NULL, samplestats = FALSE,
                                           iv_sargan = TRUE,
                                           free_directed_idx = NULL,
                                           aug_vec = NULL, aug_pdim = NULL,
-                                          iv_mimic_ml = FALSE) {
+                                          iv_mimic_ml = FALSE,
+                                          iv_method = "2SLS",
+                                          iv_fuller_c = 1,
+                                          iv_cov_nm1 = FALSE) {
   # no conditional.x for now!
   stopifnot(!lavmodel@conditional.x)
   iv_vcov_stage1 <- tolower(iv_vcov_stage1)
@@ -1366,9 +1530,41 @@ lav_sem_miiv_2sls_samp <- function(x = NULL, samplestats = FALSE,
         next
       }
 
-      # 1. + 2. OLS + 2SLS
+      # 1. + 2. OLS + 2SLS (or k-class: LIML / Fuller-LIML)
       fit_y_on_xhat <- list()
-      if (iv_flag) {
+      # k-class state (LIML/FULLER); exactly identified LIML equations have
+      # lambda == 1 identically and are routed through the 2SLS branch
+      kclass <- iv_flag &&
+        (iv_method == "FULLER" || (iv_method == "LIML" && nz > nx))
+      eq_lambda <- eq_k <- as.numeric(NA)
+      beta_liml <- NULL
+      dk_vech <- NULL
+      ks <- NULL
+      if (kclass) {
+        v_idx <- c(y_idx, x_idx)
+        s_vv <- sample_cov[v_idx, v_idx, drop = FALSE]
+        s_vz <- sample_cov[v_idx, i_idx, drop = FALSE]
+        s_vv_z <- s_vv - s_vz %*%
+          lav_mat_sym_solve_spd(s_zz, t(s_vz))
+        if (nz == nx) {
+          # exactly identified (FULLER only): lambda == 1 identically
+          eq_lambda <- 1
+          beta_liml <- NULL # filled below from the 2SLS-equal solve
+        } else {
+          lam <- lav_sem_miiv_kclass_lambda(s_vv = s_vv, s_vv_z = s_vv_z)
+          if (!lam$ok) {
+            lav_msg_warn(gettextf(
+              "[IV] LIML eigenvalue problem is degenerate for equation %s;
+               falling back to 2SLS for this equation.",
+              paste(eq$lhs_new, "~", paste(eq$rhs_new, collapse = " + "))))
+            kclass <- FALSE
+          } else {
+            eq_lambda <- lam$lambda
+            beta_liml <- -lam$q[-1]
+          }
+        }
+      }
+      if (iv_flag && !kclass) {
         # Step 1: compute S_ZZ^{-1} S_ZX and S_ZZ^{-1} S_Zy
         m_w <- lav_mat_sym_solve_spd(s_zz, s_zx)
         v <- lav_mat_sym_solve_spd(s_zz, s_zy)
@@ -1376,6 +1572,28 @@ lav_sem_miiv_2sls_samp <- function(x = NULL, samplestats = FALSE,
         amat <- s_xz %*% m_w
         bvec <- s_xz %*% v
         beta_slopes <- drop(lav_mat_sym_solve_spd(amat, bvec))
+        beta0 <- as.vector(y_bar - t(x_bar) %*% beta_slopes)
+      } else if (iv_flag) {
+        # k-class solve; downstream consumers (slope_block pooling, resvar,
+        # eq$vcov, k_mat) work off amat/bvec and pick up the k-class system
+        eq_k <- lav_sem_miiv_kclass_k(
+          lambda = eq_lambda, iv_method = iv_method,
+          nobs = nobs, nz = nz, iv_fuller_c = iv_fuller_c
+        )
+        ks <- lav_sem_miiv_kclass_solve(
+          s_xx = s_xx, s_xy = s_xy, s_xz = s_xz, s_zx = s_zx,
+          s_zz = s_zz, s_zy = s_zy, k = eq_k
+        )
+        amat <- ks$amat
+        bvec <- ks$bvec
+        beta_slopes <- ks$beta
+        if (is.null(beta_liml)) {
+          # exactly identified FULLER: the LIML solution is the 2SLS one
+          beta_liml <- drop(lav_sem_miiv_kclass_solve(
+            s_xx = s_xx, s_xy = s_xy, s_xz = s_xz, s_zx = s_zx,
+            s_zz = s_zz, s_zy = s_zy, k = 1
+          )$beta)
+        }
         beta0 <- as.vector(y_bar - t(x_bar) %*% beta_slopes)
       } else {
         if (nx > 0L) {
@@ -1427,44 +1645,36 @@ lav_sem_miiv_2sls_samp <- function(x = NULL, samplestats = FALSE,
       if (iv_vcov_stage1 == "gamma" || iv_vcov_stage2 == "h2") {
         nvar <- nrow(sample_cov)
         pstar <- nvar * (nvar + 1) / 2
-        # Ex[k, j] = 1 iff x.idx[k] == j
-        ex <- matrix(0.0, nx, nvar)
-        if (nx > 0L) {
-          ex[cbind(seq_len(nx), x_idx)] <- 1.0
-        }
         # ---- Jacobian of beta_slopes w.r.t. vech(S) --------------
-        a_vec <- lav_mat_vech_row_idx(nvar)
-        b_vec <- lav_mat_vech_col_idx(nvar)
-        offdiag <- (a_vec > b_vec) # logical: strictly off-diagonal elements
-
-        if (!iv_flag && nx == 0L) {
+        # (Fisher & Bollen 2020, section 2.4): j_slopes_s = amat^{-1} M
+        # with M = d(bvec - amat beta)/dvech(S) at the equation's own
+        # solution (see lav_sem_miiv_eq_dresid_dvech)
+        if (nx == 0L) {
           j_slopes_s <- matrix(0.0, nrow = 0L, ncol = pstar)
-        } else if (!iv_flag) {
-          g <- -as.vector(crossprod(ex, beta_slopes))
-          g[y_idx] <- g[y_idx] + 1.0
-          # build M (p x m) column-by-column in vectorised form
-          m <- sweep(ex[, b_vec, drop = FALSE], 2L, g[a_vec], `*`) +
-            sweep(ex[, a_vec, drop = FALSE], 2L, g[b_vec] * offdiag, `*`)
-          j_slopes_s <- lav_mat_sym_solve_spd(s_xx, m)
+        } else if (kclass) {
+          # k-class (LIML/FULLER): r = (1-k) r_ols + k r_iv, plus the
+          # rank-one term from the S-dependence of lambda (d k_F = d lambda)
+          dk_vech <- lav_sem_miiv_eq_dlambda_dvech(
+            sample_cov = sample_cov, y_idx = y_idx, x_idx = x_idx,
+            i_idx = i_idx, beta_liml = beta_liml, lambda = eq_lambda
+          )
+          m <- lav_sem_miiv_eq_dresid_dvech_kclass(
+            sample_cov = sample_cov, x_idx = x_idx, y_idx = y_idx,
+            i_idx = i_idx, beta = beta_slopes, k = eq_k,
+            dk_vech = dk_vech, cxx_z = ks$cxx_z, cxy_z = ks$cxy_z
+          )
+          j_slopes_s <- solve(amat, m) # amat == amat_k here
         } else {
-          r_z <- drop(s_zy) - s_zx %*% beta_slopes
-          u <- drop(lav_mat_sym_solve_spd(s_zz, r_z))
-          ez <- matrix(0.0, nz, nvar)
-          ez[cbind(seq_len(nz), i_idx)] <- 1.0
-          ew <- crossprod(m_w, ez)
-          cu <- as.vector(crossprod(ez, u))
-          cb_x <- as.vector(crossprod(ex, beta_slopes))
-          h <- -cu
-          h[y_idx] <- h[y_idx] + 1.0
-          # build M (p x m) vectorised
-          m <-
-            sweep(ex[, b_vec, drop = FALSE], 2L, cu[a_vec], `*`) +
-            sweep(ew[, a_vec, drop = FALSE], 2L, h[b_vec], `*`) -
-            sweep(ew[, b_vec, drop = FALSE], 2L, cb_x[a_vec], `*`) +
-            sweep(ex[, a_vec, drop = FALSE], 2L, cu[b_vec] * offdiag, `*`) +
-            sweep(ew[, b_vec, drop = FALSE], 2L, h[a_vec] * offdiag, `*`) -
-            sweep(ew[, a_vec, drop = FALSE], 2L, cb_x[b_vec] * offdiag, `*`)
-          j_slopes_s <- solve(amat, m)
+          m <- lav_sem_miiv_eq_dresid_dvech(
+            sample_cov = sample_cov, x_idx = x_idx, y_idx = y_idx,
+            i_idx = if (iv_flag) i_idx else integer(0L),
+            beta = beta_slopes
+          )
+          if (!iv_flag) {
+            j_slopes_s <- lav_mat_sym_solve_spd(s_xx, m)
+          } else {
+            j_slopes_s <- solve(amat, m)
+          }
         }
 
         # fill in k_mat_int and k_mat
@@ -1584,12 +1794,23 @@ lav_sem_miiv_2sls_samp <- function(x = NULL, samplestats = FALSE,
         if (iv_vcov_stage1 == "lm.vcov") {
           this_resvar <- resvar
         }
+        # psi/nobs term of the intercept variance: 'resvar' inherits the
+        # divisor of the sample moments (N-1 when iv_cov_nm1). For the
+        # slopes this cancels exactly against the same divisor in amat,
+        # but the psi/nobs term has no such counterpart; rescale it to the
+        # ML (divisor N) residual variance so that the intercept variance
+        # matches the textbook psi_hat * (X'X)^{-1} expression (summary.lm,
+        # ivreg) and the raw-data engine.
+        int_resvar <- this_resvar
+        if (iv_cov_nm1) {
+          int_resvar <- this_resvar * (nobs - 1) / nobs
+        }
         if (nx > 0L) {
           ainv <-
             lav_mat_sym_solve_spd(amat, diag(x = 1, nrow = nrow(amat)))
           vcov_slopes <- (this_resvar / nobs) * ainv
           vcov_beta0 <-
-            (this_resvar / nobs) + t(x_bar) %*% vcov_slopes %*% x_bar
+            (int_resvar / nobs) + t(x_bar) %*% vcov_slopes %*% x_bar
           cov_beta0_slopes <- -vcov_slopes %*% x_bar
           vcov <- matrix(0, nx + 1L, nx + 1L)
           vcov[1, 1] <- vcov_beta0
@@ -1598,7 +1819,7 @@ lav_sem_miiv_2sls_samp <- function(x = NULL, samplestats = FALSE,
           vcov[-1, -1] <- vcov_slopes
         } else {
           # only intercept
-          vcov <- matrix(this_resvar / nobs, 1L, 1L)
+          vcov <- matrix(int_resvar / nobs, 1L, 1L)
         }
       }
 
@@ -1607,8 +1828,21 @@ lav_sem_miiv_2sls_samp <- function(x = NULL, samplestats = FALSE,
         # classic Sargan test (see summary.ivreg.R 363--371); for categorical
         # data the p-value is left NA because the classical Sargan test is not
         # valid for polychoric correlations (use the Browne test below instead)
+        # for k-class (LIML/FULLER) equations, the 2SLS first-order conditions
+        # do not hold and the Sargan form is replaced by the T_2NT statistic
+        # (Maydeu-Olivares, Fisher, Bollen & Rosseel), which reduces to Sargan
+        # under 2SLS
         sargan["df"] <- nz - nx
-        if (sargan["df"] > 0L) {
+        if (sargan["df"] > 0L && kclass) {
+          g <- s_zy - s_zx %*% beta_slopes
+          sargan <- lav_sem_miiv_t2nt(
+            s_zz = s_zz, s_zx = s_zx, s_xz = s_xz,
+            g = g, psi = resvar, nobs = nobs
+          )
+          if (lavmodel@categorical) {
+            sargan["pvalue"] <- as.numeric(NA)
+          }
+        } else if (sargan["df"] > 0L) {
           g <- s_zy - s_zx %*% beta_slopes
           w <- lav_mat_sym_solve_spd(s_zz, g)
           sargan["stat"] <- as.numeric(nobs * t(g) %*% w / resvar_df_res)
@@ -1658,6 +1892,14 @@ lav_sem_miiv_2sls_samp <- function(x = NULL, samplestats = FALSE,
       eqs[[b]][[j]]$k_mat <- k_mat
       eqs[[b]][[j]]$k_mat_full <- k_mat_full
       eqs[[b]][[j]]$k_mat_int_full <- k_mat_int_full
+      # k-class (LIML/FULLER) state; consumed by the pooled analytic
+      # Jacobian chain (lav_sem_miiv_jack_analytic) and lavInspect
+      if (kclass) {
+        eqs[[b]][[j]]$kclass <- list(
+          method = iv_method, k = eq_k, lambda = eq_lambda,
+          dk_vech = dk_vech, cxx_z = ks$cxx_z, cxy_z = ks$cxy_z
+        )
+      }
     } # eqs
   } # nblocks
 
@@ -1729,6 +1971,26 @@ lav_sem_miiv_varcov_block <- function(b, fu, delta_b, implied, lavmodel, x,
     svec <- c(sample_mean, lav_mat_vech(sample_cov))
   } else {
     svec <- lav_mat_vech(sample_cov)
+  }
+
+  # fixed variance/covariance contribution: Sigma is affine -- not
+  # homogeneous -- in the undirected parameters whenever some
+  # variance/covariance cells are fixed to a nonzero value (e.g., factor
+  # variances fixed to 1 under std.lv, or a fixed residual covariance);
+  # subtract vech(Sigma(theta2 = 0)) from the sample moments so that the
+  # linearization below solves the exact (affine) system
+  if (!lavmodel@categorical) {
+    x0 <- x
+    x0[fu] <- 0
+    sigma0 <- lav_model_sigma(
+      lavmodel = lav_model_set_parameters(lavmodel = lavmodel, x = x0),
+      extra = FALSE
+    )[[b]]
+    off_cov <- lav_mat_vech(sigma0)
+    if (any(off_cov != 0)) {
+      cov_idx0 <- seq(length(svec) - length(off_cov) + 1L, length(svec))
+      svec[cov_idx0] <- svec[cov_idx0] - off_cov
+    }
   }
 
   # initial estimate for theta.2
@@ -1905,10 +2167,41 @@ lav_sem_miiv_directed_vcov_restricted <- function(eqs, lavpartable,
       }
       a_j <- solve(eq$vcov[keep, keep, drop = FALSE])
       fidx <- coef_free[keep]
+      if (anyDuplicated(fidx) > 0L) {
+        # a label repeated WITHIN this equation: the coefficients are
+        # b = C theta, so the information contribution is C' A C -- sum
+        # the duplicated rows and columns (a plain info[fidx, fidx]
+        # assignment with duplicated fidx drops the cross terms)
+        a_j <- rowsum(a_j, group = fidx)
+        a_j <- t(rowsum(t(a_j), group = fidx))
+        fidx <- sort(unique(fidx))
+      }
       info[fidx, fidx] <- info[fidx, fidx] + a_j
     }
   }
   solve(info[free_directed_idx, free_directed_idx, drop = FALSE])
+}
+
+
+# K Gamma K' over multiple blocks with the block-diagonal NORMAL-THEORY
+# moment covariance, without ever materializing the (pstar x pstar) Gamma
+# blocks: per block the K-sandwich form of lav_mat_k_gammant_kt is used
+# (Gamma_b = NT gamma of block b, divided by its nobs). For larger models
+# building the explicit Gamma dominates the whole vcov computation.
+lav_sem_miiv_k_gammant_kt_blocks <- function(k_mat = NULL, cov_list = NULL,
+                                             md = NULL, moff = NULL,
+                                             meanstructure = FALSE,
+                                             x_idx_list = NULL,
+                                             nobs = NULL) {
+  out <- matrix(0, nrow = nrow(k_mat), ncol = nrow(k_mat))
+  for (b in seq_along(md)) {
+    k_b <- k_mat[, moff[b] + seq_len(md[b]), drop = FALSE]
+    out <- out + lav_mat_k_gammant_kt(
+      m_k = k_b, s = cov_list[[b]],
+      meanstructure = meanstructure, x_idx = x_idx_list[[b]]
+    ) / nobs[[b]]
+  }
+  out
 }
 
 
@@ -1927,6 +2220,16 @@ lav_sem_miiv_vcov <- function(lavmodel = NULL, lavsamplestats = NULL,
   iv_vcov_jack_numerical <- lavoptions$estimator.args$iv_vcov_jack_numerical
   iv_vcov_jaca_numerical <- lavoptions$estimator.args$iv_vcov_jaca_numerical
   # iv_vcov_jacb_numerical <- lavoptions$estimator.args$iv_vcov_jacb_numerical
+  # k-class (LIML/FULLER): the numerical directed Jacobians re-invoke the
+  # estimation engine and must differentiate the SAME (k-class) map
+  iv_method <- toupper(lavoptions$estimator.args$iv_method)
+  iv_fuller_c <- lavoptions$estimator.args[["iv_fuller_c"]]
+  if (length(iv_method) == 0L) {
+    iv_method <- "2SLS"
+  }
+  if (is.null(iv_fuller_c)) {
+    iv_fuller_c <- 1
+  }
 
   # empty vcov
   vcov <- matrix(0, lavmodel@nx.free, lavmodel@nx.free)
@@ -1959,6 +2262,19 @@ lav_sem_miiv_vcov <- function(lavmodel = NULL, lavsamplestats = NULL,
   }
   if (!eqs_have_kmat) {
     iv_vcov_jack_numerical <- TRUE
+  }
+
+  # variance/covariance cells FIXED to a nonzero value (e.g., a fixed
+  # residual variance for a single-indicator factor) make the stage-2
+  # moment system affine: the estimator subtracts the fixed contribution
+  # vech(Sigma(theta2 = 0)) from the sample moments (see
+  # lav_sem_miiv_varcov_block), and the analytic jac_a expressions do not
+  # (yet) carry that term -- use the numerical jac_a instead (jac_b, the
+  # derivative over the sample moments, is unaffected: the subtracted
+  # term is constant in the moments)
+  if (any(lavpartable$op == "~~" & lavpartable$free == 0L &
+          !is.na(lavpartable$ustart) & lavpartable$ustart != 0)) {
+    iv_vcov_jaca_numerical <- TRUE
   }
 
   # directed versus undirected (free) parameters
@@ -2018,9 +2334,12 @@ lav_sem_miiv_vcov <- function(lavmodel = NULL, lavsamplestats = NULL,
   #    for the directed block (matches MIIVsem) -- see
   #    lav_sem_miiv_directed_vcov_restricted()
   #  - gamma: the original delta-method (moment-Jacobian) standard errors, with
-  #    a numerical Jacobian of the constrained pooled solve
-  # Either way stage 2 still needs the constraint-aware (numerical) directed
-  # Jacobian to propagate the directed uncertainty into the undirected block.
+  #    a constraint-aware directed Jacobian of the pooled solve
+  # Either way stage 2 still needs the constraint-aware directed Jacobian to
+  # propagate the directed uncertainty into the undirected block. For the
+  # continuous moments engine that Jacobian is analytic (the pooled chain in
+  # lav_sem_miiv_jack_analytic); categorical data and external instruments
+  # fall back to the numerical Jacobian of the constrained pooled solve.
   use_restricted_directed <- FALSE
   if (has_dir_con && length(free_directed_idx) > 0L &&
       iv_vcov_stage1 != "none") {
@@ -2042,7 +2361,10 @@ lav_sem_miiv_vcov <- function(lavmodel = NULL, lavsamplestats = NULL,
            standard errors."))
       }
     }
-    iv_vcov_jack_numerical <- TRUE
+    if (lavmodel@categorical ||
+        length(unlist(lavdata@ov.names.aux)) > 0L) {
+      iv_vcov_jack_numerical <- TRUE
+    }
   }
 
   # general linear constraints among the undirected parameters: the analytic
@@ -2083,12 +2405,22 @@ lav_sem_miiv_vcov <- function(lavmodel = NULL, lavsamplestats = NULL,
     # block-diagonal moment covariance gamma_big = bdiag(Gamma_b / nobs_b),
     # where Gamma_b is the (per-observation) asymptotic covariance of the
     # sample moments of group b: the categorical ADF gamma (NACOV) for ordered
-    # data, the two-stage gamma (Savalei & Bentler / Savalei & Falk) under
-    # two-stage missing data, or the normal-theory gamma otherwise
-    gamma_g <- vector("list", nblocks)
+    # data, or the two-stage gamma (Savalei & Bentler / Savalei & Falk) under
+    # two-stage missing data. For complete continuous data (the normal-theory
+    # gamma) gamma_big is never materialized: the K Gamma K' sandwiches below
+    # use the per-block K-form of lav_mat_k_gammant_kt directly (see
+    # lav_sem_miiv_k_gammant_kt_blocks), which only needs the per-block
+    # covariance matrices (nt_cov_b)
+    x_idx_list <- vector("list", nblocks)
+    nt_cov_b <- vector("list", nblocks)
+    gamma_big <- NULL
+    if (use_explicit_gamma) {
+      gamma_g <- vector("list", nblocks)
+    }
     for (b in seq_len(nblocks)) {
       x_idx_b <-
         if (lavmodel@fixed.x) lavsamplestats@x.idx[[b]] else integer(0L)
+      x_idx_list[[b]] <- x_idx_b
       if (lavmodel@categorical) {
         gamma_g[[b]] <- lavsamplestats@NACOV[[b]] / lavsamplestats@nobs[[b]]
       } else if (two_stage) {
@@ -2111,12 +2443,12 @@ lav_sem_miiv_vcov <- function(lavmodel = NULL, lavsamplestats = NULL,
         if (inherits(try(chol(cov_b), silent = TRUE), "try-error")) {
           cov_b <- lavh1$implied$cov[[b]]
         }
-        gamma_g[[b]] <- lav_mat_k_gammant_kt(m_k = diag(md[b]), s = cov_b,
-          meanstructure = lavmodel@meanstructure, x_idx = x_idx_b) /
-          lavsamplestats@nobs[[b]]
+        nt_cov_b[[b]] <- cov_b
       }
     }
-    gamma_big <- lav_mat_bdiag(gamma_g)
+    if (use_explicit_gamma) {
+      gamma_big <- lav_mat_bdiag(gamma_g)
+    }
 
     # external instruments with CATEGORICAL data (multiple groups): replace the
     # per-block model gamma (NACOV) and the directed Jacobian with their
@@ -2146,8 +2478,12 @@ lav_sem_miiv_vcov <- function(lavmodel = NULL, lavsamplestats = NULL,
       gamma_big <- lav_mat_bdiag(gamma_aug_b)
     }
 
-    # numerical directed Jacobian over the stacked moments (jac_k differentiates
-    # the per-group 2SLS solve, including the cross-group pooled constraints)
+    # directed Jacobian over the stacked moments (jac_k differentiates the
+    # per-group 2SLS solve, including the cross-group pooled constraints):
+    # analytic (block assembly of the per-equation Jacobians; the pooled
+    # chain when constraints are active) whenever the per-equation k_mat
+    # is available; numerical otherwise (raw-data engine, external
+    # instruments, categorical + constraints)
     jac_k <- NULL
     if (length(free_directed_idx) > 0L && ext_cat_mg) {
       # categorical external instruments: analytic augmented Jacobian
@@ -2160,12 +2496,24 @@ lav_sem_miiv_vcov <- function(lavmodel = NULL, lavsamplestats = NULL,
         jac_k[, moff_aug[b] + seq_len(md_aug[b])] <- jb
       }
     } else if (length(free_directed_idx) > 0L) {
-      vec <- unlist(vec_list)
-      jac_k <- numDeriv::jacobian(lav_sem_miiv_2sls_samp, x = vec,
-        samplestats = TRUE, eqs = eqs, lavmodel = lavmodel,
-        lavpartable = lavpartable, lavsamplestats = lavsamplestats,
-        lavh1 = lavh1, lavdata = lavdata,
-        free_directed_idx = free_directed_idx)
+      if (!iv_vcov_jack_numerical &&
+          length(unlist(lavdata@ov.names.aux)) == 0L) {
+        jac_k <- lav_sem_miiv_jack_analytic(
+          eqs = eqs, lavmodel = lavmodel, lavpartable = lavpartable,
+          lavdata = lavdata, lavh1 = lavh1,
+          free_directed_idx = free_directed_idx,
+          con = con_dir, x = x, md = md, moff = moff
+        )
+      }
+      if (is.null(jac_k)) {
+        vec <- unlist(vec_list)
+        jac_k <- numDeriv::jacobian(lav_sem_miiv_2sls_samp, x = vec,
+          samplestats = TRUE, eqs = eqs, lavmodel = lavmodel,
+          lavpartable = lavpartable, lavsamplestats = lavsamplestats,
+          lavh1 = lavh1, lavdata = lavdata,
+          free_directed_idx = free_directed_idx,
+          iv_method = iv_method, iv_fuller_c = iv_fuller_c)
+      }
     }
 
     # directed covariance. Complete continuous data: restricted-2SLS
@@ -2182,9 +2530,17 @@ lav_sem_miiv_vcov <- function(lavmodel = NULL, lavsamplestats = NULL,
       }
       if (!is.null(v_dir) && !inherits(v_dir, "try-error")) {
         vcov[free_directed_idx, free_directed_idx] <- v_dir
-      } else {
+      } else if (use_explicit_gamma) {
         vcov[free_directed_idx, free_directed_idx] <-
           jac_k %*% gamma_big %*% t(jac_k)
+      } else {
+        # continuous NT gamma: per-block K-sandwich, no explicit gamma
+        vcov[free_directed_idx, free_directed_idx] <-
+          lav_sem_miiv_k_gammant_kt_blocks(
+            k_mat = jac_k, cov_list = nt_cov_b, md = md, moff = moff,
+            meanstructure = lavmodel@meanstructure,
+            x_idx_list = x_idx_list, nobs = lavsamplestats@nobs
+          )
       }
     }
 
@@ -2245,10 +2601,7 @@ lav_sem_miiv_vcov <- function(lavmodel = NULL, lavsamplestats = NULL,
         md_aug <- integer(nblocks)
         cov_aug_b <- vector("list", nblocks)
         keep_b <- vector("list", nblocks)
-        gamma_aug_b <- vector("list", nblocks)
         for (b in seq_len(nblocks)) {
-          x_idx_b <-
-            if (lavmodel@fixed.x) lavsamplestats@x.idx[[b]] else integer(0L)
           augb <- lav_sem_miiv_aug_moments(lavdata = lavdata, b = b,
             ov_names = lavdata@ov.names[[b]],
             sample_cov = lavh1$implied$cov[[b]],
@@ -2262,13 +2615,9 @@ lav_sem_miiv_vcov <- function(lavmodel = NULL, lavsamplestats = NULL,
           } else {
             p_aug_b * (p_aug_b + 1L) / 2L
           }
-          gamma_aug_b[[b]] <- lav_mat_k_gammant_kt(m_k = diag(md_aug[b]),
-            s = cov_aug_b[[b]], meanstructure = ms, x_idx = x_idx_b) /
-            lavsamplestats@nobs[[b]]
         }
         moff_aug <- cumsum(c(0L, md_aug))
         ntot_aug <- sum(md_aug)
-        gamma_big_aug <- lav_mat_bdiag(gamma_aug_b)
         jac_k_aug <- matrix(0, length(free_directed_idx), ntot_aug)
         delta1_aug <- matrix(0, ntot_aug, length(free_directed_idx))
         h2_aug <- matrix(0, length(free_undirected_idx), ntot_aug)
@@ -2317,11 +2666,18 @@ lav_sem_miiv_vcov <- function(lavmodel = NULL, lavsamplestats = NULL,
           jac_k_aug <- lav_sem_miiv_jac_full_numeric(
             eqs = eqs, lavmodel = lavmodel, lavpartable = lavpartable,
             lavdata = lavdata, lavsamplestats = lavsamplestats,
-            lavh1 = lavh1, free_directed_idx = free_directed_idx)
+            lavh1 = lavh1, free_directed_idx = free_directed_idx,
+            iv_method = iv_method, iv_fuller_c = iv_fuller_c)
         }
         tmp <- h2_aug %*% (diag(ntot_aug) - delta1_aug %*% jac_k_aug)
+        # continuous NT gamma over the augmented moments: per-block
+        # K-sandwich, no explicit gamma
         vcov[free_undirected_idx, free_undirected_idx] <-
-          tmp %*% gamma_big_aug %*% t(tmp)
+          lav_sem_miiv_k_gammant_kt_blocks(
+            k_mat = tmp, cov_list = cov_aug_b, md = md_aug, moff = moff_aug,
+            meanstructure = ms, x_idx_list = x_idx_list,
+            nobs = lavsamplestats@nobs
+          )
       } else if (ext_cat_mg) {
         # categorical external instruments: build the stage-2 map and directed
         # derivative over the per-block augmented [thresholds, correlations]
@@ -2358,8 +2714,18 @@ lav_sem_miiv_vcov <- function(lavmodel = NULL, lavsamplestats = NULL,
         } else {
           tmp <- h2_full
         }
-        vcov[free_undirected_idx, free_undirected_idx] <-
-          tmp %*% gamma_big %*% t(tmp)
+        if (use_explicit_gamma) {
+          vcov[free_undirected_idx, free_undirected_idx] <-
+            tmp %*% gamma_big %*% t(tmp)
+        } else {
+          # continuous NT gamma: per-block K-sandwich, no explicit gamma
+          vcov[free_undirected_idx, free_undirected_idx] <-
+            lav_sem_miiv_k_gammant_kt_blocks(
+              k_mat = tmp, cov_list = nt_cov_b, md = md, moff = moff,
+              meanstructure = lavmodel@meanstructure,
+              x_idx_list = x_idx_list, nobs = lavsamplestats@nobs
+            )
+        }
       }
     }
 
@@ -2462,8 +2828,22 @@ lav_sem_miiv_vcov <- function(lavmodel = NULL, lavsamplestats = NULL,
   # compute jac_k if needed
   if (length(free_directed_idx) > 0L && iv_vcov_stage1 != "none"
       && (iv_vcov_stage1 == "gamma" || iv_vcov_stage2 == "h2")) {
-    if (iv_vcov_jack_numerical) {
-      # compute K matrix
+    jac_k <- NULL
+    if (!iv_vcov_jack_numerical) {
+      # analytic version (single block here; the pooled chain handles
+      # equality constraints among the directed coefficients)
+      md_1 <- vapply(lav_implied_to_vec(implied = lavh1$implied,
+        lavmodel = lavmodel, drop_list = FALSE), length, integer(1L))
+      jac_k <- lav_sem_miiv_jack_analytic(
+        eqs = eqs, lavmodel = lavmodel, lavpartable = lavpartable,
+        lavdata = lavdata, lavh1 = lavh1,
+        free_directed_idx = free_directed_idx,
+        con = con_dir, x = x,
+        md = md_1, moff = cumsum(c(0L, md_1))
+      )
+    }
+    if (is.null(jac_k)) {
+      # numerical fallback
       vec <- lav_implied_to_vec(
         implied = lavh1$implied, lavmodel = lavmodel,
         drop_list = TRUE
@@ -2474,15 +2854,8 @@ lav_sem_miiv_vcov <- function(lavmodel = NULL, lavsamplestats = NULL,
         lavmodel = lavmodel, lavpartable = lavpartable,
         lavsamplestats = lavsamplestats,
         lavh1 = lavh1, lavdata = lavdata,
-        free_directed_idx = free_directed_idx
-      )
-    } else {
-      # analytic version -- # FIXME: multiple blocks!!!
-      stopifnot(lavmodel@nblocks == 1L)
-      jac_k <- lav_sem_miiv_utils_jack_eqs(
-        eqs = eqs, block = 1L,
-        lavmodel = lavmodel, lavpartable = lavpartable,
-        free_directed_idx = free_directed_idx
+        free_directed_idx = free_directed_idx,
+        iv_method = iv_method, iv_fuller_c = iv_fuller_c
       )
     }
   }
@@ -2543,7 +2916,8 @@ lav_sem_miiv_vcov <- function(lavmodel = NULL, lavsamplestats = NULL,
           jac_full <- lav_sem_miiv_jac_full_numeric(
             eqs = eqs, lavmodel = lavmodel, lavpartable = lavpartable,
             lavdata = lavdata, lavsamplestats = lavsamplestats,
-            lavh1 = lavh1, free_directed_idx = free_directed_idx)
+            lavh1 = lavh1, free_directed_idx = free_directed_idx,
+            iv_method = iv_method, iv_fuller_c = iv_fuller_c)
           cov_aug <- lav_sem_miiv_aug_moments(
             lavdata = lavdata, b = 1L, ov_names = lavdata@ov.names[[1]],
             sample_cov = lavh1$implied$cov[[1]],
@@ -2745,7 +3119,8 @@ lav_sem_miiv_vcov <- function(lavmodel = NULL, lavsamplestats = NULL,
             jac_full <- lav_sem_miiv_jac_full_numeric(
               eqs = eqs, lavmodel = lavmodel, lavpartable = lavpartable,
               lavdata = lavdata, lavsamplestats = lavsamplestats,
-              lavh1 = lavh1, free_directed_idx = free_directed_idx)
+              lavh1 = lavh1, free_directed_idx = free_directed_idx,
+              iv_method = iv_method, iv_fuller_c = iv_fuller_c)
           } else {
             jac_full <- lav_sem_miiv_jack_eqs_aug(
               eqs = eqs, block = 1L, lavmodel = lavmodel,

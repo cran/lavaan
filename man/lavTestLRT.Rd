@@ -11,6 +11,7 @@ LRT test for comparing (nested) lavaan models.}
 \usage{
 lavTestLRT(object, ..., method = "default", test = "default",
            a_method = "delta", scaled_shifted = TRUE,
+           check_nested = TRUE,
            type = "Chisq", model_names = NULL)
 anova(object, ...)
 }
@@ -49,6 +50,21 @@ anova(object, ...)
   \code{"yuan.bentler.mplus"}), a scaled (non-shifted) difference test is used.
   The title printed above the anova table reflects the statistic that is
   actually used.}
+\item{check_nested}{Logical. If \code{TRUE} (the default), the nesting of
+  each pair of models (in the covariance sense) is verified with the NET
+  procedure (Bentler & Satorra, 2010; Asparouhov & Muthen,
+  2019): the less restricted model must be able to exactly reproduce the
+  model-implied moments of the more restricted model. If a pair of models
+  is found \emph{not} to be nested, a warning is issued (the difference
+  test is still computed). For a pair of models with \emph{equal} degrees
+  of freedom, equivalence (nesting in both directions) is checked instead,
+  and the warning states whether the models are equivalent (the difference
+  test is meaningless) or not equivalent (the difference test is invalid).
+  Pairs that cannot be checked are skipped silently; see
+  \code{\link{lavTestNET}} for the details of the procedure (and for its
+  limitations). Independently of this argument, several sanity checks are
+  carried out to verify that all models were fitted to the same data (see
+  the Details section).}
 \item{type}{Character. If \code{"Chisq"}, the test statistic for each
   model is the (scaled or unscaled) model fit test statistic. If \code{"Cf"},
   the test statistic for each model is computed by the
@@ -63,10 +79,37 @@ anova(object, ...)
     returns the test statistic of this model. When given a sequence of
     objects, this function tests the models against one another, after
     reordering the models according to their degrees of freedom.
+
+    The object carries a few (hidden) attributes that record which
+    difference test was computed (intended for developers; new in 0.7-3):
+    \code{"type"} (the type of test, in canonical spelling, e.g.
+    \code{"chisq"} or \code{"browne.residual.nt.model"}), \code{"method"}
+    (the method that was used for a scaled difference test, e.g.
+    \code{"satorra.bentler.2001"}; \code{"standard"} for an unscaled
+    difference test), \code{"test"} (the name of the scaled test statistic
+    the difference test was based on, e.g. \code{"satorra.bentler"};
+    \code{"standard"} if unscaled) and \code{"scaled"} (logical). For
+    scaled difference tests, the attributes \code{"scale"} (and
+    \code{"shift"}) contain the scaling factors (and shift parameters).
 }
 \details{
     The \code{anova} function for lavaan objects simply calls the
     \code{lavTestLRT} function, which has a few additional arguments.
+
+    The chi-squared difference test is only valid when all models are
+    (nested and) fitted to the same set of sample statistics. Several
+    sanity checks are therefore carried out (in the spirit of
+    \code{semTools::net()}): the number of groups, the group labels, the
+    (group-specific) numbers of observations, and the observed sample
+    statistics must all be identical across models. If any of these
+    checks fails, a warning is issued (but the table is still computed).
+    In particular, a single-group (pooled) model cannot be compared
+    directly with a multiple-group model: their test statistics are
+    computed relative to different (saturated) models. Instead, refit the
+    pooled model as a multiple-group model in which all parameters are
+    constrained to be equal across groups (\code{group_equal = "all"}),
+    and compare that model with the unrestricted multiple-group model.
+    See the Examples section for an illustration.
 
     The only \code{test=} options that currently have actual consequences are
     \code{"satorra.bentler"}, \code{"yuan.bentler"}, or \code{"yuan.bentler.mplus"}
@@ -133,6 +176,14 @@ Foldnes, N., Moss, J., & Gronneberg, S. (2024). Improved goodness of fit
 procedures for structural equation models. \emph{Structural Equation Modeling:
 A Multidisciplinary Journal}, 1-13. \doi{10.1080/10705511.2024.2372028}
 
+Bentler, P. M., & Satorra, A. (2010). Testing model nesting and equivalence.
+\emph{Psychological Methods, 15}(2), 111-123. \doi{10.1037/a0019625}
+
+Asparouhov, T., & Muthen, B. (2019). Nesting and equivalence
+testing for structural equation models. \emph{Structural Equation Modeling:
+A Multidisciplinary Journal, 26}(2), 302-309.
+\doi{10.1080/10705511.2018.1513795}
+
 Foldnes, N., Gronneberg, S., & Moss, J. (2026). Penalized eigenvalue block
 averaging: Extension to nested model comparison and Monte Carlo evaluations.
 \emph{Behavior Research Methods, 58}(4). \doi{10.3758/s13428-026-02968-4}
@@ -147,6 +198,24 @@ fit1 <- cfa(HS.model, data = HolzingerSwineford1939)
 fit0 <- cfa(HS.model, data = HolzingerSwineford1939,
             orthogonal = TRUE)
 lavTestLRT(fit1, fit0)
+
+
+## A single-group (pooled) model can NOT be compared directly with a
+## multiple-group model; the warning explains why the test is invalid:
+HS <- '
+    visual  =~ x1 + x2 + x3
+    textual =~ x4 + x5 + x6
+    speed   =~ x7 + x8 + x9
+'
+fit.pooled <- cfa(HS, data = HolzingerSwineford1939, meanstructure = TRUE)
+fit.groups <- cfa(HS, data = HolzingerSwineford1939, group = "school")
+lavTestLRT(fit.pooled, fit.groups) # invalid comparison (warning)
+
+## A valid alternative: refit the pooled model as a multiple-group model
+## with all parameters constrained to be equal across groups
+fit.pooled2 <- cfa(HS, data = HolzingerSwineford1939, group = "school",
+                   group_equal = "all")
+lavTestLRT(fit.pooled2, fit.groups) # valid comparison
 
 
 ## When multiple test statistics are selected when the model is fitted,

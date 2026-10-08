@@ -90,7 +90,7 @@ lav_model_grad <- function(lavmodel = NULL,
     if (estimator %in% c("ML", "PML", "FML", "MML", "REML", "NTRLS", "catML")) {
       group_w <- (unlist(lavsamplestats@nobs) / lavsamplestats@ntotal)
     } else if (estimator == "DLS") {
-      if (estimator_args$dls.FtimesNminus1) {
+      if (estimator_args$dls_ftimes_nminus1) {
         group_w <- ((unlist(lavsamplestats@nobs) - 1) / lavsamplestats@ntotal)
       } else {
         group_w <- (unlist(lavsamplestats@nobs) / lavsamplestats@ntotal)
@@ -187,7 +187,7 @@ lav_model_grad <- function(lavmodel = NULL,
     # if (group_w_free) {
     #   gw <- lav_model_gw(lavmodel = lavmodel, glist = glist)
     # }
-  } else if (estimator == "DLS" && estimator_args$dls.GammaNT == "model") {
+  } else if (estimator == "DLS" && estimator_args$dls_gamma_nt == "model") {
     sigma_hat <- lav_model_sigma(
       lavmodel = lavmodel, glist = glist,
       extra = FALSE
@@ -210,9 +210,15 @@ lav_model_grad <- function(lavmodel = NULL,
   # composites?
   composites_flag <- lavmodel@composites
 
+  # Delta-augmented ML mode? (correlation structure with FREE ~*~ scaling
+  # parameters, Sigma = Delta P(theta) Delta): use the Delta-based path
+  # below (the analytical per-matrix path does not know the delta
+  # gradient nor the unit-diagonal completion chain)
+  dpd_flag <- lavmodel@correlation && lav_model_delta_free(lavmodel)
+
   # 1. ML approach (also GLS/ULS since 0.7-1, see the omega flags above)
   if (((estimator == "ML" || estimator == "REML" || estimator == "catML") &&
-    lavdata@nlevels == 1L && !composites_flag &&
+    lavdata@nlevels == 1L && !composites_flag && !dpd_flag &&
     !lavmodel@conditional.x) || gls_omega_flag || uls_omega_flag) {
   correlation <- lavmodel@correlation
     if (meanstructure) {
@@ -319,17 +325,23 @@ lav_model_grad <- function(lavmodel = NULL,
     }
   } else # ML
 
-  # 1a. ML approach for composites: use Delta directly. The existing
-  # per-matrix lav_lisrel_df_dmlist() path does not handle composites
-  # (it ignores wmat / WTW.inv). We reuse the standard ML "POST" trick:
+  # 1a. ML approach for composites and for the Delta-augmented correlation
+  # mode: use Delta directly. The existing per-matrix
+  # lav_lisrel_df_dmlist() path does not handle composites (it ignores
+  # wmat / WTW.inv), nor the free ~*~ scale parameters and their
+  # unit-diagonal completion chain. We reuse the standard ML "POST" trick:
   #   dF/dphi = crossprod(Delta, POST)  where
   #     POST = c(-2 * Omega.mu, -D' vec(Omega))
   # This works for any model where lav_model_delta() can produce an
-  # analytical Jacobian -- including composites since 0.6-23.
+  # analytical Jacobian -- including composites since 0.6-23, and the
+  # Delta-augmented mode since 0.7-2 (the completion chain lives inside the
+  # Jacobian: zeroed diagonal rows for the non-delta columns).
   if ((estimator == "ML" || estimator == "REML" || estimator == "catML") &&
-      lavdata@nlevels == 1L && composites_flag &&
+      lavdata@nlevels == 1L && (composites_flag || dpd_flag) &&
       !lavmodel@conditional.x) {
-    correlation <- lavmodel@correlation
+    # note: in the Delta-augmented mode omega must NOT be diagonal-zeroed
+    # (the Jacobian already encodes the completion chain)
+    correlation <- lavmodel@correlation && !dpd_flag
     if (meanstructure) {
       omega <- lav_model_omega(
         sigma_hat = sigma_hat, mu_hat = mu_hat,
@@ -437,14 +449,14 @@ lav_model_grad <- function(lavmodel = NULL,
             crossprod(wls_v, diff)
           )
         } else if (estimator == "DLS") {
-          if (estimator_args$dls.GammaNT == "sample") {
+          if (estimator_args$dls_gamma_nt == "sample") {
             wls_v <- lavsamplestats@WLS.V[[g]] # for now
           } else {
             wls_v <- lav_dls_wls_v_g(
               m_cov         = sigma_hat[[g]],
               m_mean        = mu_hat[[g]],
               nacov_g       = lavsamplestats@NACOV[[g]],
-              dls_a         = estimator_args$dls.a,
+              dls_a         = estimator_args$dls_a,
               x_idx         = lavsamplestats@x.idx[[g]],
               fixed_x       = lavmodel@fixed.x,
               conditional_x = lavmodel@conditional.x,
@@ -716,8 +728,8 @@ lav_model_grad <- function(lavmodel = NULL,
       } else {
         # missing data
         if (lavmodel@conditional.x) {
-          lav_msg_stop(gettext("gradient for twolevel + conditional.x + fiml
-                  is not ready; use optim.gradient = \"numerical\""))
+          lav_msg_stop(gettext("gradient for twolevel + conditional_x + fiml
+                  is not ready; use optim_gradient = \"numerical\""))
         } else {
           dx_1 <- lav_mvn_cl_mi_dlogl_2l_samp(
             y1 = lavdata@X[[g]],
@@ -781,7 +793,7 @@ lav_model_grad <- function(lavmodel = NULL,
         if (lavdata@nlevels > 1L) {
           lav_msg_stop(gettext(
             "PL gradient + multilevel not implemented;
-            try optim.gradient = \"numerical\""))
+            try optim_gradient = \"numerical\""))
         } else if (conditional_x) {
           d1 <- lav_pml_dploglik_dimplied(
             sigma_hat = sigma_hat[[g]],
@@ -1105,7 +1117,7 @@ lav_model_delta <- function(lavmodel = NULL, glist = NULL,
         lavmodel@correlation   || lavmodel@composites) {
       lav_msg_stop(gettext(
         "lav_model_delta(): RAM representation does not support
-         conditional.x, categorical, correlation, or composites."))
+         conditional_x, categorical, correlation, or composites."))
     }
   } else if (representation != "LISREL") {
     lav_msg_stop(gettextf(
@@ -1160,7 +1172,17 @@ lav_model_delta <- function(lavmodel = NULL, glist = NULL,
         num_idx          = lavmodel@num.idx[[b]],
         th_idx           = lavmodel@th.idx[[b]],
         group_w_free     = lavmodel@group.w.free,
-        parameterization = lavmodel@parameterization
+        parameterization = lavmodel@parameterization,
+        ov_y_dummy_ov_idx = if (length(lavmodel@ov.y.dummy.ov.idx) >= b) {
+          lavmodel@ov.y.dummy.ov.idx[[b]]
+        } else {
+          integer(0L)
+        },
+        ov_y_dummy_lv_idx = if (length(lavmodel@ov.y.dummy.lv.idx) >= b) {
+          lavmodel@ov.y.dummy.lv.idx[[b]]
+        } else {
+          integer(0L)
+        }
       )
     } else { # RAM
       delta[[b]] <- lav_ram_dimplied_dx(

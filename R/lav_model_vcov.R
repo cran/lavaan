@@ -144,8 +144,18 @@ lav_model_nvcov_robust_sem <- function(lavmodel = NULL,
                                        attr_delta = TRUE,
                                        attr_t_dvgvd = FALSE,
                                        attr_e_inv = FALSE,
-                                       attr_wls_v = FALSE) {
-  # compute inverse of the expected(!) information matrix
+                                       attr_wls_v = FALSE,
+                                       lavpartable = NULL) {
+  # information.bread: use a different information matrix for the bread
+  # (E.inv) ONLY, while the meat ingredients (Delta, WLS.V) remain based on
+  # information[1]; "default" (or unset, for older option lists) means
+  # information[1], i.e. the classic behavior (new in 0.7-2)
+  info_bread <- lavoptions$information.bread
+  if (is.null(info_bread) || info_bread == "default") {
+    info_bread <- lavoptions$information[1]
+  }
+
+  # compute inverse of the information matrix (the bread)
   if (lavmodel@estimator == "ML" && lavoptions$information.expected.mplus) {
     # YR - 11 aug 2010 - what Mplus seems to do is (see Muthen apx 4 eq102)
     # - A1 is not based on Sigma.hat and Mu.hat,
@@ -153,6 +163,8 @@ lav_model_nvcov_robust_sem <- function(lavmodel = NULL,
     # - gamma is not identical to what is used for WLS; closer to EQS
     # - N/N-1 bug in G11 for NVarCov (but not test statistic)
     # - we divide by N-1! (just like EQS)
+    # (information.bread is not honored in this legacy branch)
+    info_bread <- lavoptions$information[1]
     e_inv <- lav_model_info_expected_mlm(
       lavmodel = lavmodel,
       lavsamplestats = lavsamplestats,
@@ -161,6 +173,40 @@ lav_model_nvcov_robust_sem <- function(lavmodel = NULL,
       inverted = TRUE,
       use_ginv = use_ginv
     )
+  } else if (info_bread != lavoptions$information[1]) {
+    # bread-only substitution: E.inv is based on info_bread, but Delta and
+    # WLS.V (used for the meat below) are still based on information[1]
+    lavoptions_bread <- lavoptions
+    lavoptions_bread$information[1] <- info_bread
+    e_inv <- lav_model_info(
+      lavmodel = lavmodel,
+      lavsamplestats = lavsamplestats,
+      lavdata = lavdata,
+      lavimplied = lavimplied,
+      lavh1 = lavh1,
+      lavoptions = lavoptions_bread,
+      extra = FALSE,
+      augmented = TRUE,
+      inverted = TRUE,
+      use_ginv = use_ginv
+    )
+    if (inherits(e_inv, "try-error")) {
+      return(e_inv)
+    }
+    tmp_info <- lav_model_info(
+      lavmodel = lavmodel,
+      lavsamplestats = lavsamplestats,
+      lavdata = lavdata,
+      lavimplied = lavimplied,
+      lavh1 = lavh1,
+      lavoptions = lavoptions,
+      extra = TRUE,
+      augmented = FALSE,
+      inverted = FALSE,
+      use_ginv = use_ginv
+    )
+    attr(e_inv, "Delta") <- attr(tmp_info, "Delta") # same as e_inv
+    attr(e_inv, "WLS.V") <- attr(tmp_info, "WLS.V") # not the same as e_inv
   } else {
     e_inv <- lav_model_info(
       lavmodel = lavmodel,
@@ -228,6 +274,22 @@ lav_model_nvcov_robust_sem <- function(lavmodel = NULL,
   } # g
   nvar_cov <- (e_inv %*% t_dvgvd %*% e_inv)
 
+  # information.meat.hc = "HC2"/"HC3": leverage-adjust the casewise part
+  # of the meat (see lav_vcov_hc.R); "HC1" is applied in lav_model_vcov()
+  if (lav_hc_leverage_flag(lavoptions$information.meat.hc)) {
+    if (is.null(lavpartable)) {
+      lav_msg_stop(gettext(
+        "internal error: the parameter table is needed for the
+         information_meat_hc leverage adjustment (robust.sem)."))
+    }
+    nvar_cov <- lav_hc_nvcov_robust_sem(
+      nvar_cov = nvar_cov, e_inv = e_inv, delta = delta, wls_v = wls_v,
+      lavmodel = lavmodel, lavdata = lavdata,
+      lavsamplestats = lavsamplestats, lavimplied = lavimplied,
+      lavoptions = lavoptions, lavpartable = lavpartable
+    )
+  }
+
   # to be reused by lav_test()
   if (attr_delta) {
     attr(nvar_cov, "Delta") <- delta
@@ -237,12 +299,15 @@ lav_model_nvcov_robust_sem <- function(lavmodel = NULL,
     attr(nvar_cov, "tDVGVD") <- t_dvgvd
   }
 
-  if ((lavoptions$information[1] == lavoptions$information[2]) &&
+  if ((info_bread == lavoptions$information[1]) &&
+    (lavoptions$information[1] == lavoptions$information[2]) &&
     (lavoptions$h1.information[1] == lavoptions$h1.information[2]) &&
     (lavoptions$information[2] == "expected" ||
       lavoptions$observed.information[1] ==
         lavoptions$observed.information[2])) {
     # only when same type of information is used # new in 0.6-6
+    # (and never when information.bread deviates from information[1]: the
+    #  bread-flavored E.inv must not leak into the test machinery)
     attr(nvar_cov, "E.inv") <- e_inv
     attr(nvar_cov, "WLS.V") <- wls_v
   }
@@ -265,10 +330,20 @@ lav_model_nvcov_robust_sandwich <- function(lavmodel = NULL,    # nolint
                                             lavimplied = NULL,
                                             lavh1 = NULL,
                                             lavcache = NULL,
-                                            use_ginv = FALSE) {
+                                            use_ginv = FALSE,
+                                            lavpartable = NULL) {
   # sandwich estimator: A.inv %*% B %*% t(A.inv)
   # where A.inv == E.inv
   #       B == outer product of case-wise scores
+
+  # information.bread: bread-only override of information[1] (new in 0.7-2);
+  # "default" (or unset, for older option lists) = information[1]
+  info_bread <- lavoptions$information.bread
+  if (is.null(info_bread) || info_bread == "default") {
+    info_bread <- lavoptions$information[1]
+  }
+  lavoptions_bread <- lavoptions
+  lavoptions_bread$information[1] <- info_bread
 
   # inverse observed/expected information matrix
   e_inv <- lav_model_info(
@@ -278,7 +353,7 @@ lav_model_nvcov_robust_sandwich <- function(lavmodel = NULL,    # nolint
     lavcache = lavcache,
     lavimplied = lavimplied,
     lavh1 = lavh1,
-    lavoptions = lavoptions,
+    lavoptions = lavoptions_bread,
     extra = FALSE,
     augmented = TRUE,
     inverted = TRUE,
@@ -319,14 +394,32 @@ lav_model_nvcov_robust_sandwich <- function(lavmodel = NULL,    # nolint
   # compute sandwich estimator
   nvar_cov <- e_inv %*% b0 %*% e_inv
 
+  # information.meat.hc = "HC2"/"HC3": leverage-adjust the casewise part
+  # of the meat (see lav_vcov_hc.R); "HC1" is applied in lav_model_vcov()
+  if (lav_hc_leverage_flag(lavoptions$information.meat.hc)) {
+    if (is.null(lavpartable)) {
+      lav_msg_stop(gettext(
+        "internal error: the parameter table is needed for the
+         information_meat_hc leverage adjustment (robust.huber.white)."))
+    }
+    nvar_cov <- lav_hc_nvcov_robust_sandwich(
+      nvar_cov = nvar_cov, e_inv = e_inv, lavmodel = lavmodel,
+      lavdata = lavdata, lavsamplestats = lavsamplestats,
+      lavimplied = lavimplied, lavoptions = lavoptions,
+      lavpartable = lavpartable
+    )
+  }
+
   attr(nvar_cov, "B0.group") <- attr(b0, "B0.group")
 
-  if ((lavoptions$information[1] == lavoptions$information[2]) &&
+  if ((info_bread == lavoptions$information[1]) &&
+    (lavoptions$information[1] == lavoptions$information[2]) &&
     (lavoptions$h1.information[1] == lavoptions$h1.information[2]) &&
     (lavoptions$information[2] == "expected" ||
       lavoptions$observed.information[1] ==
         lavoptions$observed.information[2])) {
     # only when same type of information is used # new in 0.6-6
+    # (and never when information.bread deviates from information[1])
     attr(nvar_cov, "E.inv") <- e_inv
   }
 
@@ -344,6 +437,42 @@ lav_model_nvcov_robust_sandwich <- function(lavmodel = NULL,    # nolint
 # - Savalei \& Bentler (2009) eq (6) for se = "two.stage"
 # - Savalei \& Falk (2014) eq  (3)   for se = "robust.two.stage"
 # - Yuan \& Bentler (2000)
+
+# compute the stage-1 'Omega': the asymptotic covariance matrix of the
+# (EM) saturated moments for a single group, given the moments (mu,
+# sigma_1) and the missing-data patterns. This is the object that the
+# two-stage sandwich needs, and it only depends on the saturated moments
+# and the missing-data patterns (not on the structural model) -- so it can
+# be precomputed by lavH1() and stored as a NACOV for a later moments-only
+# refit. Shared between lav_model_nvcov_two_stage() and lavH1().
+lav_mvnorm_h1_omega_2stage <- function(y = NULL, mp = NULL, yp = NULL,
+                                       wt = NULL, cluster_idx = NULL,
+                                       mu = NULL, sigma_1 = NULL,
+                                       x_idx = integer(0L),
+                                       se = "two.stage",
+                                       information = "observed") {
+  if (se == "two.stage") {
+    # Savalei & Bentler (2009): Omega = inverse of the h1 information
+    if (information == "expected") {
+      info <- lav_mvn_mi_info_expected(
+        y = y, mp = mp, wt = wt, mu = mu, sigma_1 = sigma_1, x_idx = x_idx
+      )
+    } else {
+      info <- lav_mvnorm_missing_information_observed_samplestats(
+        yp = yp, mu = mu, sigma_1 = sigma_1, x_idx = x_idx
+      )
+    }
+    omega <- lav_mat_sym_inverse(info)
+  } else { # robust.two.stage
+    # Savalei & Falk (2014): Omega = I_1^{-1} J_1 I_1^{-1} (sandwich)
+    omega <- lav_mvn_mi_h1_omega_sw(
+      y = y, mp = mp, yp = yp, wt = wt, cluster_idx = cluster_idx,
+      mu = mu, sigma_1 = sigma_1, x_idx = x_idx, information = information
+    )
+  }
+  omega
+}
+
 lav_model_nvcov_two_stage <- function(lavmodel = NULL,
                                       lavsamplestats = NULL,
                                       lavoptions = NULL,
@@ -368,12 +497,11 @@ lav_model_nvcov_two_stage <- function(lavmodel = NULL,
     lavoptions$observed.information[1] != "h1") {
     lav_msg_stop(
       gettext("two.stage + observed information currently only works
-              with observed.information = 'h1'"))
+              with observed_information = 'h1'"))
   }
-  # no weights (yet)
-  if (!is.null(lavdata@weights[[1]])) {
-    lav_msg_stop(gettext("two.stage + sampling.weights is not supported yet"))
-  }
+  # sampling weights: supported since 0.7-3 (the EM moments, the pattern
+  # statistics and the stage-1 Omega are all weighted); the (weighted) scores
+  # of the robust.two.stage sandwich are handled in lav_mvn_mi_h1_omega_sw
   # no fixed.x (yet)
   # if(!is.null(lavsamplestats@x.idx) &&
   #   length(lavsamplestats@x.idx[[1]]) > 0L) {
@@ -406,7 +534,7 @@ lav_model_nvcov_two_stage <- function(lavmodel = NULL,
 
   # check WLS.V = A1
   if (is.null(wls_v)) {
-    lav_msg_stop(gettext("WLS.V/H/A1 is NULL, observed.information = hessian?"))
+    lav_msg_stop(gettext("WLS.V/H/A1 is NULL, observed_information = hessian?"))
   }
 
   # gamma
@@ -429,6 +557,22 @@ lav_model_nvcov_two_stage <- function(lavmodel = NULL,
       wd <- wls_v[[g]] %*% delta[[g]]
     }
 
+    # if the USER provided a NACOV (the stage-1 Omega of the saturated
+    # moments), use it directly instead of recomputing it from the raw
+    # data. This is what makes it possible to reproduce a two-stage fit
+    # from summary statistics only (e.g. the output of lavH1(); the raw
+    # data are then not available at all). For h1.information =
+    # "unstructured" (the two.stage default) the Omega only depends on the
+    # (EM) saturated moments and the missing-data patterns, so it can be
+    # precomputed without the model. NOTE: gate on NACOV.user -- a NACOV
+    # that lavaan itself computed (e.g. the ADF Gamma for DWLS) is a
+    # different object and must NOT be treated as the stage-1 Omega.
+    if (lavsamplestats@NACOV.user && !is.null(lavsamplestats@NACOV[[g]])) {
+      gamma[[g]] <- lavsamplestats@NACOV[[g]]
+      t_dvgvd <- t_dvgvd + fg * fg / fg1 * crossprod(wd, gamma[[g]] %*% wd)
+      next
+    }
+
     # conditional.x: the stage-1 'saturated' parameters live in the
     # conditional metric (vec(Beta), vech(res.cov)); compute Omega with
     # the lav_mvreg_mi_* kernels (x is complete). Note: with complete x,
@@ -440,7 +584,7 @@ lav_model_nvcov_two_stage <- function(lavmodel = NULL,
       if (!is.null(aux_g2) && NCOL(aux_g2) > 0L) {
         lav_msg_stop(gettext(
           "auxiliary variables (aux =) are not supported (yet) for
-          two-stage standard errors when conditional.x = TRUE."))
+          two-stage standard errors when conditional_x = TRUE."))
       }
       if (lavoptions$h1.information[1] == "unstructured") {
         res_int_g <- lavh1$implied$res.int[[g]]
@@ -544,52 +688,25 @@ lav_model_nvcov_two_stage <- function(lavmodel = NULL,
     }
 
     # compute 'gamma' (or Omega.beta)
-    if (lavoptions$se == "two.stage") {
-      # this is Savalei & Bentler (2009)
-      if (lavoptions$information[1] == "expected") {
-        info <- lav_mvn_mi_info_expected(
-          y = y_g, mp = mp_g,
-          wt = lavdata@weights[[g]],
-          mu = mu_g, sigma_1 = sigma_g,
-          x_idx = lavsamplestats@x.idx[[g]]
-        )
-      } else {
-        info <- lav_mvnorm_missing_information_observed_samplestats(
-          yp = if (use_aux) {
-            lav_samp_mi_patterns(y = y_g, mp = mp_g)
-          } else {
-            lavsamplestats@missing[[g]]
-          },
-          # wt not needed
-          mu = mu_g, sigma_1 = sigma_g,
-          x_idx = lavsamplestats@x.idx[[g]]
-        )
-      }
-      omega_g <- lav_mat_sym_inverse(info)
-    } else { # we assume "robust.two.stage"
-      # NACOV is here incomplete gamma
-      # Savalei & Falk (2014)
-      #
-      if (length(lavdata@cluster) > 0L) {
-        cluster_idx <- lavdata@Lp[[g]]$cluster.idx[[2]]
-      } else {
-        cluster_idx <- NULL
-      }
-      omega_g <- lav_mvn_mi_h1_omega_sw(
-        y = y_g,
-        mp = mp_g,
-        yp = if (use_aux) {
-          lav_samp_mi_patterns(y = y_g, mp = mp_g)
-        } else {
-          lavsamplestats@missing[[g]]
-        },
-        wt = lavdata@weights[[g]],
-        cluster_idx = cluster_idx,
-        mu = mu_g, sigma_1 = sigma_g,
-        x_idx = lavsamplestats@x.idx[[g]],
-        information = lavoptions$information[1]
-      )
+    if (length(lavdata@cluster) > 0L) {
+      cluster_idx <- lavdata@Lp[[g]]$cluster.idx[[2]]
+    } else {
+      cluster_idx <- NULL
     }
+    omega_g <- lav_mvnorm_h1_omega_2stage(
+      y = y_g, mp = mp_g,
+      yp = if (use_aux) {
+        lav_samp_mi_patterns(y = y_g, mp = mp_g)
+      } else {
+        lavsamplestats@missing[[g]]
+      },
+      wt = lavdata@weights[[g]],
+      cluster_idx = cluster_idx,
+      mu = mu_g, sigma_1 = sigma_g,
+      x_idx = lavsamplestats@x.idx[[g]],
+      se = lavoptions$se,
+      information = lavoptions$information[1]
+    )
 
     # auxiliary variables: reduce the augmented Omega to the model-variable
     # moments (sub-matrix of the inverse information)
@@ -632,6 +749,13 @@ lav_model_vcov <- function(lavmodel = NULL,
                            lavimplied = NULL,
                            lavh1 = NULL,
                            use_ginv = FALSE) {
+  # internal rescaling (badly scaled variables): the vcov was computed
+  # by the inner fit in the well-scaled metric and mapped back to the
+  # original metric by the exact monomial congruence; use it as-is
+  if (!is.null(lavoptions$.rescale.vcov)) {
+    return(lavoptions$.rescale.vcov)
+  }
+
   likelihood <- lavoptions$likelihood
 #  information <- lavoptions$information[1] # first one is for vcov
   se <- lavoptions$se
@@ -682,7 +806,8 @@ lav_model_vcov <- function(lavmodel = NULL,
         lavimplied = lavimplied,
         lavh1 = lavh1,
         lavoptions = lavoptions,
-        use_ginv = use_ginv
+        use_ginv = use_ginv,
+        lavpartable = lavpartable
       )
   } else if (se == "robust.huber.white" || se == "robust.cluster") {
     nvar_cov <-
@@ -694,7 +819,8 @@ lav_model_vcov <- function(lavmodel = NULL,
         lavimplied = lavimplied,
         lavh1 = lavh1,
         lavoptions = lavoptions,
-        use_ginv = use_ginv
+        use_ginv = use_ginv,
+        lavpartable = lavpartable
       )
   } else if (se %in% c("two.stage", "robust.two.stage")) {
     nvar_cov <-
@@ -751,6 +877,13 @@ lav_model_vcov <- function(lavmodel = NULL,
     }
 
     var_cov <- 1 / n * nvar_cov
+
+    # information.meat.hc = "HC1": the global n/(n - p) degrees-of-freedom
+    # factor of the first-order sandwich (see lav_vcov_hc.R)
+    if (isTRUE(lavoptions$information.meat.hc == "HC1") &&
+        se %in% c("robust.huber.white", "robust.sem")) {
+      var_cov <- var_cov * lav_hc1_factor(n = n, npar = lav_hc_npar(lavmodel))
+    }
 
     # check if VarCov is pd -- new in 0.6-2
     # mostly important if we have (in)equality constraints (MASS::ginv!)

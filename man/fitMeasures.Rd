@@ -9,49 +9,57 @@
 This function computes a variety of fit measures to assess the global
 fit of a latent variable model.}
 \usage{
-fitMeasures(object, fit_measures = "all",
+\S4method{fitMeasures}{lavaan}(object, fit_measures = "all",
             baseline_model = NULL, h1_model = NULL,
-            fm_args = list(standard.test     = "default",
-                           scaled.test       = "default",
-                           rmsea.ci.level    = 0.90,
-                           rmsea.close.h0    = 0.05,
-                           rmsea.notclose.h0 = 0.08,
+            fm_args = list(standard_test     = "default",
+                           scaled_test       = "default",
+                           rmsea_ci_level    = 0.90,
+                           rmsea_close_h0    = 0.05,
+                           rmsea_notclose_h0 = 0.08,
                            robust            = TRUE,
-                           cat.nonpd         = "na"),
+                           cat_nonpd         = "na"),
             output = "vector", level = NULL, ...)
-fitmeasures(object, fit_measures = "all",
+\S4method{fitmeasures}{lavaan}(object, fit_measures = "all",
             baseline_model = NULL, h1_model = NULL,
-            fm_args = list(standard.test     = "default",
-                           scaled.test       = "default",
-                           rmsea.ci.level    = 0.90,
-                           rmsea.close.h0    = 0.05,
-                           rmsea.notclose.h0 = 0.08,
+            fm_args = list(standard_test     = "default",
+                           scaled_test       = "default",
+                           rmsea_ci_level    = 0.90,
+                           rmsea_close_h0    = 0.05,
+                           rmsea_notclose_h0 = 0.08,
                            robust            = TRUE,
-                           cat.nonpd         = "na"),
+                           cat_nonpd         = "na"),
             output = "vector", level = NULL, ...)
 }
 \arguments{
 \item{object}{An object of class \code{\linkS4class{lavaan}}.}
 \item{fit_measures}{If \code{"all"}, all fit measures available will be
   returned. If only a single or a few fit measures are specified by name,
-  only those are computed and returned.
+  only those are computed and returned. The names are case-insensitive,
+  and dots and underscores are interchangeable (\code{"rmsea_ci_lower"}
+  and \code{"rmsea.ci.lower"} select the same measure); the names of the
+  returned vector always use the standard spelling of the measure, which
+  is mostly dotted, but does contain an underscore for a number of
+  measures (\code{"srmr_bentler"}, \code{"gfi_lrt"}, \code{"cn_05"},
+  \ldots).
   If additional options for certain fit measures are needed, fit_measures
-  should be a list whose \code{fit.measures} (or \code{fit_measures}) element
+  should be a list whose \code{fit_measures} (or \code{fit.measures}) element
   holds the measures
-  wanted, with the options supplied as further named elements of the list. The
-  \code{standard.test} option determines the main test statistic (chi-square
+  wanted, with the options supplied as further named elements of the list
+  (both the dot.case and the snake_case spelling of the option names are
+  accepted, e.g., \code{rmsea_ci_level} or \code{rmsea.ci.level}). The
+  \code{standard_test} option determines the main test statistic (chi-square
   value) that will be used to compute all the fit measures that depend on this
   test statistic. Usually this is \code{"standard"}. FMG p-value tests can be
   selected here using names such as \code{"peba4"}, \code{"pols3"},
-  \code{"pall"}, or \code{"all"}. The \code{scaled.test}
+  \code{"pall"}, or \code{"all"}. The \code{scaled_test}
   option determines which scaling method is to be used for the scaled fit
   measures (in case multiple scaling methods were requested). The
-  \code{rmsea.ci.level} option, default 0.9, determines the level of the confidence
-  interval for the rmsea value. The \code{rmsea.close.h0} option, default 0.05,
-  is the rmsea value that is used under the null hypothesis that \code{rmsea <= rmsea.close.h0}.
-  The \code{rmsea.notclose.h0} option, default 0.08, is the rmsea value that is used under the
-  null hypothesis that \code{rmsea >= rmsea.notclose.h0}. The
-  \code{gfi.ci.level} option, default 0.9, determines the level of the
+  \code{rmsea_ci_level} option, default 0.9, determines the level of the confidence
+  interval for the rmsea value. The \code{rmsea_close_h0} option, default 0.05,
+  is the rmsea value that is used under the null hypothesis that \code{rmsea <= rmsea_close_h0}.
+  The \code{rmsea_notclose_h0} option, default 0.08, is the rmsea value that is used under the
+  null hypothesis that \code{rmsea >= rmsea_notclose_h0}. The
+  \code{gfi_ci_level} option, default 0.9, determines the level of the
   confidence interval for the (new) goodness of fit index \code{gfi}. The
   \code{gfi} index (Maydeu-Olivares et al., 2024) is computed from the
   reweighted least squares (RLS) statistic; the version based on the
@@ -62,7 +70,7 @@ fitmeasures(object, fit_measures = "all",
   \code{robust}
   option, default \code{TRUE}, can be set to \code{FALSE} to avoid computing the so-called robust
   rmsea/cfi/gfi measures (for example if the computations take too long).
-  The \code{cat.nonpd} option, default \code{"na"}, is only used when data is
+  The \code{cat_nonpd} option, default \code{"na"}, is only used when data is
   categorical, and determines what happens to the robust values of RMSEA, CFI
   and GFI when an input (polychoric/tetrachoric) correlation matrix is not
   positive-definite (for at least one group): if \code{"na"}, the robust
@@ -71,8 +79,8 @@ fitmeasures(object, fit_measures = "all",
   using \code{estimator = "catML"}; if \code{"smooth"}, the input correlation
   matrix is smoothed, but the original (DWLS) parameter estimates are retained
   (this was the behavior in lavaan 0.6-13 and earlier). The older
-  \code{cat.check.pd = FALSE} option is a deprecated alias for
-  \code{cat.nonpd = "refit"}.}
+  \code{cat_check_pd = FALSE} option is a deprecated alias for
+  \code{cat_nonpd = "refit"}.}
 \item{baseline_model}{If not NULL, an object of class
   \code{\linkS4class{lavaan}}, representing a user-specified baseline model.
   If a baseline model is provided, all fit indices relying on a
@@ -103,18 +111,36 @@ fitmeasures(object, fit_measures = "all",
   only, while the model at the other level is saturated. This uses the
   so-called partially saturated model approach (Ryu & West, 2009): any
   misfit of the partially saturated model can be attributed to the target
-  level. The incremental fit indices (e.g., CFI and TLI) are computed with
+  level. For the \code{between} level, the RMSEA and its associated
+  confidence interval and p-value use the number of clusters, \emph{J}, as
+  the effective sample size (rather than the total sample size, \emph{N}),
+  following the level-specific fit index definitions of Ryu & West (2009).
+  The incremental fit indices (e.g., CFI and TLI) are computed with
   respect to a level-specific baseline model: the independence model at
   the target level, again combined with a saturated model at the other
   level. By default, these partially saturated models are fitted (and
-  stored) along with the original model; see the \code{fit.by.level}
+  stored) along with the original model; see the \code{fit_by_level}
   option in \code{\link{lavOptions}}. If they were not stored, they are
   re-fitted on the fly.}
 \item{...}{Further arguments passed to or from other methods. Not currently
   used for \code{lavaan} objects.}
 }
 \value{
-  A named numeric vector of fit measures.
+  A named numeric vector of fit measures (or a list, a matrix, or a
+  pretty-printed text version, depending on the \code{output} argument).
+
+  If all (default) fit measures are requested (and \code{output} is not
+  \code{"list"}), or if \code{output = "text"}, the result carries two
+  (hidden) attributes that record
+  which test statistic(s) the fit measures are based on (intended for
+  developers): \code{"standard.test"} (always present; e.g.
+  \code{"standard"} or \code{"browne.residual.nt.model"}), and
+  \code{"scaled.test"} (only present if a scaled test statistic was used;
+  e.g. \code{"satorra.bentler"}). Before 0.7-3, \code{"standard.test"}
+  was only set if the test was not \code{"standard"}. If an explicit
+  subset of fit measures is requested (e.g. \code{fitMeasures(fit, "cfi")}),
+  the (vector or matrix) result has no attributes (other than the names),
+  as before.
 }
 \details{
 When a scaled (or robust) test statistic is requested (for example, by using
@@ -148,16 +174,16 @@ computing these robust fit indices may be computationally intensive. To avoid
 long runtimes, the calculation of robust fit measures can be disabled by
 setting the \code{robust} argument to \code{FALSE} in the \code{fit_measures} list.
 
-FMG p-values can be selected through the existing \code{standard.test}
+FMG p-values can be selected through the existing \code{standard_test}
 mechanism, for example
-\code{fitMeasures(fit, "pvalue", fm_args = list(standard.test = "peba4"))}.
+\code{fitMeasures(fit, "pvalue", fm_args = list(standard_test = "peba4"))}.
 No separate FMG-specific fit-measure names are needed.
 
-For models fitted with \code{\link{sam}} using a local \code{sam.method}
+For models fitted with \code{\link{sam}} using a local \code{sam_method}
 (\code{"local"}, \code{"fsr"} or \code{"cfsr"}), the fit measures are
 computed for the step-2 structural model only, conditional on the (fixed)
 measurement model of step 1; loglikelihood-based measures (aic, bic, ...)
-are not available. If \code{sam.method = "global"}, the fit measures are
+are not available. If \code{sam_method = "global"}, the fit measures are
 based on the joint model; since the parameters were estimated using a
 two-step procedure, they should be interpreted with caution.
 }
@@ -215,11 +241,11 @@ fitMeasures(fit, c("chisq", "df", "pvalue", "cfi", "rmsea"),
             output = "matrix")
 fitMeasures(fit, c("chisq", "df", "pvalue", "cfi", "rmsea"),
             output = "text")
-fitMeasures(fit, "pvalue", fm_args = list(standard.test = "peba4"))
+fitMeasures(fit, "pvalue", fm_args = list(standard_test = "peba4"))
 ## specify another threshold for RMSEA confidence interval
 fitMeasures(fit, list(
-  fit.measures = c("cfi", "rmsea"),
-  rmsea.ci.level = 0.95))
+  fit_measures = c("cfi", "rmsea"),
+  rmsea_ci_level = 0.95))
 
 ## fit a more restricted model
 fit0 <- cfa(HS.model, data = HolzingerSwineford1939, orthogonal = TRUE)

@@ -27,6 +27,7 @@ lav_model_pt  <- function(
                           orthogonal_efa = FALSE,
                           std_lv = FALSE,
                           correlation = FALSE,
+                          correlation_delta_free = FALSE,
                           composites = TRUE,
                           composites_cov_free = FALSE,
                           effect_coding = "",
@@ -106,8 +107,10 @@ lav_model_pt  <- function(
       x
     })
     # any explicit (in)equality constraints? (ignoring := definitions)
+    # (":~" data-defined parameters also disable the simple-equality
+    #  shortcut, as they change the free-parameter set)
     tmp_con_nondef_flag <- (sum(sapply(tmp_con, "[[", "op")
-                            %in% c("==", "<", ">")) > 0L)
+                            %in% c("==", "<", ">", ":~")) > 0L)
     # any explicit equality constraints?
     if (tmp_con_nondef_flag) {
       ceq_simple <- FALSE
@@ -151,8 +154,21 @@ lav_model_pt  <- function(
 
   # auto=TRUE?
   auto_cov_x_explicit <- auto_cov_x # was auto.cov.x requested explicitly?
-  if (auto) { # mimic sem/cfa auto behavior
+  if (auto) { # mimic sem/cfa/growth auto behavior
     if (model_type == "sem") {
+      int_ov_free <- TRUE
+      int_lv_free <- FALSE
+      auto_fix_first <- !std_lv
+      auto_fix_single <- TRUE
+      auto_var <- TRUE
+      auto_cov_lv_x <- TRUE
+      auto_cov_y <- TRUE
+      auto_th <- TRUE
+      auto_delta <- TRUE
+      auto_efa <- TRUE
+    } else if (model_type == "cfa") {
+      # currently identical to the sem() defaults, but kept separate so
+      # that the cfa() defaults can diverge in the future
       int_ov_free <- TRUE
       int_lv_free <- FALSE
       auto_fix_first <- !std_lv
@@ -188,7 +204,7 @@ lav_model_pt  <- function(
       auto_cov_x <- FALSE
       if (auto_cov_x_explicit) {
         lav_msg_warn(gettext(
-          "auto.cov.x = TRUE has no effect if conditional.x = TRUE;
+          "auto_cov_x = TRUE has no effect if conditional_x = TRUE;
           covariances between exogenous latent variables and observed
           exogenous covariates will not be added."))
       }
@@ -384,7 +400,7 @@ lav_model_pt  <- function(
               "the variable(s) [%s] are exogenous at one level, but endogenous
               at another level. These variables will be treated as endogenous,
               and their variances/intercepts will be freely estimated.
-              To remove this warning, use fixed.x = FALSE.",
+              To remove this warning, use fixed_x = FALSE.",
               lav_msg_view(ov_names_x_block[idx], "none")))
             ov_names_x_block <- ov_names_x_block[-idx]
           }
@@ -427,7 +443,9 @@ lav_model_pt  <- function(
         int_ov_free = int_ov_free, int_lv_free = int_lv_free,
         orthogonal = orthogonal, orthogonal_y = orthogonal_y,
         orthogonal_x = orthogonal_x, orthogonal_efa = orthogonal_efa,
-        std_lv = std_lv, correlation = correlation, composites = composites,
+        std_lv = std_lv, correlation = correlation,
+        correlation_delta_free = correlation_delta_free,
+        composites = composites,
         composites_cov_free = composites_cov_free,
         conditional_x = conditional_x, fixed_x = fixed_x,
         parameterization = parameterization,
@@ -479,7 +497,9 @@ lav_model_pt  <- function(
       int_ov_free = int_ov_free, int_lv_free = int_lv_free,
       orthogonal = orthogonal, orthogonal_y = orthogonal_y,
       orthogonal_x = orthogonal_x, orthogonal_efa = orthogonal_efa,
-      std_lv = std_lv, correlation = correlation, composites = composites,
+      std_lv = std_lv, correlation = correlation,
+      correlation_delta_free = correlation_delta_free,
+      composites = composites,
       composites_cov_free = composites_cov_free,
       conditional_x = conditional_x, fixed_x = fixed_x,
       parameterization = parameterization,
@@ -518,6 +538,36 @@ lav_model_pt  <- function(
       # later, after we have processes the modifiers
     }
   } # ov_ord
+
+  # correlation structure: the (residual) variances of the standardized
+  # observed variables are not free parameters (they are derived from the
+  # unit-variance constraint); 'correlation' may be TRUE (all ov) or a
+  # character vector (a partial correlation structure)
+  cor_var_flag <- FALSE
+  cor_ov <- character(0L)
+  if (!categorical && (isTRUE(correlation) || is.character(correlation))) {
+    ov_names_all <- lav_object_vnames(tmp_list, "ov")
+    cor_ov <- if (is.character(correlation)) {
+      ov_names_all[ov_names_all %in% correlation]
+    } else {
+      ov_names_all
+    }
+    cor_var_idx <- which(tmp_list$op == "~~" &
+                         tmp_list$lhs == tmp_list$rhs &
+                         tmp_list$lhs %in% cor_ov &
+                         tmp_list$user == 1L)
+    if (length(cor_var_idx) > 0L) {
+      cor_var_flag <- TRUE
+      lav_msg_warn(gettextf("(residual) variances of observed variables
+      are ignored in a correlation structure: the total variances are fixed
+      to unity, and the residual variances are derived from this
+      constraint; please remove them from the model syntax; variables
+      involved are: %s",
+      paste(unique(tmp_list$lhs[cor_var_idx]), collapse = " ")))
+      # force them to be nonfree and set ustart to 1, later, after we
+      # have processed the modifiers
+    }
+  }
 
   # handle multilevel-specific constraints
   multilevel <- FALSE
@@ -740,6 +790,16 @@ lav_model_pt  <- function(
       tmp_list$ustart[ord_var_idx] <- rep(1,  length(ord_var_idx))
     }
   } # categorical
+
+  # correlation structure: idem (we already gave a warning)
+  if (cor_var_flag) {
+    cor_var_idx <- which(tmp_list$op == "~~" &
+                         tmp_list$lhs == tmp_list$rhs &
+                         tmp_list$lhs %in% cor_ov &
+                         tmp_list$user == 1L)
+    tmp_list$free[cor_var_idx]   <- rep(0L, length(cor_var_idx))
+    tmp_list$ustart[cor_var_idx] <- rep(1,  length(cor_var_idx))
+  }
 
 
   # warning about single label in multiple group setting?
@@ -1011,12 +1071,18 @@ lav_model_pt  <- function(
     tmp_list$label[def_idx] <- def_lhs
   }
 
+  # handle data-defined parameters (:~), if any:
+  # assign labels, flag + fix the host rows ($dv column), and append
+  # free scalar rows (op = "dp") for the new component parameters
+  tmp_list <- lav_pt_dv(tmp_list, var_table = var_table,
+                        data_names = attr(flat, "dv_data_cols"))
+
 
   # handle effect_coding related equality constraints
   if (is.logical(effect_coding) && effect_coding) {
     effect_coding <- c("loadings", "intercepts")
   } else if (!is.character(effect_coding)) {
-    lav_msg_stop(gettext("effect.coding argument must be a character string"))
+    lav_msg_stop(gettext("effect_coding argument must be a character string"))
   }
   # in ordinal models, do integer coding
   if (all_ord) effect_coding <- c(effect_coding, "thresholds")
@@ -1424,6 +1490,7 @@ lavaanify <- function(                             # nolint
                       orthogonal_efa = FALSE,
                       std_lv = FALSE,
                       correlation = FALSE,
+                      correlation_delta_free = FALSE,
                       composites = TRUE,
                       composites_cov_free = FALSE,
                       effect_coding = "",
@@ -1468,6 +1535,7 @@ lavaanify <- function(                             # nolint
               orthogonal_efa = orthogonal_efa,
               std_lv = std_lv,
               correlation = correlation,
+              correlation_delta_free = correlation_delta_free,
               composites = composites,
               composites_cov_free = composites_cov_free,
               effect_coding = effect_coding,

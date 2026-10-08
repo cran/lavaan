@@ -675,6 +675,12 @@ lav_standardize_all <- function(lavobject = NULL,
       partable$block == g)
     out[idx] <- out[idx] / ov[match(partable$lhs[idx], ov_names)]
 
+    # Delta-augmented ML correlation mode (FREE ~*~ scales): the mean
+    # parameters already live in the STANDARDIZED metric (the implied
+    # mean is Mu = Delta mu*), and VY is in the unit-diagonal P metric
+    # -- so the generic division above (by VY = 1) is a no-op and the
+    # "~1" rows are already correct: nothing extra to do here.
+
     # 4b. "~1" lv -> handled in std.lv
 
     # 4c. "|" thresholds
