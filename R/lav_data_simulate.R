@@ -71,10 +71,10 @@ lav_data_simulate <- function(model = NULL,
   if (multilevel) {
     # ------- multilevel worker -------
     # the multilevel worker does not (yet) support these (single-level)
-    # features; only warn when the user deviates from the defaults (note
-    # that the default for 'mass' is TRUE, so a user request is FALSE)
+    # features; only warn when the user deviates from the defaults (NULL
+    # for ov_var/skewness/kurtosis, FALSE for standardized/mass)
     if (!is.null(ov_var) || !is.null(skewness) || !is.null(kurtosis) ||
-        isTRUE(standardized) || isFALSE(mass)) {
+        !isFALSE(standardized) || !isFALSE(mass)) {
       lav_msg_warn(gettext(
         "arguments 'ov_var', 'skewness', 'kurtosis', 'standardized' and 'mass'
         are not supported for multilevel data and will be ignored"))
@@ -657,6 +657,8 @@ lav_data_simulate_sl <- function( # user-specified model    # nolint start
     dotdotdot$representation <- "LISREL"
     dotdotdot$composites <- composites
     dotdotdot$correlation <- TRUE # this is the trick
+    dotdotdot[["conditional.x"]] <- FALSE # joint moments (see below)
+    dotdotdot$conditional_x <- NULL
     tmp_fit <- do.call("lavaan", args = c(list(model = lav), dotdotdot))
     # set/get parameters to invoke lav_lisrel_residual_variances
     tmp_lav <- tmp_fit@ParTable
@@ -748,7 +750,17 @@ lav_data_simulate_sl <- function( # user-specified model    # nolint start
   }
 
   # fit the model without data
-  fit <- lavaan(model = lav, sample_nobs = sample_nobs, ...)
+  # note: we always need the *joint* model-implied moments (of both the
+  # endogenous and the exogenous variables), so we must switch off
+  # conditional.x; if we do not, the default is conditional.x = TRUE as soon
+  # as the model contains both ordered variables and exogenous covariates,
+  # and sigma_hat/mu_hat no longer contain the effects of the covariates
+  # (they were generated independently of all the other variables)
+  fit_args <- list(...)
+  fit_args[["conditional.x"]] <- NULL
+  fit_args$conditional_x <- NULL
+  fit <- do.call("lavaan", args = c(list(model = lav,
+    sample_nobs = sample_nobs, "conditional.x" = FALSE), fit_args))
 
   # the model-implied moments for the population
   sigma_hat <- lav_model_sigma(lavmodel = fit@Model)

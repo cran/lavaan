@@ -62,6 +62,15 @@ lav_model_est <- function(lavmodel = NULL,
     if (length(var_idx) > 0L) {
       start_1[var_idx] <- 1
     }
+    # scaling parameters (~*~; free under the Delta-augmented ML
+    # correlation structure) and composite loadings (<~) at 1: at zero,
+    # the implied covariance matrix is singular and the objective is not
+    # finite everywhere around the starting point
+    scale_idx <- which(lavpartable$free > 0L &
+      (lavpartable$op == "~*~" | lavpartable$op == "<~"))
+    if (length(scale_idx) > 0L) {
+      start_1[scale_idx] <- 1
+    }
 
     if (lavmodel@ceq.simple.only) {
       x_unpack <- start_1[lavpartable$free > 0L &
@@ -118,184 +127,42 @@ lav_model_est <- function(lavmodel = NULL,
     }
   }
 
-  # 1. parameter scaling (to handle data scaling, not parameter scaling)
-  parscale <- rep(1.0, length(x_unpack))
+  # 1. parameter scaling (new in 0.6-2, rewritten in 0.7-2)
+  #
+  # optim.parscale = "standardized": the optimizer works with the scaled
+  # (packed) parameters u = p * scale, where p is the packed parameter
+  # vector and 'scale' holds the factors that transform each free
+  # parameter to its standardized-solution metric (as if the data were
+  # standardized); see lav_model_est_parscale(). The reparameterization
+  # is applied AFTER the equality-constraint packing (below), and undone
+  # BEFORE the objective, the gradient and the constraint functions are
+  # evaluated, so the constraints are always imposed on the original
+  # parameters. (Up to 0.7-1, the free parameters were scaled BEFORE
+  # packing, which distorted all but a == b equality constraints.)
 
   # for < 0.6 compatibility
   if (is.null(lavoptions$optim.parscale)) {
     lavoptions$optim.parscale <- "none"
   }
 
-  # stopgap: the scaling layer below imposes the constraints on the SCALED
-  # parameters, which is only harmless for box bounds and simple (a == b)
-  # equality constraints; refuse to rescale in all other cases
-  # (safety net only: lav_step11_estoptim() already does this, and warns)
-  if (lavoptions$optim.parscale != "none" &&
-      !lav_con_parscale_safe(lavmodel = lavmodel,
-                             lavpartable = lavpartable)) {
-    lavoptions$optim.parscale <- "none"
-  }
-
-  if (lavoptions$optim.parscale == "none") {
-    # do nothing, but still set SCALE, as before
-
-
-    # 0.6-17:
-    # only temporarily: 'keep' this mistake, and change it later:
-    # (note the "standarized")
-    # we only do this to avoid breaking a test in semlbci
-    # } else if(lavoptions$optim.parscale %in% c("stand", "st", "standardize",
-    #                                           "standarized", "stand.all")) {
-
-    # this is what it should be:
-  } else if (lavoptions$optim.parscale %in% c(
-    "stand", "st", "standardize",
-    "standardized", "stand.all"
-  )) {
-    # rescale parameters as if the data was standardized
-    # new in 0.6-2
-    #
-    # FIXME: this works well, as long as the variances of the
-    #        latent variables (which we do not know) are more or less
-    #        equal to 1.0 (eg std.lv = TRUE)
-    #
-    #        Once we have better estimates of those variances, we could
-    #        use them to set the scale
-    #
-
-    if (lavdata@nlevels > 1L) {
-      if (length(lavh1) > 0L) {
-        ov_var <- lapply(lavh1$implied$cov, diag)
-      } else {
-        ov_var <- lapply(
-          do.call(c, lapply(lavdata@Lp, "[[", "ov.idx")),
-          function(x) rep(1, length(x))
-        )
-      }
-    } else {
-      if (lavoptions$conditional.x) {
-        ov_var <- lavsamplestats@res.var
-      } else {
-        ov_var <- lavsamplestats@var
-      }
+  # scaling factors in the metric of the free parameters
+  parscale <- rep(1.0, length(x_unpack))
+  if (lavoptions$optim.parscale != "none") {
+    parscale <- lav_model_est_parscale(
+      lavmodel = lavmodel, lavpartable = lavpartable,
+      lavsamplestats = lavsamplestats, lavdata = lavdata,
+      lavh1 = lavh1, lavoptions = lavoptions
+    )
+    if (length(parscale) != length(x_unpack)) {
+      parscale <- rep(1.0, length(x_unpack))
     }
 
-    if (lavoptions$std.lv) {
-      parscale <- lav_standardize_all(
-        lavobject = NULL,
-        est = rep(1, length(lavpartable$lhs)),
-        est_std = rep(1, length(lavpartable$lhs)),
-        cov_std = FALSE, ov_var = ov_var,
-        lavmodel = lavmodel, lavpartable = lavpartable,
-        cov_x = lavsamplestats@cov.x
-      )
-    } else {
-      # needs good estimates for lv variances! under the marker
-      # (fixed-1 loading) convention, a latent variable inherits the
-      # SCALE of its marker indicator, so the marker's observed
-      # variance is the right order of magnitude (an upper bound);
-      # higher-order factors follow their marker chain; lv's without a
-      # marker fall back to 1.0 (the old guess -- which used to be
-      # applied to ALL lv's, making the scaling factors useless
-      # whenever the marker variables were far from unit variance)
-      lv_var <- vector("list", lavmodel@ngroups)
-      group_values <- lav_pt_group_values(lavpartable)
-      for (g in seq_len(lavmodel@ngroups)) {
-        mm_in_group <- 1:lavmodel@nmat[g] + cumsum(c(0, lavmodel@nmat))[g]
-        mlist <- lavmodel@GLIST[mm_in_group]
-        mm_lambda <- mlist$lambda
-        n_lv <- ncol(mm_lambda)
-        lv_var[[g]] <- rep(1.0, n_lv)
-        lv_names_g <- lav_pt_vnames(lavpartable, "lv",
-                                    group = group_values[g])
-        lv_names_g <- unique(unlist(lv_names_g))
-        ov_names_g <- lav_pt_vnames(lavpartable, "ov",
-                                    group = group_values[g])
-        ov_names_g <- unique(unlist(ov_names_g))
-        if (length(lv_names_g) > 0L && n_lv > 0L) {
-          s2 <- setNames(rep(NA_real_, length(lv_names_g)), lv_names_g)
-          # a few passes to resolve higher-order marker chains
-          for (rep_i in 1:4) {
-            for (l in lv_names_g) {
-              if (!is.na(s2[[l]])) next
-              m_idx <- which(lavpartable$op == "=~" &
-                lavpartable$lhs == l &
-                lavpartable$group == group_values[g] &
-                lavpartable$free == 0L &
-                !is.na(lavpartable$ustart) &
-                lavpartable$ustart != 0)
-              if (length(m_idx) == 0L) next
-              mk <- lavpartable$rhs[m_idx[1]]
-              if (mk %in% ov_names_g) {
-                pos <- match(mk, ov_names_g)
-                if (!is.na(pos) && pos <= length(ov_var[[g]])) {
-                  s2[[l]] <- ov_var[[g]][pos]
-                }
-              } else if (mk %in% lv_names_g && !is.na(s2[[mk]])) {
-                s2[[l]] <- s2[[mk]]
-              }
-            }
-            if (!anyNA(s2)) break
-          }
-          s2[is.na(s2)] <- 1.0
-          pos <- match(lv_names_g, colnames(mm_lambda))
-          ok_pos <- which(!is.na(pos))
-          if (length(ok_pos) > 0L) {
-            lv_var[[g]][pos[ok_pos]] <- s2[ok_pos]
-          }
-        }
-      }
-
-      parscale <- lav_standardize_all(
-        lavobject = NULL,
-        est = rep(1, length(lavpartable$lhs)),
-        # est.std = rep(1, length(lavpartable$lhs)),
-        # here, we use whatever the starting values are
-        # for the latent variances...
-        cov_std = FALSE, ov_var = ov_var,
-        lv_var = lv_var,
-        lavmodel = lavmodel, lavpartable = lavpartable,
-        cov_x = lavsamplestats@cov.x
-      )
-    }
-
-    # note: up to 0.7-1, the variance rows took the square root of
-    # their standardization factor -- an empirical damping for the
-    # (then) crude lv-variance guess of 1.0; with the marker-based lv
-    # scales above, the full factor is the correct one (the z-metric
-    # variance then has the same order of magnitude as a standardized
-    # variance), so the sqrt tweak is gone
-
-    if (lavmodel@ceq.simple.only) {
-      parscale <- parscale[lavpartable$free > 0 &
-        !duplicated(lavpartable$free)]
-    } else {
-      parscale <- parscale[lavpartable$free > 0]
-    }
-  }
-  # parscale should obey the equality constraints
-  if (lavmodel@eq.constraints && lavoptions$optim.parscale != "none") {
-    # pack
-    p_pack <- as.numeric((parscale - lavmodel@eq.constraints.k0) %*%
-      lavmodel@eq.constraints.K)
-    # unpack
-    parscale <- as.numeric(lavmodel@eq.constraints.K %*% p_pack) +
-      lavmodel@eq.constraints.k0
-  }
-  if (debug) {
-    cat("parscale = ", parscale, "\n")
-  }
-  z_unpack <- x_unpack * parscale
-
-  # scale-aware repair of degenerate variance starts (only when
-  # parameter scaling is active): some starting values are absolute
-  # raw-metric constants (e.g., the 0.05 default for latent variances);
-  # transported into the z metric they can collapse to ~0, which puts
-  # the start on the boundary of the positive-definite region and can
-  # derail the optimizer. give those a sane z-metric start (0.05, the
-  # standardized-world default).
-  if (lavoptions$optim.parscale != "none" &&
-      length(z_unpack) == length(parscale)) {
+    # repair degenerate variance starts: some starting values are
+    # raw-metric constants (e.g., the 0.05 default for latent variances);
+    # when the marker has a large variance, such a start is (almost) zero
+    # in the standardized metric, which puts the start on the boundary of
+    # the positive-definite region and can derail the optimizer; give
+    # those the standardized-world default start (0.05) instead
     if (lavmodel@ceq.simple.only) {
       keep <- lavpartable$free > 0L & !duplicated(lavpartable$free)
     } else {
@@ -303,34 +170,60 @@ lav_model_est <- function(lavmodel = NULL,
     }
     is_var <- (lavpartable$op == "~~" &
       lavpartable$lhs == lavpartable$rhs)[keep]
-    small_idx <- which(is_var & abs(z_unpack) < 0.01)
+    small_idx <- which(is_var & abs(x_unpack * parscale) < 0.01)
+    small_idx <- setdiff(small_idx, h1_sat_idx)
     if (length(small_idx) > 0L) {
-      z_unpack[small_idx] <- 0.05
+      x_unpack[small_idx] <- 0.05 / parscale[small_idx]
     }
+  }
+  if (debug) {
+    cat("parscale = ", parscale, "\n")
+  }
+
+  # 1b. pd_lv = TRUE (new in 0.7-3): the optimizer works with the elements
+  # of the Cholesky factor of (the blocks of) PSI, instead of the free
+  # elements of PSI itself; see lav_model_pd.R. This is the innermost
+  # transformation: it is undone right before the objective, the gradient
+  # and the constraint functions are evaluated. From here on, x_unpack is
+  # in the 'Cholesky' metric.
+  pd <- NULL
+  if (lav_model_pd_on(lavoptions) &&
+      (is.null(lavoptions$optim.method) ||
+       toupper(lavoptions$optim.method) != "NONE")) {
+    pd <- lav_model_pd_setup(lavmodel = lavmodel, lavpartable = lavpartable,
+                             lavoptions = lavoptions)
+  }
+  pd_flag <- !is.null(pd)
+  pd_glist <- NULL
+  if (pd_flag) {
+    x_unpack <- lav_model_pd_to_cholesky(x_unpack, pd = pd)
+    # the starting values of the (co)variances of the latent variables
+    # may have changed (if they were not positive definite)
+    pd_glist <- lav_model_x2glist(lavmodel,
+      x = lav_model_pd_to_model(x_unpack, pd = pd))
+    parscale_model <- parscale
+    parscale <- lav_model_pd_parscale(parscale, pd = pd)
   }
 
   # 2. pack (apply equality constraints)
   if (lavmodel@eq.constraints && ncol(lavmodel@eq.constraints.K) > 0L) {
-    z_pack <- as.numeric((z_unpack - lavmodel@eq.constraints.k0) %*%
+    x_pack <- as.numeric((x_unpack - lavmodel@eq.constraints.k0) %*%
       lavmodel@eq.constraints.K)
   } else {
-    z_pack <- z_unpack
+    x_pack <- x_unpack
   }
 
-  # 3. transform (already constrained) variances to standard deviations?
-  # TODO
-  # if(lavoptions$optim.var.transform == "sqrt" &&
-  #       length(lavmodel@x.free.var.idx) > 0L) {
-  #    # transforming variances using atan (or another sigmoid function?)
-  #    # FIXME: better approach?
-  #    #start.x[lavmodel@x.free.var.idx] <-
-  #    #    atan(start.x[lavmodel@x.free.var.idx])
-  #    start.x[lavmodel@x.free.var.idx] <-
-  #        sqrt(start.x[lavmodel@x.free.var.idx]) # assuming positive var
-  # }
+  # 3. scale (in the packed metric)
+  scale <- lav_model_est_parscale_pack(
+    parscale = parscale, lavmodel = lavmodel
+  )
+  if (length(scale) != length(x_pack)) {
+    scale <- rep(1.0, length(x_pack))
+  }
+  scaling <- any(scale != 1.0)
 
   # final starting values for optimizer
-  start_x <- z_pack
+  start_x <- x_pack * scale
   if (debug) {
     cat("start.x = ", start_x, "\n")
   }
@@ -376,19 +269,15 @@ lav_model_est <- function(lavmodel = NULL,
     }
   }
 
-  # parameter scaling: the optimizer iterates in the z = x * parscale
-  # metric, so the box constraints must be transformed as well (up to
-  # 0.7-1 they were applied to the z values as if they were raw
-  # values, silently distorting any bounds when optim.parscale was
-  # active)
-  if (lavoptions$optim.parscale != "none" &&
-      length(parscale) > 0L && all(is.finite(parscale)) &&
-      all(parscale > 0)) {
-    if (length(lower) %in% c(1L, length(parscale))) {
-      lower <- lower * parscale
+  # the optimizer iterates in the u = p * scale metric, so the box
+  # constraints must be transformed as well (scale > 0, so the bounds
+  # keep their orientation)
+  if (scaling) {
+    if (length(lower) %in% c(1L, length(scale))) {
+      lower <- lower * scale
     }
-    if (length(upper) %in% c(1L, length(parscale))) {
-      upper <- upper * parscale
+    if (length(upper) %in% c(1L, length(scale))) {
+      upper <- upper * scale
     }
   }
 
@@ -405,6 +294,17 @@ lav_model_est <- function(lavmodel = NULL,
     upper[bad_idx] <- +Inf
   }
 
+  # pd_lv = TRUE: the bounds of the (co)variances of the latent variables
+  # do not apply to the elements of the Cholesky factor
+  if (pd_flag) {
+    if (length(lower) == length(start_x)) {
+      lower[pd$x_idx] <- -Inf
+    }
+    if (length(upper) == length(start_x)) {
+      upper[pd$x_idx] <- +Inf
+    }
+  }
+
   # new in 0.7-1: fix the parameters of saturated blocks at their h1
   # values during optimization, by forcing lower == upper == start
   if (length(h1_sat_idx) > 0L) {
@@ -412,6 +312,10 @@ lav_model_est <- function(lavmodel = NULL,
     upper <- rep(upper, length.out = length(start_x))
     lower[h1_sat_idx] <- upper[h1_sat_idx] <- start_x[h1_sat_idx]
   }
+
+  # a non-finite objective value (eg a non-positive-definite Sigma) is
+  # replaced by this large finite value (see the L-BFGS-B branch below)
+  fx_cap <- 1e20
 
   # function to be minimized
   objective_function <- function(x, verbose = FALSE, inf_to_max = FALSE,
@@ -426,14 +330,19 @@ lav_model_est <- function(lavmodel = NULL,
     #    x[lavmodel@x.free.var.idx] <- x.var.sign * (x.var * x.var) # square!
     # }
 
+    # 3. unscale
+    x <- x / scale
+
     # 2. unpack
     if (lavmodel@eq.constraints) {
       x <- as.numeric(lavmodel@eq.constraints.K %*% x) +
         lavmodel@eq.constraints.k0
     }
 
-    # 1. unscale
-    x <- x / parscale
+    # 1b. pd_lv: Cholesky metric -> original metric
+    if (pd_flag) {
+      x <- lav_model_pd_to_model(x, pd = pd)
+    }
 
     # update GLIST (change `state') and make a COPY!
     glist <- lav_model_x2glist(lavmodel, x = x)
@@ -476,15 +385,18 @@ lav_model_est <- function(lavmodel = NULL,
     # if(infToMax && is.infinite(fx)) fx <- 1e20
     if (!is.finite(fx)) {
       fx_group <- attr(fx, "fx.group")
-      fx <- 1e20
+      fx <- fx_cap
       attr(fx, "fx.group") <- fx_group # only for lav_model_fit()
     }
 
     fx
   }
 
+  # model_metric = TRUE (pd_lv only): skip the chain rule of the Cholesky
+  # reparameterization, and return the gradient with respect to the
+  # original parameters
   gradient_function <- function(x, verbose = FALSE, inf_to_max = FALSE,
-                                debug = FALSE) {
+                                debug = FALSE, model_metric = FALSE) {
     # transform variances back
     # if(lavoptions$optim.var.transform == "sqrt" &&
     #   length(lavmodel@x.free.var.idx) > 0L) {
@@ -494,14 +406,20 @@ lav_model_est <- function(lavmodel = NULL,
     #    x[lavmodel@x.free.var.idx] <- x.var.sign * (x.var * x.var) # square!
     # }
 
+    # 3. unscale
+    x <- x / scale
+
     # 2. unpack
     if (lavmodel@eq.constraints) {
       x <- as.numeric(lavmodel@eq.constraints.K %*% x) +
         lavmodel@eq.constraints.k0
     }
 
-    # 1. unscale
-    x <- x / parscale
+    # 1b. pd_lv: Cholesky metric -> original metric
+    if (pd_flag) {
+      x_pd <- x
+      x <- lav_model_pd_to_model(x_pd, pd = pd)
+    }
 
     # update GLIST (change `state') and make a COPY!
     glist <- lav_model_x2glist(lavmodel, x = x)
@@ -523,13 +441,18 @@ lav_model_est <- function(lavmodel = NULL,
       cat("\n")
     }
 
-    # 1. scale (note: divide, not multiply!)
-    dx <- dx / parscale
+    # 1b. pd_lv: chain rule (original metric -> Cholesky metric)
+    if (pd_flag && !model_metric) {
+      dx <- lav_model_pd_gradient(dx, x_pd = x_pd, pd = pd)
+    }
 
     # 2. pack
     if (lavmodel@eq.constraints) {
       dx <- as.numeric(dx %*% lavmodel@eq.constraints.K)
     }
+
+    # 3. scale (note: divide, not multiply!)
+    dx <- dx / scale
 
     # 3. transform variances back
     # if(lavoptions$optim.var.transform == "sqrt" &&
@@ -611,7 +534,7 @@ lav_model_est <- function(lavmodel = NULL,
   # check if the initial values produce a positive definite Sigma
   # to begin with -- but only for estimator="ML"
   if (estimator %in% c("ML", "FML", "MML")) {
-    sigma_hat <- lav_model_sigma(lavmodel, extra = TRUE)
+    sigma_hat <- lav_model_sigma(lavmodel, glist = pd_glist, extra = TRUE)
     for (g in 1:ngroups) {
       if (!attr(sigma_hat[[g]], "po")) {
         group_txt <-
@@ -635,10 +558,8 @@ lav_model_est <- function(lavmodel = NULL,
   }
 
 
-  # parameter scaling
-  # FIXME: what is the best way to set the scale??
-  # current strategy: if startx > 1.0, we rescale by using
-  # 1/startx
+  # nlminb's own scale heuristic (unchanged since 0.5): parameters that
+  # start above 1 (in absolute value) are scaled by 1/|start|
   scale_1 <- rep(1.0, length(start_x))
   idx <- which(abs(start_x) > 1.0)
   if (length(idx) > 0L) {
@@ -649,19 +570,8 @@ lav_model_est <- function(lavmodel = NULL,
   }
 
 
-  # first try: check if starting values return a finite value
+  # evaluate the objective at the starting values (verbose/debug output)
   fx <- objective_function(start_x, verbose = verbose, debug = debug)
-  if (!is.finite(fx)) {
-    # emergency change of start.x
-    if (length(h1_sat_idx) > 0L) {
-      # do not touch the (fixed) h1 values of saturated blocks
-      start_x[-h1_sat_idx] <- start_x[-h1_sat_idx] / 10
-    } else {
-      start_x <- start_x / 10
-    }
-  }
-
-
 
   # first some nelder mead steps? (default = FALSE)
   init_nelder_mead <- lavoptions$optim.init_nelder_mead
@@ -861,9 +771,12 @@ lav_model_est <- function(lavmodel = NULL,
     # (but WLS works!)
     # - BB.ML works too
 
+    # note: optim()'s parscale is the typical SIZE of a parameter
+    # (optimization is performed on par/parscale), the inverse of
+    # nlminb's scale (up to 0.7-1, scale_1 itself was passed here)
     control_bfgs <- list(
       trace = 0L, fnscale = 1,
-      parscale = scale_1, ## or not?
+      parscale = 1 / scale_1,
       ndeps = 1e-3,
       maxit = 10000,
       abstol = 1e-20,
@@ -904,11 +817,17 @@ lav_model_est <- function(lavmodel = NULL,
       converged <- FALSE
     }
   } else if (optimizer == "L.BFGS.B") {
-    # warning, does not cope with Inf values!!
+    # L-BFGS-B's line search interpolates on the objective values; the
+    # 1e20 stand-in for a non-finite value then collapses the step to
+    # zero, after which the relative-reduction test declares (false)
+    # convergence after a handful of evaluations. A large but moderate
+    # stand-in keeps the backtracking sane (PoliticalDemocracy: converges
+    # in ~200 evaluations instead of stopping after 5).
+    fx_cap <- 1e10
 
     control_lbfgsb <- list(
       trace = 0L, fnscale = 1,
-      parscale = scale_1, ## or not?
+      parscale = 1 / scale_1, # see BFGS above
       ndeps = 1e-3,
       maxit = 10000,
       REPORT = 1L,
@@ -925,7 +844,11 @@ lav_model_est <- function(lavmodel = NULL,
     optim_out <- optim(
       par = start_x,
       fn = objective_function,
-      gr = gradient,
+      # the line search also asks for the gradient at trial points where
+      # the objective was not finite (nlminb never does); the 'not
+      # positive definite' warnings raised there are not informative
+      gr = if (is.null(gradient)) NULL else
+        function(x, ...) suppressWarnings(gradient(x, ...)),
       method = "L-BFGS-B",
       lower = lower,
       upper = upper,
@@ -979,6 +902,44 @@ lav_model_est <- function(lavmodel = NULL,
     if (!is.null(body(lavmodel@cin.jacobian))) cin_jac <- lavmodel@cin.jacobian
     if (!is.null(body(lavmodel@ceq.function))) ceq <- lavmodel@ceq.function
     if (!is.null(body(lavmodel@ceq.jacobian))) ceq_jac <- lavmodel@ceq.jacobian
+    # parameter scaling: the constraint functions (and their jacobians)
+    # are defined for the original parameters (there is no
+    # equality-constraint packing in this branch), while the optimizer
+    # works with u = x * scale
+    # pd_lv: the constraint functions also need the original parameters;
+    # because the reparameterized parameters are not involved in any
+    # constraint, the jacobians of the constraints are not affected
+    if (scaling || pd_flag) {
+      con_x <- function(x) {
+        x <- x / scale
+        if (pd_flag) {
+          x <- lav_model_pd_to_model(x, pd = pd)
+        }
+        x
+      }
+      scale_con <- function(fun) {
+        if (is.null(fun)) {
+          return(NULL)
+        }
+        function(x, ...) fun(con_x(x), ...)
+      }
+      scale_con_jac <- function(fun) {
+        if (is.null(fun)) {
+          return(NULL)
+        }
+        function(x, ...) {
+          jac <- fun(con_x(x), ...)
+          if (!is.matrix(jac)) {
+            jac <- matrix(jac, ncol = length(scale))
+          }
+          sweep(jac, 2L, scale, "/")
+        }
+      }
+      cin <- scale_con(cin)
+      ceq <- scale_con(ceq)
+      cin_jac <- scale_con_jac(cin_jac)
+      ceq_jac <- scale_con_jac(ceq_jac)
+    }
     trace <- FALSE
     if (verbose) trace <- TRUE
     optim_out <- nlminb_constr(
@@ -1012,6 +973,12 @@ lav_model_est <- function(lavmodel = NULL,
     } else {
       converged <- FALSE
     }
+    # the jacobian of the constraints back in the original metric
+    if (scaling && is.matrix(optim_out$con.jac)) {
+      jac_attr <- attributes(optim_out$con.jac)
+      optim_out$con.jac <- sweep(optim_out$con.jac, 2L, scale, "*")
+      attributes(optim_out$con.jac) <- jac_attr
+    }
   } else if (optimizer == "NONE") {
     x <- start_x
     iterations <- 0L
@@ -1030,6 +997,7 @@ lav_model_est <- function(lavmodel = NULL,
       # needed for df!
 
       optim_out <- list()
+      x_con <- start_x / scale # (pd_flag is always FALSE here)
       if (is.null(body(lavmodel@ceq.function))) {
         ceq <- function(x, ...) {
           numeric(0)
@@ -1044,15 +1012,15 @@ lav_model_est <- function(lavmodel = NULL,
       } else {
         cin <- lavmodel@cin.function
       }
-      ceq0 <- ceq(start_x)
-      cin0 <- cin(start_x)
+      ceq0 <- ceq(x_con)
+      cin0 <- cin(x_con)
       con0 <- c(ceq0, cin0)
       jac <- rbind(
-        numDeriv::jacobian(ceq, x = start_x),
-        numDeriv::jacobian(cin, x = start_x)
+        numDeriv::jacobian(ceq, x = x_con),
+        numDeriv::jacobian(cin, x = x_con)
       )
-      nceq <- length(ceq(start_x))
-      ncin <- length(cin(start_x))
+      nceq <- length(ceq(x_con))
+      ncin <- length(cin(x_con))
       ncon <- nceq + ncin
       ceq_idx <- cin_idx <- integer(0)
       if (nceq > 0L) ceq_idx <- 1:nceq
@@ -1096,21 +1064,29 @@ lav_model_est <- function(lavmodel = NULL,
       # and cin.JAC operate on the full (unco) space -- unpack BOTH
       # (evaluating cin.function on the packed x returned garbage
       # constraint values, silently corrupting the old classification)
-      dx <- gradient(x)
+      # back to the packed metric (the optimizer works with u = p * scale)
+      dx <- gradient(x) * scale
+      x_p <- x / scale
+      if (pd_flag) {
+        # pd_lv: cin.function and cin.JAC need the original parameters
+        # (and the gradient with respect to these parameters)
+        dx <- gradient_function(x, model_metric = TRUE) * scale
+        x_p <- lav_model_pd_to_model(x_p, pd = pd)
+      }
       if (lavmodel@ceq.simple.only) {
         unpack_idx <- lavpartable$free[lavpartable$free > 0]
-        x_unpack <- x[unpack_idx]
+        x_unpack <- x_p[unpack_idx]
         dx_unpack <- dx[unpack_idx]
       } else if (lavmodel@eq.constraints) {
         # unreachable via the standard pipeline: eq.constraints is a
         # packing flag that is only TRUE when equality constraints are the
         # ONLY constraints, which contradicts cin.simple.only; kept as a
         # safety net
-        x_unpack <- as.numeric(lavmodel@eq.constraints.K %*% x) +
+        x_unpack <- as.numeric(lavmodel@eq.constraints.K %*% x_p) +
           lavmodel@eq.constraints.k0
         dx_unpack <- as.numeric(lavmodel@eq.constraints.K %*% dx)
       } else {
-        x_unpack <- x
+        x_unpack <- x_p
         dx_unpack <- dx
       }
       con0 <- lavmodel@cin.function(x_unpack)
@@ -1162,6 +1138,15 @@ lav_model_est <- function(lavmodel = NULL,
 
   fx <- objective_function(x) # to get "fx.group" attribute
 
+  # the optimizer may report convergence on the flat, capped surface where
+  # the objective is not finite (e.g., starting values that imply a
+  # singular covariance matrix: every trial point returns fx_cap, so the
+  # relative change is zero); that is not a solution
+  fx_capped <- !is.finite(fx) || fx >= fx_cap
+  if (converged && fx_capped) {
+    converged <- FALSE
+  }
+
   # check convergence
   warn_txt <- ""
   if (converged) {
@@ -1202,11 +1187,10 @@ lav_model_est <- function(lavmodel = NULL,
         # avoid false alarm
         if (length(non_zero) > 0L) {
           converged <- FALSE
-          warn_txt <- paste("the optimizer (", optimizer, ") ",
-            "claimed the model converged,\n",
+          warn_txt <- paste("the optimizer claimed the model converged,\n",
             "       but not all elements of the gradient are (near) zero;\n",
-            "       the optimizer may not have found a local solution\n",
-            "       use check.gradient = FALSE to skip this check.",
+            "       the optimizer may not have found a local solution;\n",
+            "       use check_gradient = FALSE to skip this check.",
             sep = ""
           )
         }
@@ -1229,14 +1213,20 @@ lav_model_est <- function(lavmodel = NULL,
   #    x[lavmodel@x.free.var.idx] <- x.var.sign * (x.var * x.var) # square!
   # }
 
+  # 3. unscale
+  x <- x / scale
+
   # 2. unpack
   if (lavmodel@eq.constraints) {
     x <- as.numeric(lavmodel@eq.constraints.K %*% x) +
       lavmodel@eq.constraints.k0
   }
 
-  # 1. unscale
-  x <- x / parscale
+  # 1b. pd_lv: Cholesky metric -> original metric
+  if (pd_flag) {
+    x <- lav_model_pd_to_model(x, pd = pd)
+    parscale <- parscale_model
+  }
 
   # runaway solution? (residual variance far more negative than the
   # observed variance: a drift towards an infimum at infinity, not a
@@ -1249,7 +1239,7 @@ lav_model_est <- function(lavmodel = NULL,
     )
     if (!is.null(runaway)) {
       warn_txt <- paste0(
-        gettextf("the optimizer (%s) claimed the model converged,\n", optimizer),
+        gettext("the optimizer claimed the model converged,\n"),
         gettext("       but the solution seems to have run away:\n"),
         paste0("       ", gettextf(
           "the estimated residual variance of %1$s is %2$s, while its observed variance is only %3$s",
@@ -1268,8 +1258,10 @@ lav_model_est <- function(lavmodel = NULL,
   attr(x, "iterations") <- iterations
   attr(x, "control") <- control
   attr(x, "fx") <- fx
+  attr(x, "fx_capped") <- fx_capped # fx is the stand-in for a non-finite value
   attr(x, "dx") <- dx
   attr(x, "parscale") <- parscale
+  attr(x, "parscale_packed") <- scale
   if (!is.null(optim_out$con.jac)) attr(x, "con.jac") <- optim_out$con.jac
   if (!is.null(optim_out$lambda)) attr(x, "con.lambda") <- optim_out$lambda
   if (lavoptions$optim.partrace) {
@@ -1315,6 +1307,13 @@ lav_model_est_h1_saturated <- function(lavmodel = NULL,
     return(empty)
   }
 
+  # random slopes, or lagged covariates in long panel data: the likelihood
+  # is conditional on the within-only covariates, and the (joint) h1
+  # estimates of a saturated block are not its conditional ML estimates
+  if (lav_model_rs_flag(lavmodel)) {
+    return(empty)
+  }
+
   nlevels <- lavdata@nlevels
   ngroups <- lavdata@ngroups
 
@@ -1330,7 +1329,42 @@ lav_model_est_h1_saturated <- function(lavmodel = NULL,
   x_idx <- integer(0L)
   value <- numeric(0L)
 
+  # the h1 estimates put the (total) means of the variables that are
+  # shared by both levels in the between block, while their within-level
+  # means are zero; this is only what the model implies if the
+  # within-level model-implied means of these shared variables are
+  # (structurally) zero. They are not if, for example, a shared variable
+  # is regressed on a within-level covariate with a nonzero mean: the
+  # model-implied between-level mean (intercept) then equals the total
+  # mean minus the within-level mean, and pinning it at its h1 value would
+  # bias both the intercept and the slope. In that case, we do not pin
+  # the between-level means of the shared variables
+  implied_start <- delta_start <- NULL
+  if (lavmodel@meanstructure && nlevels > 1L) {
+    implied_start <- try(lav_model_implied(lavmodel), silent = TRUE)
+    delta_start <- try(lav_model_delta(lavmodel, fold_means = FALSE),
+                       silent = TRUE)
+    if (inherits(implied_start, "try-error") ||
+        inherits(delta_start, "try-error")) {
+      return(empty)
+    }
+  }
+  shared_mean_free <- function(g) {
+    ovn_w <- lavdata@ov.names.l[[g]][[1L]]
+    shared <- ovn_w[ovn_w %in% unlist(lavdata@ov.names.l[[g]][-1L])]
+    if (length(shared) == 0L || is.null(implied_start)) {
+      return(character(0L))
+    }
+    w_idx <- match(shared, ovn_w)
+    mu_w <- drop(implied_start$mean[[(g - 1L) * nlevels + 1L]])
+    # the first rows of Delta are the within-level means
+    d_w <- delta_start[[g]][w_idx, , drop = FALSE]
+    nonzero <- abs(mu_w[w_idx]) > 1e-10 | rowSums(abs(d_w) > 0) > 0L
+    shared[nonzero]
+  }
+
   for (g in seq_len(ngroups)) {
+    no_pin_mean <- shared_mean_free(g)
     for (l in seq_len(nlevels)) {
       b <- (g - 1L) * nlevels + l
       ovn <- lavdata@ov.names.l[[g]][[l]]
@@ -1404,6 +1438,12 @@ lav_model_est_h1_saturated <- function(lavmodel = NULL,
 
       # this block is saturated: collect positions + h1 values
       b_free <- which(free > 0L)
+      if (l > 1L && length(no_pin_mean) > 0L) {
+        # do not pin the between-level means of the shared variables if
+        # their within-level means are not (structurally) zero
+        b_free <- b_free[!(op[b_free] == "~1" &
+                           lhs[b_free] %in% no_pin_mean)]
+      }
       b_value <- numeric(length(b_free))
       for (i in seq_along(b_free)) {
         r <- b_free[i]

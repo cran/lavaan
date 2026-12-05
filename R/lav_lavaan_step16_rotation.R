@@ -1,3 +1,30 @@
+# free scale split of the agreement rotation (mg_agreement_scales =
+# "free"): the efa factor variances (fixed to one in the unrotated model)
+# are parameters of the rotated model, like the efa factor means under the
+# alignment of the intercepts; mark them as user = 7 (all groups, or all
+# but the reference group under the "reference" identification), so that
+# they are freed along with the other rotated parameters (and covered by
+# the bootstrap)
+lav_step16_mark_efa_variances <- function(lavpartable = NULL,
+                                          lavoptions = NULL,
+                                          lavdata = NULL,
+                                          ref_efa = 1L) {
+  ropts <- lavoptions$rotation.args
+  if (lavdata@ngroups > 1L && isTRUE(ropts$mg_agreement) &&
+      !("loadings" %in% lavoptions$group.equal) &&
+      identical(ropts$mg_agreement_scales, "free")) {
+    lv_efa <- lav_pt_vnames(lavpartable, type = "lv.efa")
+    v_idx <- which(lavpartable$op == "~~" &
+      lavpartable$lhs == lavpartable$rhs & lavpartable$lhs %in% lv_efa &
+      lavpartable$free == 0L & lavpartable$user == 0L)
+    if (identical(ropts$mg_agreement_identification, "reference")) {
+      v_idx <- v_idx[lavpartable$group[v_idx] != ref_efa]
+    }
+    lavpartable$user[v_idx] <- 7L
+  }
+  lavpartable
+}
+
 lav_step16_rotation <- function(lavoptions = NULL,
                                        lavmodel = NULL,
                                        lavpartable = NULL,
@@ -29,8 +56,29 @@ lav_step16_rotation <- function(lavoptions = NULL,
   # bootstrap results for the rotated solution (filled in below if
   # se = "bootstrap"); NULL means 'use whatever step 13 produced'
   lavboot <- NULL
+  # rotation information (per block, per efa set) for lavInspect()
+  lavrotation <- NULL
 
-  if (lavmodel@nefa > 0L &&
+  align_flag <- !is.null(lavoptions$alignment) &&
+    lavoptions$alignment != "none" && lavdata@ngroups > 1L
+  # the reference groups (a number, a label, or "auto" for the alignment
+  # option) as group numbers
+  ref_efa <- 1L
+  ref_cfa <- 1L
+  if (lavdata@ngroups > 1L) {
+    ref_efa <- lav_align_reference_group(
+      lavoptions$rotation.args$mg_agreement_reference_group,
+      ngroups = lavdata@ngroups, group_label = lavdata@group.label)
+    lavoptions$rotation.args$mg_agreement_reference_group <- ref_efa
+    if (align_flag) {
+      ref_cfa <- lav_align_reference_group(
+        lavoptions$alignment.args$reference_group,
+        ngroups = lavdata@ngroups, group_label = lavdata@group.label,
+        allow_auto = TRUE)
+      lavoptions$alignment.args$reference_group <- ref_cfa
+    }
+  }
+  if (lavmodel@nefa > 0L && !align_flag &&
     (lavoptions$rotation != "none")) {
     # store unrotated solution in partable
     lavpartable$est.unrotated <- lavpartable$est
@@ -50,13 +98,33 @@ lav_step16_rotation <- function(lavoptions = NULL,
     lavpartable_unrotated <- lavpartable
     efa_out <- lav_model_efa_rotate(
       lavmodel = lavmodel,
-      lavoptions = lavoptions
+      lavoptions = lavoptions,
+      nobs = lavsamplestats@nobs
     )
 
     # adapt partable:
     # - change 'free' column to reflect that user = 7/77 parameters are free
     # - save unrotated free column in free.unrotated
     lavpartable$free.unrotated <- lavpartable$free
+    # intercept alignment: the aligned factor means of the efa factors
+    # (fixed to zero in the unrotated model) are parameters of the rotated
+    # model, like the efa factor (co)variances; mark them as user = 7
+    # (all groups for "free", all but the first group for "fixed")
+    mg_int <- lavoptions$rotation.args$mg_agreement_intercepts
+    if (lavdata@ngroups > 1L && isTRUE(lavoptions$rotation.args$mg_agreement) &&
+        !("loadings" %in% lavoptions$group.equal) &&
+        !is.null(mg_int) && mg_int != "none") {
+      lv_efa <- lav_pt_vnames(lavpartable, type = "lv.efa")
+      int_idx <- which(lavpartable$op == "~1" &
+        lavpartable$lhs %in% lv_efa & lavpartable$free == 0L &
+        lavpartable$user == 0L)
+      if (mg_int == "fixed") {
+        int_idx <- int_idx[lavpartable$group[int_idx] != ref_efa]
+      }
+      lavpartable$user[int_idx] <- 7L
+    }
+    lavpartable <- lav_step16_mark_efa_variances(lavpartable, lavoptions,
+                                                 lavdata, ref_efa)
     user7_idx <- which((lavpartable$user == 7L | lavpartable$user == 77L) &
       lavpartable$free == 0L)
     lavpartable$free[user7_idx] <- 1L
@@ -81,6 +149,7 @@ lav_step16_rotation <- function(lavoptions = NULL,
     lavmodel@H <- efa_out$H
     lavmodel@lv.order <- efa_out$lv.order
     lavmodel@GLIST <- efa_out$GLIST
+    lavrotation <- efa_out$rotation
 
     # add con.jac information (if any)
     lavmodel@con.lambda <- lavmodel_unrot@con.lambda
@@ -140,7 +209,11 @@ lav_step16_rotation <- function(lavoptions = NULL,
       efa_ref <- list(
         ref_lambda = ref_lambda,
         npar = length(free_idx),
-        names = lav_pt_labels(lavpartable, type = "free")
+        names = lav_pt_labels(lavpartable, type = "free"),
+        # bifactor rotation: the general factor stays the first factor
+        general_first = tolower(lavoptions$rotation) %in% c(
+          "bi-geomin", "bigeomin", "bi-quartimin", "biquartimin"
+        )
       )
 
       # run the bootstrap on the unrotated model
@@ -218,7 +291,7 @@ lav_step16_rotation <- function(lavoptions = NULL,
           func = lav_model_efa_rotate_x,
           x = x_unrotated, lavmodel = lavmodel_unrot,
           init_rot = lavmodel@H, lavoptions = lavoptions_jac,
-          type = "user", extra = FALSE,
+          type = "user", extra = FALSE, nobs = lavsamplestats@nobs,
           method.args = list(d = 1e-3, r = 2),
           method = "Richardson"
         )
@@ -339,12 +412,230 @@ lav_step16_rotation <- function(lavoptions = NULL,
         cat(" done.\n")
       }
     } # vcov
-  } # efa
+  } else if (align_flag) {
+    # alignment of the confirmatory factors of a multiple-group model: the
+    # factor variances and means are chosen to minimize the alignment loss,
+    # the model is rescaled and translated (lav_model_align_x()); efa
+    # blocks, if any, are rotated first (with the agreement rotation) and
+    # the two transformations compose
+    if (nrow(lavmodel@con.jac) > 0L) {
+      lav_msg_stop(gettext("alignment is not available for models with
+                            equality or inequality constraints."))
+    }
+    lavpartable$est.unrotated <- lavpartable$est
+    lavpartable$se.unrotated <- lavpartable$se
+    if (lav_verbose()) {
+      cat("aligning the factor variances and means ...")
+    }
+    x_unrotated <- as.numeric(x)
+    lavmodel_unrot <- lavmodel
+    lavpartable_unrot <- lavpartable
+    al <- lav_model_align(
+      lavmodel = lavmodel, lavoptions = lavoptions,
+      lavpartable = lavpartable, nobs = lavsamplestats@nobs
+    )
+    lv_names <- al$rotation[[1L]]$alignment$lv_names
+    # the reference group (resolved, if "auto"): also for the jacobian
+    ref_cfa <- al$reference_group
+    lavoptions$alignment.args$reference_group <- ref_cfa
+
+    # the efa parameters that are free after the rotation (user = 7/77),
+    # as in the rotation branch above (incl. the aligned efa means)
+    if (lavmodel@nefa > 0L) {
+      mg_int <- lavoptions$rotation.args$mg_agreement_intercepts
+      if (isTRUE(lavoptions$rotation.args$mg_agreement) &&
+          !("loadings" %in% lavoptions$group.equal) &&
+          !is.null(mg_int) && mg_int != "none") {
+        lv_efa <- lav_pt_vnames(lavpartable, type = "lv.efa")
+        efa_int_idx <- which(lavpartable$op == "~1" &
+          lavpartable$lhs %in% lv_efa & lavpartable$free == 0L &
+          lavpartable$user == 0L)
+        if (mg_int == "fixed") {
+          efa_int_idx <- efa_int_idx[lavpartable$group[efa_int_idx] != ref_efa]
+        }
+        lavpartable$user[efa_int_idx] <- 7L
+      }
+      lavpartable <- lav_step16_mark_efa_variances(lavpartable, lavoptions,
+                                                   lavdata, ref_efa)
+    }
+    efa7_idx <- which((lavpartable$user == 7L | lavpartable$user == 77L) &
+      lavpartable$free == 0L)
+
+    # the aligned factor variances (all groups, or all but the first under
+    # the reference identification) and means (all groups for "free", all
+    # but the first for "fixed") are parameters of the aligned model
+    var_idx <- which(lavpartable$op == "~~" &
+      lavpartable$lhs == lavpartable$rhs & lavpartable$lhs %in% lv_names &
+      lavpartable$free == 0L)
+    if (lavoptions$alignment.args$identification == "reference") {
+      var_idx <- var_idx[lavpartable$group[var_idx] != ref_cfa]
+    }
+    int_idx <- which(lavpartable$op == "~1" & lavpartable$lhs %in% lv_names &
+      lavpartable$free == 0L)
+    if (lavoptions$alignment == "fixed") {
+      int_idx <- int_idx[lavpartable$group[int_idx] != ref_cfa]
+    }
+    lavpartable$user[c(var_idx, int_idx)] <- 7L
+    lavpartable$free.unrotated <- lavpartable$free
+    user7_idx <- unique(c(efa7_idx, var_idx, int_idx))
+    lavpartable$free[user7_idx] <- 1L
+    lavpartable$free[lavpartable$free > 0L] <-
+      seq_len(sum(lavpartable$free > 0L))
+    if (!is.null(lavpartable$lower)) {
+      lavpartable$lower[user7_idx] <- -Inf
+    }
+    if (!is.null(lavpartable$upper)) {
+      lavpartable$upper[user7_idx] <- +Inf
+    }
+    lavmodel <- lav_model(
+      lavpartable = lavpartable,
+      lavoptions = lavoptions,
+      th_idx = lavmodel@th.idx
+    )
+    lavmodel@H <- al$H
+    lavmodel@lv.order <- al$lv.order
+    lavmodel@GLIST <- al$GLIST
+    lavmodel@con.lambda <- lavmodel_unrot@con.lambda
+    lavrotation <- al$rotation
+    lavpartable$est <- lav_model_get_parameters(
+      lavmodel = lavmodel, type = "user", extra = TRUE
+    )
+    if (lav_verbose()) {
+      cat(" done.\n")
+    }
+
+    # bootstrap standard errors: every bootstrap sample is refit from the
+    # configural model and aligned (the replicate runs step 16 with the
+    # same options, the reference group resolved), the efa factors (if
+    # any) are matched in sign and order to the original solution, and
+    # the variability of the aligned parameters is used (as for the
+    # rotated solution above, see github #376)
+    if (lavoptions$se == "bootstrap") {
+      if (lav_verbose()) {
+        cat("computing bootstrap VCOV for the aligned solution ...")
+      }
+      ref_lambda <- lav_efa_bootstrap_lambda_list(lavmodel = lavmodel)
+      free_idx <- which(lavpartable$free > 0L & !duplicated(lavpartable$free))
+      efa_ref <- list(
+        ref_lambda = ref_lambda,
+        npar = length(free_idx),
+        names = lav_pt_labels(lavpartable, type = "free"),
+        general_first = tolower(lavoptions$rotation) %in% c(
+          "bi-geomin", "bigeomin", "bi-quartimin", "biquartimin"
+        )
+      )
+      coef_boot <- lav_efa_bootstrap_run(
+        lavmodel = lavmodel_unrot, lavpartable = lavpartable_unrot,
+        lavsamplestats = lavsamplestats, lavoptions = lavoptions,
+        lavdata = lavdata, efa_ref = efa_ref
+      )
+      nfailed <- length(attr(coef_boot, "error.idx"))
+      if (nfailed > 0L) {
+        lav_msg_warn(gettextf(
+          "%s bootstrap runs failed or did not converge.", nfailed))
+      }
+      notok <- length(attr(coef_boot, "nonadmissible"))
+      if (notok > 0L) {
+        lav_msg_warn(gettextf(
+          "%s bootstrap runs resulted in nonadmissible solutions.", notok))
+      }
+      tmp_boot <- lav_efa_bootstrap_vcov(
+        coef_boot = coef_boot, lavmodel = lavmodel, lavpartable = lavpartable,
+        lavoptions = lavoptions
+      )
+      lavpartable$se <- tmp_boot$se
+      lavboot <- list(coef = tmp_boot$coef)
+      vcov1 <- tmp_boot$vcov
+      attributes(vcov1) <- attributes(vcov1)["dim"]
+      lavvcov <- list(
+        se = lavoptions$se,
+        information = lavoptions$information[1],
+        vcov = vcov1
+      )
+      if (lav_verbose()) {
+        cat(" done.\n")
+      }
+    }
+
+    # vcov of the aligned parameters: the delta method through the
+    # alignment map, warm-started at the solution
+    if (!lavoptions$se %in% c("none", "bootstrap", "external", "two.step")) {
+      if (lav_verbose()) {
+        cat("computing VCOV of the aligned parameters (delta method) ...")
+      }
+      # (with efa blocks: the rotation inside the map is warm-started at
+      # its solution, with tightened tolerances, as in the rotation branch)
+      lavoptions_jac <- lavoptions
+      if (lavmodel@nefa > 0L) {
+        lavoptions_jac$rotation.args$gpa_tol <-
+          min(lavoptions$rotation.args$gpa_tol, 1e-10)
+        lavoptions_jac$rotation.args$tol <-
+          min(lavoptions$rotation.args$tol, 1e-10)
+        lavoptions_jac$rotation.args$gpa_algorithm <- "bb"
+      }
+      jac <- numDeriv::jacobian(
+        func = lav_model_align_x,
+        x = x_unrotated, lavmodel = lavmodel_unrot,
+        lavoptions = lavoptions_jac, lavpartable = lavpartable_unrot,
+        init = al$init, init_rot = al$H_efa, type = "user", extra = FALSE,
+        nobs = lavsamplestats@nobs,
+        method.args = list(d = 1e-3, r = 2),
+        method = "Richardson"
+      )
+      vcov_in <- lav_mat_sym_force_pd(lavvcov$vcov, tol = 1e-10)
+      vcov_user <- jac %*% vcov_in %*% t(jac)
+      tmp <- diag(vcov_user)
+      tmp[tmp < 0] <- as.numeric(NA)
+      tmp <- sqrt(tmp)
+      tmp[which(tmp < .Machine$double.eps^(1 / 3))] <- 0.0
+      lavpartable$se <- tmp
+      free_idx <- which(lavpartable$free > 0L)
+      lavvcov$vcov <- vcov_user[free_idx, free_idx, drop = FALSE]
+      if (lav_verbose()) {
+        cat(" done.\n")
+      }
+    }
+  } # alignment
+
+  # diagnostics of the alignment (efa blocks with mg_agreement, and the
+  # confirmatory alignment): local optima of the random starts, and the
+  # identification of a free alignment of the means
+  if (!is.null(lavrotation) && lavdata@ngroups > 1L) {
+    mg_int <- lavoptions$rotation.args$mg_agreement_intercepts
+    efa_aligned <- lavmodel@nefa > 0L && lavoptions$rotation != "none" &&
+      isTRUE(lavoptions$rotation.args$mg_agreement) &&
+      !("loadings" %in% lavoptions$group.equal)
+    for (set in lavrotation[[1L]]) {
+      if (efa_aligned && !is.null(set$scales_starts)) {
+        lav_align_check_starts(set$scales_starts,
+                               what = "agreement rotation (scales and means)")
+      }
+    }
+    if (align_flag) {
+      lav_align_check_starts(lavrotation[[1L]]$alignment$starts,
+                             what = "alignment")
+    }
+    se_ok <- !is.null(lavvcov$vcov) && !is.null(lavpartable$se) &&
+      !lavoptions$se %in% c("none", "external", "two.step")
+    if (se_ok && efa_aligned && !is.null(mg_int) && mg_int == "free") {
+      lav_align_check_free_means(
+        lavpartable, lavvcov$vcov,
+        lv_names = lav_pt_vnames(lavpartable, type = "lv.efa"),
+        what = "mg_agreement_intercepts = \"free\"")
+    }
+    if (se_ok && align_flag && lavoptions$alignment == "free") {
+      lav_align_check_free_means(
+        lavpartable, lavvcov$vcov,
+        lv_names = lavrotation[[1L]]$alignment$lv_names,
+        what = "alignment = \"free\"")
+    }
+  }
 
   list(
     lavpartable = lavpartable,
     lavmodel    = lavmodel,
     lavvcov     = lavvcov,
-    lavboot     = lavboot
+    lavboot     = lavboot,
+    lavrotation = lavrotation
   )
 }

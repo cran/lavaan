@@ -11,6 +11,7 @@ lav_dataframe_print <- function(x, ..., nd = 3L) {
     if (is.numeric(x)) round(x, nd) else x
   }))
   rownames(y) <- row_names
+  names(y) <- names(x) # keep the column names verbatim (e.g. group labels)
 
   if (!is.null(attr(x, "header"))) {
     cat("\n", attr(x, "header"), "\n\n", sep = "")
@@ -365,6 +366,20 @@ lav_parameterestimates_print <- function(x, ..., nd = 3L) {
         c2 <- c(c2, attr(x, "bootstrap"))
         c1 <- c(c1, "Number of successful bootstrap draws")
         c2 <- c(c2, attr(x, "bootstrap.successful"))
+        # approximate bootstrap draws (no refitting)?
+        boot_method <- attr(x, "bootstrap.method")
+        if (!is.null(boot_method) && boot_method != "refit") {
+          c1 <- c(c1, "Bootstrap approximation")
+          c2 <- c(c2, switch(boot_method,
+            ij = "IJ",
+            hoij2 = "HOIJ-2",
+            boot_method
+          ))
+          if (!is.null(attr(x, "bootstrap.refitted"))) {
+            c1 <- c(c1, "Number of refitted bootstrap draws")
+            c2 <- c(c2, attr(x, "bootstrap.refitted"))
+          }
+        }
       }
 
       # format c1/c2
@@ -466,6 +481,18 @@ lav_parameterestimates_print <- function(x, ..., nd = 3L) {
 
   # use empty row names
   rownames(m) <- rep("", nrow(m))
+
+  # data-defined (":~") parameters: the host rows have no scalar estimate
+  # (one value per observation); mark them, and blank the other cells
+  dv_lhs <- x$lhs[x$op == ":~"]
+  if (length(dv_lhs) > 0L && !is.null(x$label)) {
+    host_idx <- which(x$label %in% dv_lhs &
+                      !x$op %in% c(":~", "dp", ":=", "==", "<", ">"))
+    if (length(host_idx) > 0L) {
+      m[host_idx, -1L] <- ""
+      m[host_idx, "est"] <- sprintf(char_format, "(:~)")
+    }
+  }
 
   # handle se == 0.0
   if (!is.null(x$se)) {
@@ -996,7 +1023,19 @@ lav_summary_print <- function(x, ..., nd = 3L) {
       cat(sprintf("lavaan %s ", lavaan_version))
 
       # Convergence or not?
-      if (optim_method == "none") {
+      if (!is.null(y$header$backend)) {
+        # results imported from an external estimation backend
+        iter_txt <- if (is.na(optim_iterations)) "" else
+          sprintf(" after %i iterations", optim_iterations)
+        if (optim_converged) {
+          cat(sprintf("ended normally%s (estimated by %s)\n",
+                      iter_txt, y$header$backend))
+        } else {
+          cat(sprintf("did NOT end normally%s (estimated by %s)\n",
+                      iter_txt, y$header$backend))
+          cat("** WARNING ** Estimates below are most likely unreliable\n")
+        }
+      } else if (optim_method == "none") {
         cat("-- DRY RUN with 0 iterations --\n")
       } else if (optim_iterations > 0) {
         if (optim_converged) {
@@ -1046,24 +1085,7 @@ lav_summary_print <- function(x, ..., nd = 3L) {
 
     c1 <- c("Estimator")
     # second column
-    tmp_est <- toupper(estimator)
-    if (tmp_est == "DLS") {
-      dls_first_letter <- substr(
-        estimator_args$dls_gamma_nt,
-        1L, 1L
-      )
-      tmp_est <- paste("DLS-", toupper(dls_first_letter), sep = "")
-    }
-    # reduced-bias M-estimation: show IRBM / ERBM (estimator is ML internally)
-    if (!is.null(estimator_args$rbm_method)) {
-      tmp_est <- switch(estimator_args$rbm_method,
-        implicit = "IRB-ML",
-        explicit = "ERB-ML",
-        none = "ML",
-        "RBM"
-      )
-    }
-    c2 <- tmp_est
+    c2 <- lav_print_estimator(estimator, estimator_args)
 
     # additional estimator args
     if (!is.null(estimator_args) &&
@@ -1074,9 +1096,16 @@ lav_summary_print <- function(x, ..., nd = 3L) {
       }
     }
 
+    # correlation structure (full or partial)
+    correlation_flag <- y$optim$correlation
+    if (!is.null(correlation_flag) && !isFALSE(correlation_flag)) {
+      c1 <- c(c1, "Correlation structure")
+      c2 <- c(c2, correlation_flag)
+    }
+
     # optimization method + npar
     c1 <- c(c1, "Optimization method", "Number of model parameters")
-    c2 <- c(c2, toupper(optim_method), npar)
+    c2 <- c(c2, lav_print_optim_method(optim_method), npar)
 
     # optional output
     if (eq_constraints) {
@@ -1123,12 +1152,12 @@ lav_summary_print <- function(x, ..., nd = 3L) {
 
     # sam method
     c1 <- c("SAM method")
-    c2 <- toupper(sam_method)
+    c2 <- lav_print_sam_method(sam_method)
 
     # options
     if (sam_method == "local") {
       c1 <- c(c1, "Mapping matrix M method")
-      c2 <- c(c2, sam_local_options$m_method)
+      c2 <- c(c2, toupper(sam_local_options$m_method))
       # TODo: more!
     }
 
@@ -1138,11 +1167,11 @@ lav_summary_print <- function(x, ..., nd = 3L) {
 
     # estimator measurement blocks
     c1 <- c(c1, "Estimator measurement part")
-    c2 <- c(c2, sam_mm_estimator)
+    c2 <- c(c2, lav_print_estimator(sam_mm_estimator))
 
     # estimator structural part
-    c1 <- c(c1, "Estimator  structural part")
-    c2 <- c(c2, sam_struc_estimator)
+    c1 <- c(c1, "Estimator structural part")
+    c2 <- c(c2, lav_print_estimator(sam_struc_estimator))
 
     # format
     c1 <- format(c1, width = 40L)
@@ -1172,18 +1201,8 @@ lav_summary_print <- function(x, ..., nd = 3L) {
 
     # rotation method
     c1 <- c(c1, "Rotation method")
-    if (rotation$rotation == "none") {
-      mm <- toupper(rotation$rotation)
-    } else if (rotation$rotation.args$orthogonal) {
-      mm <- paste(toupper(rotation$rotation), " ", "ORTHOGONAL",
-        sep = ""
-      )
-    } else {
-      mm <- paste(toupper(rotation$rotation), " ", "OBLIQUE",
-        sep = ""
-      )
-    }
-    c2 <- c(c2, mm)
+    c2 <- c(c2, lav_print_rotation_method(rotation$rotation,
+                                          rotation$rotation.args$orthogonal))
 
     if (rotation$rotation != "none") {
       # method options
@@ -1202,13 +1221,17 @@ lav_summary_print <- function(x, ..., nd = 3L) {
       } else if (rotation$rotation == "promax") {
         c1 <- c(c1, "Promax kappa")
         c2 <- c(c2, rotation$rotation.args$promax_kappa)
+      } else if (rotation$rotation == "simplimax") {
+        c1 <- c(c1, "Simplimax k")
+        k <- rotation$rotation.args$simplimax_k
+        c2 <- c(c2, if (is.null(k) || k < 1L) "p(m-1)" else k)
       }
 
       # rotation algorithm
       c1 <- c(c1, "Rotation algorithm (rstarts)")
-      tmp <- paste(toupper(rotation$rotation.args$algorithm),
-        " (", rotation$rotation.args$rstarts, ")",
-        sep = ""
+      tmp <- paste0(
+        lav_print_rotation_algorithm(rotation$rotation.args$algorithm),
+        " (", rotation$rotation.args$rstarts, ")"
       )
       c2 <- c(c2, tmp)
 
@@ -1222,11 +1245,35 @@ lav_summary_print <- function(x, ..., nd = 3L) {
 
       # Row weights
       c1 <- c(c1, "Row weights")
-      tmp_txt <- rotation$rotation.args$row_weights
-      c2 <- c(c2, paste(toupper(substring(tmp_txt, 1, 1)),
-        substring(tmp_txt, 2),
-        sep = ""
-      ))
+      c2 <- c(c2, lav_print_row_weights(rotation$rotation.args$row_weights))
+
+      # multiple-group agreement rotation (keywords: first letter upper
+      # case, the rest lower case; acronyms in upper case)
+      if (isTRUE(rotation$mg_agreement)) {
+        ra <- rotation$rotation.args
+        c1 <- c(c1, "Agreement rotation (weight)")
+        c2 <- c(c2, paste0(lav_print_capitalize(ra$mg_agreement_method),
+                           " (", format(ra$mg_agreement_weight, digits = 3L),
+                           ")"))
+        c1 <- c(c1, "Agreement scales / intercepts")
+        c2 <- c(c2, paste(lav_print_capitalize(ra$mg_agreement_scales), "/",
+                          lav_print_capitalize(ra$mg_agreement_intercepts)))
+        c1 <- c(c1, "Scale identification (ref. group)")
+        tmp <- lav_print_capitalize(ra$mg_agreement_identification)
+        if (!is.null(rotation$reference_group) &&
+            (ra$mg_agreement_identification == "reference" ||
+             ra$mg_agreement_intercepts == "fixed")) {
+          tmp <- paste0(tmp, " (", rotation$reference_group, ")")
+        }
+        c2 <- c(c2, tmp)
+        c1 <- c(c1, "Group weights")
+        c2 <- c(c2, lav_print_capitalize(ra$mg_agreement_group_weights))
+        if (!is.null(ra$mg_agreement_preset) &&
+            ra$mg_agreement_preset != "none") {
+          c1 <- c(c1, "Agreement preset")
+          c2 <- c(c2, lav_print_acronym(ra$mg_agreement_preset, "mgfr"))
+        }
+      }
     }
 
     # format c1/c2
@@ -1242,6 +1289,31 @@ lav_summary_print <- function(x, ..., nd = 3L) {
     rownames(m) <- rep(" ", nrow(m))
 
     # print
+    write.table(m, row.names = TRUE, col.names = FALSE, quote = FALSE)
+  }
+
+  # alignment of a confirmatory model
+  if (!is.null(y$alignment)) {
+    cat("\n")
+    aa <- y$alignment$alignment.args
+    c1 <- c("Alignment", "Alignment loss (epsilon)", "Group weights",
+            "Scale identification (ref. group)", "Random starts",
+            "Standardized metric")
+    tmp <- lav_print_capitalize(aa$identification)
+    if (!is.null(y$alignment$reference_group)) {
+      tmp <- paste0(tmp, " (", y$alignment$reference_group, ")")
+    }
+    c2 <- c(lav_print_capitalize(y$alignment$alignment),
+            paste0(lav_print_capitalize(aa$method), " (", aa$epsilon, ")"),
+            lav_print_capitalize(aa$group_weights), tmp,
+            as.character(aa$rstarts),
+            if (isTRUE(aa$std_ov)) "TRUE" else "FALSE")
+    c1 <- format(c1, width = 33L)
+    c2 <- format(c2, width = 18L + max(0, (nd - 3L)) * 4L,
+                 justify = "right")
+    m <- cbind(c1, c2, deparse.level = 0)
+    colnames(m) <- rep("", ncol(m))
+    rownames(m) <- rep(" ", nrow(m))
     write.table(m, row.names = TRUE, col.names = FALSE, quote = FALSE)
   }
 
@@ -1272,6 +1344,11 @@ lav_summary_print <- function(x, ..., nd = 3L) {
       cat("Summary Information Measurement + Structural:\n\n")
     }
     print(tmp, row.names = rep(" ", nrow(tmp)), nd = nd)
+    # a scaled block test was requested (test = ): name it
+    if (!is.null(attr(sam_mm_table, "test"))) {
+      cat("\n  Scaled test statistic: ",
+          paste(attr(sam_mm_table, "test"), collapse = ", "), "\n", sep = "")
+    }
 
     if (sam_method == "local") {
       # reliability information
@@ -1320,6 +1397,18 @@ lav_summary_print <- function(x, ..., nd = 3L) {
         }
       }
 
+      # predicted small-sample attenuation of the latent correlations
+      # (blockwise step 1, one factor per measurement block; see
+      # lav_sam_attenuation()): only the pairs whose predicted bias is at
+      # least 0.05 in absolute value are listed; the full matrices are
+      # stored in object@internal$sam_attenuation
+      sam_atten <- y$sam$sam_attenuation
+      if (!is.null(sam_atten)) {
+        lav_sam_attenuation_print(sam_atten, ngroups = ngroups,
+                                  group_label = group_label,
+                                  threshold = 0.05)
+      }
+
       # engaged lambda truncation: the structural estimates are shrunken
       # (see the lambda1_floor/lambda2_floor entries in ?sam); the full
       # per-coefficient bias approximation is stored in
@@ -1331,63 +1420,70 @@ lav_summary_print <- function(x, ..., nd = 3L) {
                         collapse = " ")
         # the note is proportional (see lav_sam_trunc_bias_se()): if both
         # the approximate shrinkage bias and the exact shift away from the
-        # historical-rule estimates are at most half a standard error, the
-        # truncation is of little practical consequence -> a neutral,
-        # informative note; larger, or unknown -> the full warning
-        fmt <- function(v, v_se) {
-          if (is.null(v) || !is.finite(v)) {
-            return(NULL)
-          }
-          out <- if (v < 5e-4) "< 0.001" else sprintf("%.3f", v)
-          if (!is.null(v_se) && is.finite(v_se)) {
-            out <- paste0(out, sprintf(" (at most %.2f SE)", v_se))
-          }
-          out
-        }
-        bias_max <- sam_trunc$bias_max
-        if (is.null(bias_max) && !is.null(sam_trunc$bias)) {
-          # summary object without the bias_max entry
-          bias_max <- max(abs(sam_trunc$bias))
-        }
-        bias_txt <- fmt(bias_max, sam_trunc$bias_se_max)
-        move_txt <- fmt(sam_trunc$move_max, sam_trunc$move_se_max)
+        # estimates of the classic rule are at most half a standard error,
+        # the truncation is of little practical consequence -> a single
+        # line; only if they are larger, the consequences are spelled out;
+        # the details (per coefficient) are stored in
+        # object@internal$sam_trunc ($bias, $move)
         is_minor <- function(v_se) {
           !is.null(v_se) && is.finite(v_se) && v_se <= 0.5
         }
+        is_known <- function(v_se) {
+          !is.null(v_se) && is.finite(v_se)
+        }
         minor_flag <- is_minor(sam_trunc$bias_se_max) &&
           is_minor(sam_trunc$move_se_max)
+        known_flag <- is_known(sam_trunc$bias_se_max) ||
+          is_known(sam_trunc$move_se_max)
         cat("\n")
-        if (minor_flag) {
-          cat("  Note: the lambda truncation engaged (lambda.star = ",
-              ls_txt, "), with little\n", sep = "")
-          cat("  practical consequence for the regression coefficients:\n")
-        } else {
-          cat("  Note: the lambda truncation engaged (lambda.star = ",
-              ls_txt, "):\n", sep = "")
-          cat("  the structural estimates are biased (typically",
+        cat("  Note: the lambda truncation engaged (lambda.star = ",
+            ls_txt, ")\n", sep = "")
+        if (!minor_flag && known_flag) {
+          cat("  The structural estimates may be biased (typically",
               "attenuated), and large\n")
           cat("  coefficients may have undercovering confidence",
-              "intervals.\n")
-        }
-        if (!is.null(bias_txt)) {
-          cat("    max. approximate shrinkage bias : ", bias_txt, "\n",
-              sep = "")
-        }
-        if (!is.null(move_txt)) {
-          cat("    max. shift from historical rule : ", move_txt, "\n",
-              sep = "")
+              "intervals (see ?sam).\n")
+          bias_max <- sam_trunc$bias_max
+          if (is.null(bias_max) && !is.null(sam_trunc$bias)) {
+            # summary object without the bias_max entry
+            bias_max <- max(abs(sam_trunc$bias))
+          }
+          if (!is.null(bias_max) && is.finite(bias_max)) {
+            bias_txt <- if (bias_max < 5e-4) {
+              "< 0.001"
+            } else {
+              sprintf("%.3f", bias_max)
+            }
+            if (is_known(sam_trunc$bias_se_max)) {
+              bias_txt <- paste0(bias_txt, sprintf(" (at most %.2f SE)",
+                                                   sam_trunc$bias_se_max))
+            }
+            cat("    max. approximate shrinkage bias  : ", bias_txt, "\n",
+                sep = "")
+          }
+          # shift away from the estimates of the classic truncation rule
+          # (local options lambda1_floor/lambda2_floor = "classic")
+          move_max <- sam_trunc$move_max
+          if (!is.null(move_max) && is.finite(move_max)) {
+            move_txt <- if (move_max < 5e-4) {
+              "< 0.001"
+            } else {
+              sprintf("%.3f", move_max)
+            }
+            if (is_known(sam_trunc$move_se_max)) {
+              move_txt <- paste0(move_txt, sprintf(" (at most %.2f SE)",
+                                                   sam_trunc$move_se_max))
+            }
+            cat("    max. shift from \"classic\" floors : ", move_txt, "\n",
+                sep = "")
+          }
         }
         # information.meat.hc requested but not applied (see
         # lav_sam_step2_se()): the local standard errors are already
         # conservative under an engaged truncation
         if (isTRUE(sam_trunc$hc_gated)) {
-          cat("  The small-sample correction information_meat_hc = \"",
-              sam_trunc$hc_requested, "\" was not applied\n", sep = "")
-          cat("  to the structural standard errors (HC0 used): under an",
-              "engaged lambda\n")
-          cat("  truncation the local standard errors are already",
-              "conservative, and the\n")
-          cat("  correction would stack on top of that.\n")
+          cat("  (information_meat_hc = \"", sam_trunc$hc_requested,
+              "\" was not applied: HC0 was used; see ?sam)\n", sep = "")
         }
       }
 
@@ -1714,4 +1810,114 @@ lav_print_psi <- function(x, nd = 3L, alpha_level = 0.01, x_se = NULL) {
 
   # print
   print(y, quote = FALSE)
+}
+
+# keywords in the summary header: acronyms (ML, GPA, MGFR, ...) in upper
+# case; words (Pairwise, Equal, None, ...) with the first letter in upper
+# case and the rest in lower case (only TRUE and FALSE are printed in
+# capitals)
+lav_print_capitalize <- function(x = NULL) {
+  if (is.null(x) || length(x) == 0L) {
+    return("")
+  }
+  x <- tolower(as.character(x))
+  paste0(toupper(substring(x, 1L, 1L)), substring(x, 2L))
+}
+
+# a keyword that is an acronym when it is one of 'acronyms' (upper case),
+# and a word otherwise
+lav_print_acronym <- function(x = NULL, acronyms = character(0L)) {
+  if (is.null(x) || length(x) == 0L) {
+    return("")
+  }
+  if (tolower(x) %in% tolower(acronyms)) {
+    return(toupper(x))
+  }
+  lav_print_capitalize(x)
+}
+
+# the estimator (an acronym, except catML and none)
+lav_print_estimator <- function(estimator = NULL, estimator_args = NULL) {
+  if (is.null(estimator) || length(estimator) == 0L) {
+    return("")
+  }
+  est <- toupper(estimator)
+  if (est == "DLS" && !is.null(estimator_args$dls_gamma_nt)) {
+    dls_first_letter <- substr(estimator_args$dls_gamma_nt, 1L, 1L)
+    est <- paste0("DLS-", toupper(dls_first_letter))
+  } else if (est == "CATML") {
+    est <- "catML"
+  } else if (est == "NONE") {
+    est <- "None"
+  }
+  # reduced-bias M-estimation: show IRBM / ERBM (estimator is ML internally)
+  if (!is.null(estimator_args$rbm_method)) {
+    est <- switch(estimator_args$rbm_method,
+      implicit = "IRB-ML",
+      explicit = "ERB-ML",
+      none = "ML",
+      "RBM"
+    )
+  }
+  est
+}
+
+# the optimization method (NLMINB, GN, EM, BFGS, L-BFGS-B are acronyms or
+# function names; noniterative estimators do not optimize)
+lav_print_optim_method <- function(x = NULL) {
+  if (is.null(x) || length(x) == 0L) {
+    return("")
+  }
+  switch(tolower(x),
+    noniter = "Noniter",
+    none = "None",
+    l.bfgs.b = "L-BFGS-B",
+    toupper(x)
+  )
+}
+
+# the sam method: local/global are words, fsr/cfsr acronyms
+lav_print_sam_method <- function(x = NULL) {
+  lav_print_acronym(x, c("fsr", "cfsr"))
+}
+
+# the rotation method + orthogonal/oblique: the names of the criteria are
+# words (Geomin, Varimax, Target, ...) or names (Crawford-Ferguson,
+# McCammon, Bentler), except CF and PST
+lav_print_rotation_method <- function(rotation = NULL, orthogonal = FALSE) {
+  if (is.null(rotation) || length(rotation) == 0L) {
+    return("")
+  }
+  x <- tolower(rotation)
+  if (x == "none") {
+    return("None")
+  }
+  if (x %in% c("cf", "pst")) {
+    name <- toupper(x)
+  } else if (startsWith(x, "cf-")) {
+    name <- paste0("CF-", substring(x, 4L))
+  } else if (x == "crawford-ferguson") {
+    name <- "Crawford-Ferguson"
+  } else if (x == "mccammon") {
+    name <- "McCammon"
+  } else {
+    name <- lav_print_capitalize(x)
+  }
+  paste(name, if (isTRUE(orthogonal)) "orthogonal" else "oblique")
+}
+
+# the rotation algorithm: GPA is an acronym, pairwise/promax are words
+lav_print_rotation_algorithm <- function(x = NULL) {
+  lav_print_acronym(x, "gpa")
+}
+
+# the row_weights keyword of the rotation
+lav_print_row_weights <- function(x = NULL) {
+  if (is.null(x) || length(x) == 0L) {
+    return("")
+  }
+  if (tolower(x) %in% c("cureton.mulaik", "cureton-mulaik", "cm")) {
+    return("Cureton-Mulaik")
+  }
+  lav_print_capitalize(x)
 }

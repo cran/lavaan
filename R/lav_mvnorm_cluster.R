@@ -263,11 +263,12 @@ lav_mvn_cl_loglik_samp_2l <- function(ylp = NULL,
 
   # Lp
   # nclusters <- lp$nclusters[[2]]
-  cluster_size <- lp$cluster.size[[2]]
   between_idx <- lp$between.idx[[2]]
-  cluster_sizes <- lp$cluster.sizes[[2]]
-  ncluster_sizes <- lp$ncluster.sizes[[2]]
-  cluster_size_ns <- lp$cluster.size.ns[[2]]
+  # (weighted) counts and (effective) cluster sizes, see lav_cl_wt_counts()
+  cnt <- lav_cl_wt_counts(lp)
+  cluster_sizes <- cnt$cluster_sizes
+  ncluster_sizes <- cnt$ncluster_sizes
+  cluster_size_ns <- cnt$n_s
 
   # Y1 samplestats
   if (length(between_idx) > 0L) {
@@ -367,9 +368,10 @@ lav_mvn_cl_loglik_samp_2l <- function(ylp = NULL,
   # q.yya + q.yyb
   # the reason why we multiply the trace by 'N - nclusters' is
   # S.PW has been divided by 'N - nclusters'
-  q_w <- sum(cluster_size - 1) * sum(sigma_w_inv * s_pw)
+  # (with cluster weights: sum_j w_j (n_j - 1))
+  q_w <- (cnt$nobs - cnt$nclusters) * sum(sigma_w_inv * s_pw)
   # logdet within part
-  l_w <- sum(cluster_size - 1) * sigma_w_logdet
+  l_w <- (cnt$nobs - cnt$nclusters) * sigma_w_logdet
 
   # -2*times logl (without the constant)
   loglik <- sum(l * cluster_size_ns) + sum(m_b * cluster_size_ns) + q_w + l_w
@@ -385,7 +387,7 @@ lav_mvn_cl_loglik_samp_2l <- function(ylp = NULL,
     log_2pi <- log(2 * pi)
     n_within <- length(c(lp$both.idx[[2]], lp$within.idx[[2]]))
     n_between <- length(lp$between.idx[[2]])
-    p <- lp$nclusters[[1]] * n_within + lp$nclusters[[2]] * n_between
+    p <- cnt$nobs * n_within + cnt$nclusters * n_between
     constant <- -(p * log_2pi) / 2
     loglik <- loglik + constant
   }
@@ -525,8 +527,10 @@ lav_mvn_cl_info_expected <- function(lp = NULL,
   delta_w_tilde <- cbind(delta_w_tilde, matrix(0, npar, npar))
   delta_b_tilde <- cbind(matrix(0, npar, npar), delta_b_tilde)
 
-  nobs <- lp$nclusters[[1]]
-  nclusters <- lp$nclusters[[2]]
+  # (weighted) counts, see lav_cl_wt_counts()
+  cnt <- lav_cl_wt_counts(lp)
+  nobs <- cnt$nobs
+  nclusters <- cnt$nclusters
 
   # sum over the cluster sizes of n_s * t(Delta.j) I(Omega.j) Delta.j
   information_j <- lav_mvn_cl_info_omega_j_loop(
@@ -643,8 +647,10 @@ lav_mvn_cl_info_expected_delta <- function(lp = NULL,
   delta_w_tilde <- rbind(delta_w_tilde_mu, delta_w_tilde_sigma)
   delta_b_tilde <- rbind(delta_b_tilde_mu, delta_b_tilde_sigma)
 
-  nobs <- lp$nclusters[[1]]
-  nclusters <- lp$nclusters[[2]]
+  # (weighted) counts, see lav_cl_wt_counts()
+  cnt <- lav_cl_wt_counts(lp)
+  nobs <- cnt$nobs
+  nclusters <- cnt$nclusters
 
   # sum over the cluster sizes of n_s * t(Delta.j) I(Omega.j) Delta.j
   information_j <- lav_mvn_cl_info_omega_j_loop(
@@ -756,9 +762,16 @@ lav_mvn_cl_em_sat <- function(ylp = NULL,
   # mu_z and sigma_zz can be computed beforehand
   if (length(between_idx) > 0L) {
     z <- y2[, between_idx, drop = FALSE]
-    mu_z <- colMeans(z, na.rm = TRUE)
-    sigma_zz <- cov(z, use = "pairwise.complete.obs") *
+    if (!is.null(lp$cluster_weights)) {
+      # cluster sampling weights
+      tmp <- stats::cov.wt(z, wt = lp$cluster_weights, method = "ML")
+      mu_z <- tmp$center
+      sigma_zz <- tmp$cov
+    } else {
+      mu_z <- colMeans(z, na.rm = TRUE)
+      sigma_zz <- cov(z, use = "pairwise.complete.obs") *
                               (lp$nclusters[[2]] - 1L) / lp$nclusters[[2]]
+    }
     # sigma_zz <- 1/Lp$nclusters[[2]] * crossprod(Z) - tcrossprod(mu_z)
     # Y1Y1 <- Y1Y1[-between.idx, -between.idx, drop=FALSE]
   }
@@ -925,6 +938,29 @@ lav_mvn_cl_em_sat <- function(ylp = NULL,
 }
 
 
+# the split of the means of the variables that appear at both levels, for
+# the E-step of the EM algorithm of the fitted (h0) model
+#
+# in the likelihood, only the sum mu_w + mu_b is identified for these
+# variables, and lav_mvn_cl_implied22l() folds the two parts (mu_w = 0,
+# mu_b = the sum); but in the complete-data model of the EM algorithm, the
+# split matters: the random effects v_j have mean Mu.B, and the M-step model
+# may imply a nonzero within mean for these variables (for example, with a
+# within-only covariate x that has a nonzero mean: y = lambda * f, f ~ x);
+# the E-step must therefore use the split that is implied by the model;
+# otherwise, the expected complete-data means are not consistent with the
+# M-step model, and the EM iterations do not converge to the ML solution
+# (before 0.7-4, the folded means were used)
+#
+# out: the 2l list returned by lav_mvn_cl_implied22l(); mu_w: the
+# model-implied within mean vector (same order as out$mu_w)
+lav_mvn_cl_em_unfold_means <- function(out = NULL, mu_w = NULL) {
+  mu_w <- as.numeric(mu_w)
+  out$mu_b <- out$mu_b - (mu_w - out$mu_w)
+  out$mu_w <- mu_w
+  out
+}
+
 # EM for the fitted (h0) model: E-step = lav_mvn_cl_em_estepb() (or the
 # missing-data engine), M-step = fit the two-group model to the expected
 # complete-data moments
@@ -1035,6 +1071,9 @@ lav_mvn_cl_em_h0 <- function(lavsamplestats = NULL,
       mu_w = lavimplied$mean[[1]], sigma_w = lavimplied$cov[[1]],
       mu_b = lavimplied$mean[[2]], sigma_b = lavimplied$cov[[2]]
     )
+    # the split of the means that is implied by the model (see
+    # lav_mvn_cl_em_unfold_means())
+    out <- lav_mvn_cl_em_unfold_means(out, mu_w = lavimplied$mean[[1]])
     # mu_y <- out$mu_y
     mu_z <- out$mu_z
     mu_w <- out$mu_w
@@ -1047,8 +1086,15 @@ lav_mvn_cl_em_h0 <- function(lavsamplestats = NULL,
     # mu_z and sigma_zz can be computed beforehand
     if (length(between_idx) > 0L) {
       z <- y2[, between_idx, drop = FALSE]
-      mu_z <- colMeans(y2)[between_idx]
-      sigma_zz <- cov(z) * (lp$nclusters[[2]] - 1L) / lp$nclusters[[2]]
+      if (!is.null(lp$cluster_weights)) {
+        # cluster sampling weights
+        tmp <- stats::cov.wt(z, wt = lp$cluster_weights, method = "ML")
+        mu_z <- tmp$center
+        sigma_zz <- tmp$cov
+      } else {
+        mu_z <- colMeans(y2)[between_idx]
+        sigma_zz <- cov(z) * (lp$nclusters[[2]] - 1L) / lp$nclusters[[2]]
+      }
       # sigma_zz <- 1/Lp$nclusters[[2]] * crossprod(Z) - tcrossprod(mu_z)
       # Y1Y1 <- Y1Y1[-between.idx, -between.idx, drop=FALSE]
     }
@@ -1065,7 +1111,24 @@ lav_mvn_cl_em_h0 <- function(lavsamplestats = NULL,
   free_idx <- which(lavpartable$free > 0L)
   mstep_fixed_x <- any(lavpartable$exo == 1L)
 
+  # pd_lv = TRUE: the M-step is also done with pd_lv = TRUE (a constrained
+  # M-step), so that all EM iterates are positive definite
+  pd <- NULL
+  if (lav_model_pd_on(lavoptions)) {
+    pd <- lav_model_pd_setup(lavmodel = lavmodel, lavpartable = lavpartable,
+                             lavoptions = lavoptions)
+  }
+  pd_flag <- !is.null(pd)
+  if (pd_flag) {
+    mstep_partable <- lav_model_pd_mstep_partable(mstep_partable, pd = pd)
+  }
+
   # M-step: fit the two-group model to the expected complete-data moments
+  mstep_nobs <- lp$nclusters
+  if (!is.null(lp$cluster_weights) || !is.null(lp$unit_weights)) {
+    cnt <- lav_cl_wt_counts(lp)
+    mstep_nobs <- list(cnt$nobs, cnt$nclusters)
+  }
   em_mstep <- function(implied, x_start) {
     local_partable <- mstep_partable
     # give current values as starting values
@@ -1088,7 +1151,11 @@ lav_mvn_cl_em_h0 <- function(lavsamplestats = NULL,
         within = implied$Mu.W,
         between = implied$Mu.B
       ),
-      sample_nobs = lp$nclusters,
+      # the weights of the two blocks in the M-step: the number of
+      # observations and the number of clusters; with sampling weights,
+      # these are the (non-integer) weighted counts sum_j w_j n*_j and
+      # sum_j w_j (see lav_cl_wt_counts())
+      sample_nobs = mstep_nobs,
       sample.cov.rescale = FALSE,
       control = list(
         iter.max = mstep_max_iter,
@@ -1096,6 +1163,7 @@ lav_mvn_cl_em_h0 <- function(lavsamplestats = NULL,
       ),
       fixed.x = mstep_fixed_x,
       estimator = "ML",
+      pd_lv = if (pd_flag) lavoptions$pd.lv else FALSE,
       warn = FALSE, # no warnings
       check.start = FALSE,
       check.post = FALSE,
@@ -1122,6 +1190,18 @@ lav_mvn_cl_em_h0 <- function(lavsamplestats = NULL,
       mu_w = implied_x$mean[[1]], sigma_w = implied_x$cov[[1]],
       mu_b = implied_x$mean[[2]], sigma_b = implied_x$cov[[2]]
     )
+    # the split of the means of the variables that appear at both levels:
+    # in the likelihood, only the sum mu_w + mu_b is identified, and
+    # lav_mvn_cl_implied22l() folds the two parts (mu_w = 0, mu_b = the
+    # sum); but in the complete-data model of the EM algorithm, the split
+    # matters: the random effects v_j have mean Mu.B, and the M-step model
+    # may imply a nonzero within mean for these variables (for example,
+    # with a within-only covariate that has a nonzero mean: y = lambda * f,
+    # f ~ x); the E-step must therefore use the split that is implied by
+    # the model; otherwise, the expected complete-data means are not
+    # consistent with the M-step model, and the EM iterations do not
+    # converge to the ML solution (fixed in 0.7-4)
+    out2 <- lav_mvn_cl_em_unfold_means(out2, mu_w = implied_x$mean[[1]])
     if (missing_flag) {
       # E-step + saturated update = the expected complete-data moments
       theta <- mi_engine$pack(
@@ -1213,11 +1293,24 @@ lav_mvn_cl_em_h0 <- function(lavsamplestats = NULL,
       FALSE
     }
     accel_fn <- if (acceleration == "qn") lav_em_qn else lav_em_squarem
-    out_em <- accel_fn(
-      theta = x_current, step_fn = em_step, logl_fn = em_logl,
-      fx0 = fx, conv_fn = em_conv, max_iter = max_iter,
-      logl_dec = 0 # inexact M-step: only accept monotone extrapolations
-    )
+    if (pd_flag) {
+      # extrapolate in the 'Cholesky' metric (always admissible)
+      pd_em <- lav_model_pd_em_wrap(pd = pd, step_fn = em_step,
+                                    logl_fn = em_logl, conv_fn = em_conv)
+      out_em <- accel_fn(
+        theta = pd_em$to_chol(x_current), step_fn = pd_em$step_fn,
+        logl_fn = pd_em$logl_fn,
+        fx0 = fx, conv_fn = pd_em$conv_fn, max_iter = max_iter,
+        logl_dec = 0
+      )
+      out_em$theta <- pd_em$to_model(out_em$theta)
+    } else {
+      out_em <- accel_fn(
+        theta = x_current, step_fn = em_step, logl_fn = em_logl,
+        fx0 = fx, conv_fn = em_conv, max_iter = max_iter,
+        logl_dec = 0 # inexact M-step: only accept monotone extrapolations
+      )
+    }
     x <- out_em$theta
     fx <- out_em$fx
     # a stall (the M-step no longer improves the loglikelihood) counts as
@@ -1393,6 +1486,9 @@ lav_mvn_cl_em_h0 <- function(lavsamplestats = NULL,
       }
 
       # state for the next E-step (converted above, right after the M-step)
+      # (with the split of the means that is implied by the model; see
+      # lav_mvn_cl_em_unfold_means())
+      out <- lav_mvn_cl_em_unfold_means(out, mu_w = implied2$mean[[1]])
       mu_z <- out$mu_z
       mu_w <- out$mu_w
       mu_b <- out$mu_b
@@ -1455,7 +1551,8 @@ lav_mvn_cl_em_estep_ranef <- function(ylp = NULL,
   # sample stats
   # nobs <- lp$nclusters[[1]]
   nclusters <- lp$nclusters[[2]]
-  cluster_size <- lp$cluster.size[[2]]
+  # (effective, if level-1 sampling weights) cluster sizes
+  cluster_size <- lav_cl_wt_counts(lp)$cluster_size
   between_idx <- lp$between.idx[[2]]
 
   y2 <- ylp[[2]]$Y2
@@ -1669,15 +1766,18 @@ lav_mvn_cl_em_estepb <- function( # Y1           = NULL, # not used!
                                  mu_z = NULL,
                                  mu_w = NULL,
                                  mu_b = NULL) {
-  # sample stats
-  nobs <- lp$nclusters[[1]]
-  nclusters <- lp$nclusters[[2]]
-  cluster_size <- lp$cluster.size[[2]]
+  # sample stats ((weighted) counts, see lav_cl_wt_counts(); with cluster
+  # sampling weights, every sum over the clusters is a weighted sum)
+  cnt <- lav_cl_wt_counts(lp)
+  nobs <- cnt$nobs
+  nclusters <- cnt$nclusters
+  wt_j <- cnt$wt
+  cluster_size <- cnt$cluster_size
   # cluster_idx <- lp$cluster.idx[[2]]
   between_idx <- lp$between.idx[[2]]
-  cluster_sizes <- lp$cluster.sizes[[2]]
-  ncluster_sizes <- lp$ncluster.sizes[[2]]
-  n_s <- lp$cluster.size.ns[[2]]
+  cluster_sizes <- cnt$cluster_sizes
+  ncluster_sizes <- cnt$ncluster_sizes
+  n_s <- cnt$n_s
 
   y2 <- ylp[[2]]$Y2
   y1y1 <- ylp[[2]]$Y1Y1
@@ -1742,6 +1842,23 @@ lav_mvn_cl_em_estepb <- function( # Y1           = NULL, # not used!
 
     # force symmetry
     covv <- (covv + t(covv)) / 2
+
+    # cluster sampling weights: weighted sums over the clusters
+    if (!is.null(wt_j)) {
+      ev_w <- ev * wt_j[cluster_size == nj]
+      evv <- covv + crossprod(ev_w, ev)
+      mw_s[clz, ] <- nj * colSums((ybar_j - ev) * wt_j[cluster_size == nj])
+      mb_s[clz, ] <- colSums(ev_w)
+      cw2_s <- cw2_s + nj * (evv - crossprod(ybar_j, ev_w)
+        - crossprod(ev_w, ybar_j))
+      cb_s <- cb_s + evv
+      if (length(between_idx) > 0L) {
+        zy_s <- zy_s + crossprod(y2[cluster_size == nj, between_idx,
+          drop = FALSE
+        ], ev_w)
+      }
+      next
+    }
 
     # E(vv|y) = Cov(v|y) + E(v|y)E(v|y)^T
     evv <- covv + crossprod(ev)

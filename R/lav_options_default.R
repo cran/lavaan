@@ -220,6 +220,11 @@ lav_options_default <- function() {
   elm("orthogonal.x", FALSE, bl = TRUE)
   elm("orthogonal.y", FALSE, bl = TRUE)
   elm("std.lv", FALSE, bl = TRUE)
+  # standardized solution: product terms with an observed component
+  # ("product": scaled by the SD of the product itself; "component":
+  # like latent product terms, scaled by the product of the component SDs,
+  # main effects as simple slopes at the means, centered product moments)
+  elm("std.ov.interaction", "component", chr = c("component", "product"))
   elm("correlation", FALSE, bl = TRUE) # correlation structure
   elm("effect.coding", FALSE, chr = c("",
                                       "loadings", "intercepts",
@@ -245,6 +250,9 @@ lav_options_default <- function() {
   # observed exogenous covariates (and imply auto.cov.lv.x = TRUE)
   elm("auto.cov.x", FALSE, bl = TRUE)
   elm("auto.cov.y", FALSE, bl = TRUE)
+  # if TRUE, random slopes are correlated with the other random effects of
+  # the between level (random slopes, random intercepts, factors)
+  elm("auto.cov.rv", FALSE, bl = TRUE)
   elm("auto.th", FALSE, bl = TRUE)
   elm("auto.delta", FALSE, bl = TRUE)
   elm("auto.efa", FALSE, bl = TRUE)
@@ -273,11 +281,28 @@ lav_options_default <- function() {
   ))
   elm("rotation.se", "bordered", chr = c("delta", "bordered"))
 
+  # alignment of a multiple-group confirmatory model
+  elm("alignment", "none", chr = c("none", "fixed", "free"))
+  elm(c("alignment.args", "method"), "loading.alignment",
+    chr = c(procrustes = "procrustes", loading.alignment = "loading.alignment",
+            alignment = "loading.alignment", la = "loading.alignment",
+            relative.alignment = "relative.alignment",
+            relative = "relative.alignment"))
+  elm(c("alignment.args", "epsilon"), 0.01, nm = "]0, 1]")
+  elm(c("alignment.args", "group_weights"), "sqrt.nobs",
+    chr = c("equal", "nobs", "sqrt.nobs"))
+  elm(c("alignment.args", "identification"), "reference",
+    chr = c("mean", "product", "reference"))
+  elm(c("alignment.args", "std_ov"), FALSE, bl = TRUE)
+  elm(c("alignment.args", "rstarts"), 30L, nm = "[0, 1e+06]")
+  # the reference group: a group number, a group label, or "auto"
+  elm(c("alignment.args", "reference_group"), 1L)
+
   # rotation-args sublist
   elm(c("rotation.args", "orthogonal"), FALSE, bl = TRUE)
   elm(c("rotation.args", "row_weights"), "default", chr = c(
     default = "default", kaiser = "kaiser", none = "none",
-    cureton.mulaik = "cm", cm = "cm"))
+    cureton.mulaik = "cureton.mulaik", cm = "cureton.mulaik"))
   elm(c("rotation.args", "std_ov"), TRUE, bl = TRUE)
   elm(c("rotation.args", "geomin_epsilon"), 0.001, nm = "]0, 1.00]")
   # was 0.01 < 0.6-10
@@ -285,10 +310,15 @@ lav_options_default <- function() {
   elm(c("rotation.args", "cf_gamma"), 0, nm = "[0, 1]")
   elm(c("rotation.args", "oblimin_gamma"), 0, nm = "[0, 1000]")
   elm(c("rotation.args", "promax_kappa"), 4, nm = "[0, 1000]")
+  # simplimax: number of loadings driven to zero; 0 = p * (m - 1)
+  elm(c("rotation.args", "simplimax_k"), 0L, nm = "[0, 1e+07]",
+      num2int = TRUE)
   elm(c("rotation.args", "target"), matrix(0, 0L, 0L), oklen = c(0, 1e+32))
   elm(c("rotation.args", "target_mask"), matrix(0, 0L, 0L), oklen = c(0, 1e+32))
   elm(c("rotation.args", "rstarts"), 30L, nm = "[0, 1e+07]")
   elm(c("rotation.args", "algorithm"), "gpa", chr = c("gpa", "pairwise"))
+  # pairwise algorithm: sweep-level extrapolation
+  elm(c("rotation.args", "pairwise_accelerate"), TRUE, bl = TRUE)
   elm(c("rotation.args", "reflect"), TRUE, bl = TRUE)
   elm(c("rotation.args", "order_lv_by"), "index",
       chr = c("sumofsquares", "index", "none"))
@@ -301,12 +331,31 @@ lav_options_default <- function() {
   elm(c("rotation.args", "verbose"), FALSE, bl = TRUE)
   elm(c("rotation.args", "jac_init_rot"), TRUE, bl = TRUE)
   elm(c("rotation.args", "max_iter"), 10000L, nm = "[0, 1e+12]")
-  elm(c("rotation.args", "mg_agreement"), FALSE, bl = TRUE)
+  elm(c("rotation.args", "mg_agreement"), FALSE, bl = TRUE,
+    chr = c(mgfr = "mgfr", alignment = "alignment"))
+  elm(c("rotation.args", "mg_agreement_preset"), "none",
+    chr = c(none = "none", mgfr = "mgfr", alignment = "alignment"))
   elm(c("rotation.args", "mg_agreement_weight"), 0.5, nm = "[0, 1]")
-  elm(c("rotation.args", "mg_agreement_algorithm"), "pairwise",
-    chr = c("pairwise", "lg"))
+  elm(c("rotation.args", "mg_agreement_group_weights"), "equal",
+      chr = c("equal", "nobs", "sqrt.nobs"))
+  elm(c("rotation.args", "mg_agreement_algorithm"), "gpa",
+    chr = c(gpa = "gpa", pairwise = "pairwise", lg = "pairwise"))
   elm(c("rotation.args", "mg_agreement_method"), "procrustes",
-    chr = c("procrustes", "loading.alignment"))
+    chr = c(procrustes = "procrustes", loading.alignment = "loading.alignment",
+            alignment = "loading.alignment", la = "loading.alignment",
+            relative.alignment = "relative.alignment",
+            relative = "relative.alignment"))
+  elm(c("rotation.args", "mg_agreement_epsilon"), 0.01, nm = "]0, 1]")
+  elm(c("rotation.args", "mg_agreement_scales"), "equal",
+    chr = c("equal", "free"))
+  elm(c("rotation.args", "mg_agreement_rotate"), TRUE, bl = TRUE)
+  elm(c("rotation.args", "mg_agreement_intercepts"), "none",
+    chr = c("none", "fixed", "free"))
+  elm(c("rotation.args", "mg_agreement_identification"), "mean",
+    chr = c("mean", "product", "reference"))
+  # the reference group (a group number or a group label)
+  elm(c("rotation.args", "mg_agreement_reference_group"), 1L)
+  elm(c("rotation.args", "mg_agreement_std_ov"), FALSE, bl = TRUE)
 
   # full data
   elm("std.ov", FALSE, bl = TRUE)
@@ -334,6 +383,10 @@ lav_options_default <- function() {
   elm("sampling.weights.normalization", "group", chr = c(
     "total", "group", "none"))
   elm("sampling.weights.type", "design", chr = c("design", "frequency"))
+  # two-level models only: scaling of the level-1 (within) sampling weights
+  elm("sampling.weights.scaling", "cluster", chr = c(
+    cluster = "cluster", ecluster = "ecluster", none = "none",
+    unscaled = "none"))
   elm("samplestats", TRUE, bl = TRUE)
 
   # summary data
@@ -379,10 +432,19 @@ lav_options_default <- function() {
   elm("representation", "default", chr = c(
     default = "LISREL", lisrel = "LISREL", ram = "RAM"))
   elm("do.fit", TRUE, bl = TRUE)
+  # external estimation backend: "lavaan" (default), the name of a
+  # registered backend (see lavBackendRegister()), or a function
+  elm("backend", "lavaan")
+  elm("backend.args", list(), oklen = c(0L, 100L))
   elm("bounds", "none", chr = c(
     "none", "default", "standard", "user", "wide", "wide.zerovar", "pos.var",
     "pos.ov.var", "pos.lv.var"))      # new in 0.6-6
   elm("rstarts", 0L, nm = "[0, 10000]", num2int = TRUE) # new in 0.6-18
+  # keep the var-cov matrix of the latent variables positive definite
+  # (TRUE, FALSE, or "auto": only where possible)
+  # "default" - resolved later: "auto" if the model contains random slopes
+  #             (rv() modifier) and mimic is not "Mplus", FALSE otherwise
+  elm("pd.lv", "default", chr = c("default", "auto"), bl = TRUE) # 0.7-3
 
   # inference
   elm("se", "default", chr = c(
@@ -479,8 +541,21 @@ lav_options_default <- function() {
   # old approach trace.UGamma2
   elm("ug2.old.approach", FALSE, bl = TRUE)
 
-  # bootstrap
-  elm("bootstrap", list(R = 1000L))
+  # bootstrap: the number of bootstrap draws (a single integer; this is
+  # what lavInspect(, "options")$bootstrap returns)
+  # the user may also provide a list, eg bootstrap = list(R = 1000,
+  # method = "ij"): the extra elements are moved to bootstrap.args
+  elm("bootstrap", 1000L, nm = "[1, 1e+09]", num2int = TRUE)
+  # bootstrap.args sublist
+  # - method: "refit" (refit the model for every bootstrap sample), or
+  #           "ij" or "hoij2" (first-order or second-order infinitesimal
+  #           jackknife approximation, no refitting)
+  # - guard, guard_tol: (method = "hoij2" only) refit the model for the
+  #           bootstrap samples where the approximation is not accurate
+  elm(c("bootstrap.args", "method"), "refit",
+      chr = c("refit", "ij", "hoij2"))
+  elm(c("bootstrap.args", "guard"), TRUE, bl = TRUE)
+  elm(c("bootstrap.args", "guard_tol"), 0.25, nm = "[0, 1e+09]")
 
   # gamma
   elm("gamma.n.minus.one", FALSE, bl = TRUE)
@@ -523,8 +598,9 @@ lav_options_default <- function() {
   # compute the loglikelihood as a byproduct of the E-step?
   # (two-level + missing data, plain iterations only)
   elm(c("em.args", "fused"), TRUE, bl = TRUE)
-  # if the EM iterations end with a non-negligible gradient (a 'stall'),
-  # refine the solution with nlminb, warm-started at the EM values?
+  # when the EM iterations end, refine the solution with nlminb,
+  # warm-started at the EM values? (always, since 0.7-3; before, only if
+  # the EM iterations ended with a gradient larger than dx_tol)
   # (the EM solution is kept if nlminb fails to converge, or ends up
   # at a worse solution)
   elm(c("em.args", "nlminb_handoff"), TRUE, bl = TRUE)

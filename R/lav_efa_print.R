@@ -119,15 +119,7 @@ lav_efalist_summary_print <- function(x, nd = 3L, cutoff = 0.3,
   # estimator
   c1 <- c("Estimator")
   # second column
-  tmp_est <- toupper(x$estimator)
-  if (tmp_est == "DLS") {
-    dls_first_letter <- substr(
-      x$estimator.args$dls_gamma_nt,
-      1L, 1L
-    )
-    tmp_est <- paste("DLS-", toupper(dls_first_letter), sep = "")
-  }
-  c2 <- tmp_est
+  c2 <- lav_print_estimator(x$estimator, x$estimator.args)
 
   # additional estimator args
   if (!is.null(x$estimator.args) &&
@@ -138,20 +130,16 @@ lav_efalist_summary_print <- function(x, nd = 3L, cutoff = 0.3,
     }
   }
 
+  # correlation structure (full or partial)
+  if (!is.null(x$correlation) && !isFALSE(x$correlation)) {
+    c1 <- c(c1, "Correlation structure")
+    c2 <- c(c2, x$correlation)
+  }
+
   # rotation method
   c1 <- c(c1, "Rotation method")
-  if (x$rotation == "none") {
-    mm <- toupper(x$rotation)
-  } else if (x$rotation.args$orthogonal) {
-    mm <- paste(toupper(x$rotation), " ", "ORTHOGONAL",
-      sep = ""
-    )
-  } else {
-    mm <- paste(toupper(x$rotation), " ", "OBLIQUE",
-      sep = ""
-    )
-  }
-  c2 <- c(c2, mm)
+  c2 <- c(c2, lav_print_rotation_method(x$rotation,
+                                        x$rotation.args$orthogonal))
 
   if (x$rotation != "none") {
     # method options
@@ -170,13 +158,16 @@ lav_efalist_summary_print <- function(x, nd = 3L, cutoff = 0.3,
     } else if (x$rotation == "promax") {
       c1 <- c(c1, "Promax kappa")
       c2 <- c(c2, x$rotation.args$promax_kappa)
+    } else if (x$rotation == "simplimax") {
+      c1 <- c(c1, "Simplimax k")
+      k <- x$rotation.args$simplimax_k
+      c2 <- c(c2, if (is.null(k) || k < 1L) "p(m-1)" else k)
     }
 
     # rotation algorithm
     c1 <- c(c1, "Rotation algorithm (rstarts)")
-    tmp <- paste(toupper(x$rotation.args$algorithm),
-      " (", x$rotation.args$rstarts, ")",
-      sep = ""
+    tmp <- paste0(lav_print_rotation_algorithm(x$rotation.args$algorithm),
+      " (", x$rotation.args$rstarts, ")"
     )
     c2 <- c(c2, tmp)
 
@@ -190,11 +181,7 @@ lav_efalist_summary_print <- function(x, nd = 3L, cutoff = 0.3,
 
     # Row weights
     c1 <- c(c1, "Row weights")
-    tmp_txt <- x$rotation.args$row_weights
-    c2 <- c(c2, paste(toupper(substring(tmp_txt, 1, 1)),
-      substring(tmp_txt, 2),
-      sep = ""
-    ))
+    c2 <- c(c2, lav_print_row_weights(x$rotation.args$row_weights))
   }
 
   # format c1/c2

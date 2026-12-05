@@ -4,7 +4,8 @@ lav_step04_pt <- function(slot_par_table = NULL,
                                        lavoptions = NULL,
                                        lavdata = NULL,
                                        constraints = NULL,
-                                       marker = NULL) {
+                                       marker = NULL,
+                                       meanstructure_explicit = FALSE) {
   # # # # # # # # # # # #
   # #  4. lavpartable # #
   # # # # # # # # # # # #
@@ -69,6 +70,25 @@ lav_step04_pt <- function(slot_par_table = NULL,
     #                  type = "ov.x", ov.x.fatal = TRUE)
     # }
     tmp_data_ov <- lavdata@ov
+    # ordered exogenous covariates if conditional.x = FALSE: the
+    # covariates are part of the joint model, and the sample statistics of
+    # an ordered covariate are thresholds and polychoric/polyserial
+    # correlations. The covariate must then be a regular ordered variable
+    # in the parameter table (thresholds, scaling factor), and this is not
+    # compatible with fixed.x = TRUE
+    if (!isTRUE(lavoptions$conditional.x) && isTRUE(lavoptions$fixed.x) &&
+        lavoptions$estimator != "catML") {
+      ord_x <- tmp_data_ov$name[tmp_data_ov$type == "ordered" &
+        tmp_data_ov$name %in% unlist(lavdata@ov.names.x)]
+      if (length(ord_x) > 0L) {
+        lav_msg_stop(gettextf(
+          "exogenous covariate(s) declared as ordered: %s; if conditional_x =
+           FALSE, this is only supported if fixed_x = FALSE (the covariate is
+           then treated as an ordered variable, with thresholds). Use fixed_x
+           = FALSE, conditional_x = TRUE, or treat the covariate as numeric.",
+          lav_msg_view(ord_x, log_sep = "none")))
+      }
+    }
     if (lavoptions$estimator == "catML") {
       lavoptions$meanstructure <- FALSE
       tmp_data_ov$type <- rep("numeric", length(tmp_data_ov$type))
@@ -108,6 +128,7 @@ lav_step04_pt <- function(slot_par_table = NULL,
         auto_cov_lv_x = lavoptions$auto.cov.lv.x,
         auto_cov_x = lavoptions$auto.cov.x,
         auto_cov_y = lavoptions$auto.cov.y,
+        auto_cov_rv = lavoptions$auto.cov.rv,
         auto_th = lavoptions$auto.th,
         auto_delta = lavoptions$auto.delta,
         auto_efa = lavoptions$auto.efa,
@@ -171,6 +192,36 @@ lav_step04_pt <- function(slot_par_table = NULL,
       lavpartable$ustart[zero_var_idx] <- lavoptions$em.args$zerovar_offset
     }
     lavpartable <- lav_pt_set_cache(lavpartable, NULL, force = TRUE)
+  }
+
+  # if the model was given as a parameter table (or a fitted lavaan
+  # object), the parameter table is not created from the options, and the
+  # meanstructure option (which may have been switched on because a
+  # sample_mean= or group= argument was given) can be in conflict with the
+  # parameter table: meanstructure = TRUE, but no intercepts/means (~1) in
+  # the parameter table. The parameter table decides: there is no mean
+  # structure (otherwise, the model-implied means do not exist, and
+  # computing eg the loglikelihood fails with a cryptic error)
+  if (isTRUE(lavoptions$meanstructure) &&
+      !(is.character(model) || inherits(model, "formula")) &&
+      !any(lavpartable$op == "~1") &&
+      !isTRUE(lavoptions$.categorical) &&
+      !isTRUE(lavoptions$conditional.x) &&
+      lavdata@nlevels == 1L) {
+    if (lavoptions$missing %in% c("ml", "ml.x")) {
+      lav_msg_stop(gettextf(
+        "The parameter table does not contain any intercepts or means (~1),
+         but a mean structure is needed if missing = %s.",
+        dQuote(lavoptions$missing)))
+    }
+    # only tell the user if meanstructure = TRUE was explicitly requested;
+    # otherwise (sample_mean= or group= was given), this is done silently
+    if (meanstructure_explicit) {
+      lav_msg_note(gettext(
+        "The parameter table does not contain any intercepts or means (~1);
+         the meanstructure option is set to FALSE."))
+    }
+    lavoptions$meanstructure <- FALSE
   }
 
   list(

@@ -48,7 +48,16 @@ Model features:
       exogenous `x' variables are modeled jointly with the other variables, and 
       the model-implied statistics reflect both sets of variables. If
       \code{"default"}, the value is set depending on the estimator, and
-      whether or not the model involves categorical endogenous variables.}
+      whether or not the model involves categorical endogenous variables.
+      An exogenous covariate that is declared as ordered is treated as a
+      numeric variable if \code{conditional_x = TRUE} (with a warning). If
+      \code{conditional_x = FALSE} (and \code{fixed_x = FALSE}), it is
+      treated as an ordered variable, just like the other ordered variables
+      in the model: it gets thresholds (and a scaling factor), and the
+      regression coefficient of the covariate refers to its underlying
+      latent response variable. The combination \code{conditional_x =
+      FALSE} and \code{fixed_x = TRUE} is not supported for an ordered
+      covariate.}
     \item{\code{fixed_x}:}{If \code{TRUE}, the exogenous `x' covariates are 
       considered fixed variables and the means, variances and covariances of 
       these variables are fixed to their sample values. If \code{FALSE}, they 
@@ -69,6 +78,22 @@ Model features:
       the \code{group_equal} argument, then only the latent variances
       of the first group will be fixed to 1.0, while the latent
       variances of other groups are set free.}
+    \item{\code{std_ov_interaction}:}{Character. How product terms with
+      an observed component (an observed product term such as \code{x1:x2},
+      or a mixed product term such as \code{f1:x1}) are treated in the
+      standardized solution (see \code{\link{standardizedSolution}}).
+      If \code{"component"} (the default), the product term is treated like
+      a latent product term: it is scaled by the product of the standard
+      deviations of its components, the main effects of the components are
+      reported as simple slopes evaluated at the means of the other
+      components, and the (co)variances and means involving the product
+      term are centered first. If \code{"product"} (the behavior of lavaan
+      versions before 0.7-3), the product term is treated as a variable in
+      its own right: it is scaled by its own standard deviation, and the
+      main effects of its components are not adjusted. Observed variables that are not standardized (for example, the
+      exogenous covariates under \code{std.nox}) keep their metric and are
+      not centered. Product terms with only latent components always use
+      the component-based treatment.}
     \item{\code{effect_coding}:}{Can be logical or character string. If
      logical and \code{TRUE}, this implies 
      \code{effect_coding = c("loadings", "intercepts")}. If logical and 
@@ -88,9 +113,10 @@ Model features:
      are represented in the parameter table as duplicated free parameters
      (instead of extra rows with \code{op = "=="}). The default is
      \code{FALSE}.}
-    \item{\code{parameterization}:}{Currently only used if data is 
-      categorical. If \code{"delta"}, the delta parameterization is used. 
-      If \code{"theta"}, the theta parameterization is used.}
+    \item{\code{parameterization}:}{Currently only used if data is
+      categorical. If \code{"Delta"} (the default), the Delta
+      parameterization is used. If \code{"Theta"}, the Theta
+      parameterization is used. (The value is case-insensitive.)}
     \item{\code{correlation}:}{Only used for (single-level)
      continuous data. If \code{TRUE}, analyze a correlation matrix (instead
      of a (co)variance matrix). This implies that the residual observed
@@ -119,7 +145,8 @@ Model features:
      augmented moments, so correlation structures can be fit to
      incomplete data by full-information maximum likelihood (use
      \code{estimator = "MLR"} for sandwich standard errors under
-     MAR). \code{conditional_x = TRUE} is supported on the ML route as
+     MAR); this requires \code{conditional_x = FALSE}.
+     \code{conditional_x = TRUE} is supported on the ML route as
      well: the exogenous x are standardized internally (a fixed
      transformation -- the analysis conditions on x), the y-side
      scales are free \code{~*~} parameters, and the unit-variance
@@ -167,7 +194,13 @@ Model features:
      (endogenous) variables, and \code{sam()}. For models where all
      endogenous variables are declared \code{ordered}, the fitted
      moments are already correlations, and \code{correlation = TRUE} is
-     redundant (but harmless).}
+     redundant (but harmless). If \code{correlation} is not specified
+     and the input looks like a correlation matrix (a \code{sample_cov}
+     with unit diagonal, or raw \code{data} in which all continuous model
+     variables were standardized to unit variance), a warning asks to
+     set \code{correlation = TRUE} (correlation structure) or
+     \code{correlation = FALSE} (ordinary covariance analysis)
+     explicitly.}
     \item{\code{composites_cov}:}{Character string. Only used if the model
      contains composites. Controls whether the composite-indicator
      (co)variances (the elements of the \code{T} matrix) are fixed to their
@@ -226,6 +259,16 @@ Model features:
     \item{\code{auto_cov_y}:}{If \code{TRUE}, the covariances of dependent 
       variables (both observed and latent) are included in the model and set 
       free.}
+    \item{\code{auto_cov_rv}:}{If \code{TRUE}, the covariances between the
+      random slopes of a two-level model (the \code{rv()} modifier) and the
+      other random effects of the between level (the other random slopes,
+      the random intercepts, and the between-level factors) are included
+      in the model and set free. If these covariances are fixed to zero,
+      the model is not invariant to the location of the covariates that
+      carry the random slopes. This is the default in the \code{sem()},
+      \code{cfa()} and \code{growth()} functions, unless
+      \code{mimic = "Mplus"}. See \code{\link{model.syntax}} for the
+      details.}
     \item{\code{auto_th}:}{If \code{TRUE}, thresholds for limited dependent 
       variables are included in the model and set free.}
     \item{\code{auto_delta}:}{If \code{TRUE}, response scaling parameters 
@@ -365,7 +408,22 @@ Data options:
       group, \code{"group"} and \code{"total"} are identical; they only differ
       when there are multiple groups, in which case \code{"group"} keeps each
       group's relative contribution proportional to its sample size, matching
-      the behavior of Mplus.)}
+      the behavior of Mplus.) In a two-level model, the same option is used
+      for the cluster sampling weights (see the
+      \code{sampling_weights_cluster} argument): they are rescaled so that
+      the implied weights of the level-1 units (each unit inherits the weight
+      of its cluster) sum to the (total or group) sample size.}
+    \item{\code{sampling_weights_scaling}:}{Only used in a two-level
+      model, if (level-1) sampling weights are provided (see the
+      \code{sampling_weights} argument). Determines how these weights are
+      rescaled within each cluster. If \code{"cluster"} (the default), the
+      weights are rescaled so that they sum to the cluster size. If
+      \code{"ecluster"}, they are rescaled so that they sum to the
+      effective cluster size (the squared sum of the weights divided by the
+      sum of the squared weights). If \code{"none"} (or \code{"unscaled"}),
+      the weights are not rescaled. The sum of the (rescaled) weights of a
+      cluster acts as the cluster size in the (pseudo) loglikelihood. These
+      settings correspond to the \code{WTSCALE} option of Mplus.}
     \item{\code{sampling_weights_type}:}{Only used when sampling weights are
       provided and the estimator relies on a weight matrix or sandwich variance:
       the least-squares family (GLS/WLS/DWLS/ULS/DLS, both continuous and
@@ -454,7 +512,13 @@ Estimation options:
       (sometimes called ADF estimation), \code{"ULS"} for unweighted least 
       squares, \code{"DWLS"} for diagonally weighted least squares,
       and \code{"DLS"} for distributionally-weighted least squares. These
-      are the main options that affect the estimation. For convenience, the
+      are the main options that affect the estimation. For two-level
+      models, the least-squares estimators (\code{"GLS"}, \code{"WLS"},
+      \code{"DWLS"} and \code{"ULS"}) fit the model to the within and
+      between means and covariances of the unrestricted (h1) model; for
+      \code{"GLS"}, the weight matrix is the (normal-theory) expected
+      information matrix of this unrestricted model (complete continuous
+      data only). For convenience, the
       \code{"ML"} option can be extended as \code{"MLM"}, \code{"MLMV"},
       \code{"MLMVS"}, \code{"MLF"}, and \code{"MLR"}.
       The estimation will still be plain \code{"ML"}, but now
@@ -685,7 +749,11 @@ Estimation options:
       over the sample moments (\code{"MGM"}, \code{"JS"}/\code{"JSA"}),
       \code{"robust"} selects the ADF (distribution-free) moment
       covariance, which equals the infinitesimal-jackknife (sandwich)
-      covariance of the estimator.
+      covariance of the estimator. For the \code{"MGM"} and \code{"IV"}
+      estimators, the ADF moment covariance (and the corresponding test
+      statistic \code{"browne.residual.adf"}) is the default if sampling
+      weights are used: the normal-theory version ignores the sampling
+      weights.
       If \code{"boot"} or \code{"bootstrap"}, bootstrap standard errors are
       computed using standard bootstrapping (unless Bollen-Stine bootstrapping
       is requested for the test statistic; in this case bootstrap standard
@@ -700,10 +768,19 @@ Estimation options:
       chi-square statistic, Browne's residual-based (NT, model-based)
       test statistic (also known as the reweighted least-squares (RLS)
       statistic) is computed, as its type I error rates are much closer
-      to the nominal level. With sampling weights, the ADF version
-      (\code{"browne.residual.adf"}) is used instead; for multilevel
-      data (and a few other settings where no suitable Gamma matrix is
-      available), only the standard statistic is computed. See also the
+      to the nominal level. With incomplete data (\code{missing = "ml"};
+      also for two-level data),
+      the sample-based version (\code{"browne.residual.nt"}) is used
+      instead (since 0.7-4), where the covariance matrix of the sample
+      statistics is based on the observed information of the saturated
+      model, evaluated at the saturated estimates: with incomplete data,
+      the model-based version is conservative and has less power.
+      With sampling weights, the ADF version
+      (\code{"browne.residual.adf"}) is used instead; for two-level
+      data, the NT model-based version is available since 0.7-4 (also
+      with \code{conditional_x = TRUE}); in a few other settings where no
+      suitable Gamma matrix is available, only the standard statistic is
+      computed. See also the
       \code{\link{lavTest}} function to extract (alternative)
       test statistics from a fitted lavaan object. FMG test names such as
       \code{"peba4"}, \code{"pols3"}, \code{"pall"}, and \code{"all"} can be
@@ -758,9 +835,40 @@ Estimation options:
      \code{seed} (integer or \code{NULL}; optional seed for
      reproducibility).}
    \item{\code{bootstrap}:}{Number of bootstrap draws, if bootstrapping is 
-     used.}
+     used. This can also be a list with elements \code{R} (the number of
+     bootstrap draws; default 1000) and \code{method}. If \code{method} is
+     \code{"refit"} (the default), the model is refitted for every bootstrap
+     sample. If \code{method} is \code{"ij"} or \code{"hoij2"}, the
+     bootstrap draws are approximated by the (first-order or second-order)
+     infinitesimal jackknife, without refitting the model. For
+     \code{"hoij2"}, the elements \code{guard} (logical; default
+     \code{TRUE}) and \code{guard_tol} (default 0.25) control whether the
+     model is still refitted for those bootstrap samples where the
+     approximation is not accurate enough; see
+     \code{\link{lavBootstrap}} for details. In the fitted object, the
+     \code{bootstrap} option is always stored as a single integer (the
+     number of bootstrap draws); the other elements are stored in the
+     \code{bootstrap_args} option.}
+   \item{\code{bootstrap_args}:}{List. The settings of the bootstrap
+     (apart from the number of draws): \code{method}, \code{guard} and
+     \code{guard_tol}. They can also be provided as elements of the
+     \code{bootstrap} option (see above).}
    \item{\code{do_fit}:}{If \code{FALSE}, the model is not fit, and the 
      current starting values of the model parameters are preserved.}
+   \item{\code{backend}:}{Character (or function). The estimation
+     backend: \code{"lavaan"} (the default), or the name of a backend
+     registered with \code{\link{lavBackendRegister}} (for example a
+     package that estimates models with data-defined (\code{":~"})
+     parameters using a casewise likelihood). lavaan then prepares the
+     model as with \code{do_fit = FALSE}, hands the object to the backend,
+     and imports its results (see \code{\link{lavImportResults}}). A bare
+     function \code{function(object, args)} is accepted as a shortcut for
+     interactive use; it is registered under an anonymous name for the
+     session. With \code{se = "bootstrap"}, every bootstrap replicate is
+     estimated by the backend as well (ordinary nonparametric bootstrap
+     only); likewise for \code{lavBootstrap()} on the fitted object.}
+   \item{\code{backend_args}:}{List. Settings passed on to the backend
+     (the \code{args} argument of its function).}
 }
 
 Optimization options:
@@ -818,8 +926,21 @@ Optimization options:
       helps convergence. After the optimization, they are treated as free
       parameters again (e.g., when standard errors are computed).}
     \item{\code{optim_dx_tol}}{Numeric. Tolerance used for checking if
-      the elements of the (unscaled) gradient are all zero (in absolute 
+      the elements of the (unscaled) gradient are all zero (in absolute
       value). The default value is 0.001.}
+    \item{\code{optim_parscale}:}{Character. If \code{"standardized"},
+      the optimizer works with rescaled parameters: each free parameter
+      is multiplied by the factor that would transform it to its
+      standardized metric (as if all observed variables had unit
+      variance; a latent variable takes the scale of its marker
+      indicator). This makes the optimization problem better conditioned
+      when the observed variables have very different variances, and
+      the scaling is safe to use with any type of constraint (the
+      constraints are always imposed on the original parameters). The
+      default is \code{"none"}; the retry strategy of the optimizer
+      (see \code{optim_attempts}) uses \code{"standardized"} when the
+      first attempt fails. Note that the \code{rescale_data} option
+      offers a more radical solution for badly scaled data.}
     \item{\code{gn_args}:}{List. Options related to the Gauss-Newton
       optimizer (\code{optim_method = "GN"}). The default values are
       \code{gn_args = list(max_iter = 200, tol_x = 1e-05,
@@ -842,7 +963,12 @@ Optimization options:
       observed and latent variances, and factor loadings. If
       \code{bounds = "wide"}, lower and upper bounds are computed for
       observed and latent variances, and factor loadings; but the range of
-      the bounds is enlarged (allowing again for slightly negative variances).}
+      the bounds is enlarged (allowing again for slightly negative variances).
+      For multilevel models, the bounds are computed for each level
+      separately, using the within and between variances of the unrestricted
+      (h1) model (see the \code{upper_factor_between} element of the
+      \code{optim_bounds} option); automatic bounds are not available (yet)
+      for models with random slopes.}
     \item{\code{optim_bounds}:}{List. This can be used instead of the 
       \code{bounds} argument to allow more control. Possible elements of the
       list are \code{lower}, \code{upper}, \code{lower_factor} and 
@@ -856,9 +982,60 @@ Optimization options:
       example, 1.1 or 1.2; the default is 1.0). Other elements are
       \code{min_reliability_marker} which sets the lower bound for the
       reliability of the marker indicator (if any) of each factor 
-      (default is 0.1). Finally, the \code{min_var_lv_endo} element indicates
+      (default is 0.1). The \code{min_var_lv_endo} element indicates
       the lower bound of the variance of any endogenous latent variable
-      (default is 0.0).}
+      (default is 0.0). Finally, the \code{upper_factor_between} element is
+      only used for multilevel models: it is the factor by which the
+      between-level variances of the unrestricted (h1) model are
+      multiplied before they are used to compute the upper bounds of the
+      between-level parameters (default is 1.5). This extra slack is
+      needed because the model-implied between-level variances can be
+      larger than those of the unrestricted model, in particular if the
+      intraclass correlations are small or the number of clusters is
+      small.}
+    \item{\code{pd_lv}:}{Logical, or \code{"auto"}. If \code{TRUE}, the
+      model is estimated
+      in such a way that the variance-covariance matrix of the latent
+      variables is positive definite. To achieve this, the free (residual)
+      variances and covariances of the latent variables (the elements of
+      the Psi matrix) are replaced, during optimization only, by the
+      elements of the Cholesky factor of this matrix. Covariances that are
+      fixed to zero remain exactly zero. If the solution is in the interior
+      of the admissible region, the results are identical to those of the
+      default setting (\code{pd_lv = FALSE}). If the solution is on
+      (or very close to) the boundary (for example, a correlation between
+      two latent variables that is equal to one, or a latent variance that
+      is equal to zero), a warning is given. In this case, the boundary is
+      treated as an active (inequality) constraint: the standard errors
+      are computed as if the model was restricted to this boundary (just
+      like a parameter that sits on a bound), and some standard errors may
+      be zero. The degrees of freedom are not adjusted, and the test
+      statistic(s) may not follow a chi-square distribution. This option
+      is currently only available if the variances of the latent
+      variables are either free or fixed to a positive value (for example,
+      \code{std_lv = TRUE}), if the covariances among the latent variables
+      are either free or fixed to zero, and if these variances and
+      covariances are not
+      involved in equality or inequality constraints and have no
+      user-specified bounds; in all other cases, an error is given.
+      Automatic bounds (see the \code{bounds} option) are ignored for
+      these variances and covariances. In two-level models, the random
+      slopes (see the \code{rv()} modifier) are treated as latent
+      variables, so that the variance-covariance matrix of the random
+      effects is positive definite too. This option is available if the
+      model is estimated by a quasi-Newton optimizer (for example,
+      \code{optim_method = "nlminb"}), or by the EM algorithm
+      (\code{optim_method = "em"}; the M-step is then a constrained
+      M-step). If \code{"auto"}, the option is applied wherever this is
+      possible: a set of (correlated) latent variables that can not be
+      handled (for example, because \code{group_equal} includes
+      \code{"lv.variances"}) is silently left alone instead of raising an
+      error, and nothing is done if the optimizer does not support this
+      option. Note that with \code{"auto"}, two models that are compared
+      may not have been estimated in the same way. The default is
+      \code{FALSE}, unless the model contains random slopes (see the
+      \code{rv()} modifier): in that case, the default is \code{"auto"},
+      except if \code{mimic = "Mplus"}.}
     \item{\code{em_args}:}{List. Options related to the EM algorithm that
       is used to estimate the model parameters when
       \code{optim_method = "em"} (currently only available for multilevel
@@ -877,11 +1054,13 @@ Optimization options:
       and the \code{fused} element controls whether the loglikelihood is
       computed as a byproduct of the E-step (see the \code{em_h1_args}
       option for details on both). If the \code{nlminb_handoff} element
-      is \code{TRUE} (the default), and the EM iterations end with a
-      non-negligible gradient (larger than \code{dx_tol}; this typically
-      happens when the loglikelihood stalls before the gradient has
-      converged), the solution is refined by a quasi-Newton (nlminb)
-      run, warm-started at the EM values; the refined solution is only
+      is \code{TRUE} (the default), the solution of the EM iterations
+      is always refined by a quasi-Newton (nlminb) run, warm-started at
+      the EM values, so that the final solution meets the same
+      convergence criteria as a solution that is found by nlminb alone
+      (the stopping rules of the EM algorithm are absolute criteria, and
+      the EM solution may still be slightly off); the refined solution
+      is only
       accepted if nlminb converges to an (at least) equally good
       solution; otherwise, the EM solution is retained. If, in addition,
       the \code{early_handoff} element is \code{TRUE} (the default), the

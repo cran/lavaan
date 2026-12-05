@@ -1,5 +1,6 @@
 lav_step02_options <- function(slot_options = NULL,
                                       slot_data = NULL,
+                                      within_x_cond = FALSE,
                                       flat_model = NULL,
                                       ordered = NULL,
                                       ordered_orig = NULL,
@@ -9,6 +10,7 @@ lav_step02_options <- function(slot_options = NULL,
                                       sample_nobs = NULL,
                                       ov_names_l = NULL,
                                       sampling_weights = NULL,
+                                      sampling_weights_cluster = NULL,
                                       constraints = NULL,
                                       group = NULL,
                                       ov_names_x = NULL,
@@ -108,6 +110,12 @@ lav_step02_options <- function(slot_options = NULL,
     # modifyList
     if (is.list(dotdotdot$rotation.args)) {
       dotdotdot$rotation.args <- lav_snake_case(dotdotdot$rotation.args)
+      # presets of the agreement rotation (mg_agreement = "mgfr" or
+      # "alignment"): fill in what the user did not supply
+      dotdotdot <- lav_options_mg_agreement_preset(dotdotdot)
+    }
+    if (is.list(dotdotdot$alignment.args)) {
+      dotdotdot$alignment.args <- lav_snake_case(dotdotdot$alignment.args)
     }
     if (is.list(dotdotdot$em.args)) {
       dotdotdot$em.args <- lav_snake_case(dotdotdot$em.args)
@@ -233,9 +241,23 @@ lav_step02_options <- function(slot_options = NULL,
     # random slopes (rv() modifier)?
     opt$.rv <- !is.null(flat_model$rv) && any(nchar(flat_model$rv) > 0L)
 
+    # data-defined (":~") parameters? (flat_model is either a flat model
+    # with the definitions in attr(, "constraints"), or a full partable)
+    tmp_con <- attr(flat_model, "constraints")
+    opt$.dv <- (!is.null(tmp_con) && length(tmp_con) > 0L &&
+                any(vapply(tmp_con, "[[", "", "op") == ":~")) ||
+               (!is.null(flat_model$op) && any(flat_model$op == ":~"))
+
+    # lagged covariates in long panel data (panel=): condition on the
+    # observed within-only covariates, using the random-slope kernel
+    opt$.within_x_cond <- isTRUE(within_x_cond)
+
     # sampling weights? (internal flag; used when resolving estimator
     # defaults, e.g. the se/test defaults for continuous ULS)
     opt$.sampling.weights <- !is.null(sampling_weights)
+
+    # cluster (level-2) sampling weights? (two-level models only)
+    opt$.sampling.weights.cluster <- !is.null(sampling_weights_cluster)
 
     # sampling weights? force MLR
     # HJ 18/10/23: Except for PML
@@ -245,7 +267,9 @@ lav_step02_options <- function(slot_options = NULL,
     # YR 03/10/26: not for two-stage missing data, which has its own
     #              (weighted) se/test (two.stage/robust.two.stage +
     #              satorra.bentler); see lav_options_set()
-    if (!is.null(sampling_weights) && !opt$.categorical &&
+    # YR 28/11/26: the same holds for cluster (level-2) sampling weights
+    if ((!is.null(sampling_weights) || !is.null(sampling_weights_cluster)) &&
+      !opt$.categorical &&
       toupper(estimator) %in% c("DEFAULT", "ML", "PML") &&
       !any(tolower(opt$missing) == c("two.stage", "robust.two.stage"))) {
       if (opt$se != "none" && is.null(dotdotdot$se)) {
@@ -330,9 +354,9 @@ lav_step02_options <- function(slot_options = NULL,
     if (identical(lavoptions$parameterization, "theta") &&
         any(flat_model$op == "<~")) {
       lav_msg_stop(gettext(
-        "parameterization = \"theta\" is not supported (yet) for models
+        "parameterization = \"Theta\" is not supported (yet) for models
          with composites (the \"<~\" operator); please use the (default)
-         \"delta\" parameterization."))
+         \"Delta\" parameterization."))
     }
 
     # correlation = TRUE with observed product (interaction) terms: the
@@ -350,6 +374,47 @@ lav_step02_options <- function(slot_options = NULL,
       }
     }
 
+    # a rotation requested (rotation = or rotation.args =) for a model
+    # without efa() blocks: there is nothing to rotate, and the request is
+    # ignored (an explicit rotation = "none" is fine)
+    efa_flag <- !is.null(flat_model$efa) && any(nchar(flat_model$efa) > 0L)
+    # (note: [["rotation"]], as $rotation would partially match
+    # rotation.args)
+    if (!efa_flag && !is.null(dotdotdot[["rotation"]]) &&
+        !identical(tolower(lavoptions$rotation), "none")) {
+      lav_msg_warn(gettext(
+        "the rotation= argument is ignored, because the model contains no
+         efa() blocks. Use the efa() modifier in the model syntax (for
+         example efa(\"block1\")*f1 =~ x1 + x2 + x3) to request a rotated
+         (exploratory) solution."))
+    } else if (!efa_flag && is.null(dotdotdot[["rotation"]]) &&
+               !is.null(dotdotdot[["rotation.args"]]) &&
+               length(dotdotdot[["rotation.args"]]) > 0L) {
+      lav_msg_warn(gettext(
+        "the rotation.args= argument is ignored, because the model contains
+         no efa() blocks. Use the efa() modifier in the model syntax (for
+         example efa(\"block1\")*f1 =~ x1 + x2 + x3) to request a rotated
+         (exploratory) solution."))
+    }
+
+    # sample_cov looks like a correlation matrix (all variances are 1), but
+    # the user did not say whether a correlation structure is intended:
+    # note (an explicit correlation = FALSE silences this); this is a note
+    # (not a warning), because several packages treat a warning as a
+    # failure (tryCatch(warning = ), or options(warn = 2))
+    if (is.null(data) && !is.null(sample_cov) && is.null(sample_th) &&
+        is.null(dotdotdot$correlation) && !isTRUE(opt$correlation) &&
+        !opt$.categorical && tolower(estimator) != "catml") {
+      if (lav_sample_cov_is_cor(sample_cov)) {
+        lav_msg_note(gettext(
+          "The sample_cov argument appears to be a correlation matrix (all
+           variances are 1), but the correlation= argument was not
+           specified. If the intention is to analyze a correlation matrix,
+           use correlation = TRUE. To analyze it as a covariance matrix
+           (and to remove this note), set correlation = FALSE explicitly."))
+      }
+    }
+
     # store check.sigma.pd in lavaan_cache_env
     assign("opt_check_sigma_pd", opt$check.sigma.pd, lavaan_cache_env)
 
@@ -359,4 +424,19 @@ lav_step02_options <- function(slot_options = NULL,
   }
 
   lavoptions
+}
+
+# does sample_cov (a matrix, or a list of matrices) look like a correlation
+# matrix: all variances equal to one (in every group)?
+lav_sample_cov_is_cor <- function(sample_cov = NULL) {
+  if (is.null(sample_cov)) {
+    return(FALSE)
+  }
+  cov_list <- if (is.list(sample_cov)) sample_cov else list(sample_cov)
+  unit_var <- vapply(cov_list, function(S) {
+    is.matrix(S) && is.numeric(S) && nrow(S) > 1L &&
+      all(is.finite(diag(S))) &&
+      all(abs(diag(S) - 1) < sqrt(.Machine$double.eps))
+  }, logical(1L))
+  length(unit_var) > 0L && all(unit_var)
 }

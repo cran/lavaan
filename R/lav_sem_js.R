@@ -71,6 +71,30 @@ lav_sem_js_internal <- function(lavmodel = NULL, lavh1 = NULL,
   eqs <- attr(x, "eqs")
   x <- as.numeric(x)
 
+  # report the equations where the measurement-error correction was
+  # materially truncated (the final pass of each equation decides; a
+  # multiplier within 5 percent of 1 barely moves the estimates and is
+  # not worth a note -- the values are kept in the equations)
+  trunc_eqs <- character(0L)
+  for (eqs_b in eqs) {
+    for (eq in eqs_b) {
+      jl <- eq$js_lambda
+      if (length(jl) > 0L && isTRUE(jl[[length(jl)]]$truncated) &&
+          jl[[length(jl)]]$lambda_star < 0.95) {
+        trunc_eqs <- c(trunc_eqs, eq$lhs_new)
+      }
+    }
+  }
+  if (length(trunc_eqs) > 0L) {
+    lav_msg_note(gettextf(
+      "[%1$s] the measurement-error correction of the proxies was truncated
+       in the equation(s) for %2$s (near-singular disattenuated proxy
+       matrix); the estimates of these equations are shrunk toward least
+       squares. See the js_lambda_floor estimator argument.",
+      if (aggregated) "JSA" else "JS",
+      lav_msg_view(unique(trunc_eqs), "none")))
+  }
+
   # apply bounds (if any)
   if (!is.null(lavpartable$lower)) {
     lower_x <- lavpartable$lower[lavpartable$free > 0 &
@@ -110,6 +134,7 @@ lav_sem_js_estimate <- function(vec = NULL, eqs = NULL,
                                 free_directed_idx = NULL,
                                 free_undirected_idx = NULL,
                                 aggregated = FALSE,
+                                lambda_frozen = NULL,
                                 record = FALSE) {
   samplestats <- !is.null(vec)
   if (samplestats) {
@@ -134,6 +159,7 @@ lav_sem_js_estimate <- function(vec = NULL, eqs = NULL,
       lavoptions = lavoptions,
       free_directed_idx = free_directed_idx,
       aggregated = aggregated,
+      lambda_frozen = lambda_frozen,
       record = record
     )
     eqs_out <- attr(theta1, "eqs")
@@ -243,75 +269,12 @@ lav_sem_js_vcov <- function(lavmodel = NULL, lavsamplestats = NULL,
                             lavoptions = NULL, lavpartable = NULL,
                             lavimplied = NULL,
                             lavh1 = NULL, lavdata = NULL, eqs = NULL) {
-  lavpta <- lav_pt_attributes(lavpartable)
-  lavpartable <- lav_pt_set_cache(lavpartable, lavpta)
-  aggregated <- identical(lavoptions$estimator, "JSA")
-
-  # directed versus undirected (free) parameters
-  undirected_idx <- which(lavpartable$free > 0L &
-    !duplicated(lavpartable$free) &
-    lavpartable$op == "~~")
-  directed_idx <- which(lavpartable$free > 0L &
-    !duplicated(lavpartable$free) &
-    lavpartable$op %in% c("=~", "~", "~1"))
-  free_directed_idx <- unique(lavpartable$free[directed_idx])
-  free_undirected_idx <- unique(lavpartable$free[undirected_idx])
-
-  if (is.null(eqs)) {
-    eqs <- lav_model_find_iv(lavmodel = lavmodel, lavpartable = lavpartable)
-  }
-
-  # Jacobian of the complete estimation map over the stacked moments:
-  # analytic (default) or numerical
-  js_jacobian <- tolower(lavoptions$estimator.args[["js_jacobian"]])
-  if (length(js_jacobian) == 0L) {
-    js_jacobian <- "analytic"
-  }
-  jac <- NULL
-  if (js_jacobian == "analytic") {
-    jac <- try(
-      lav_sem_js_jacobian(
-        lavmodel = lavmodel, lavsamplestats = lavsamplestats,
-        lavoptions = lavoptions, lavpartable = lavpartable,
-        lavh1 = lavh1, eqs = eqs
-      ),
-      silent = TRUE
-    )
-    # NULL = configuration not covered (silent, intended); "[JS]"-prefixed
-    # stops = data-dependent conditions the analytic path cannot handle
-    # (silent as well); anything else is an unexpected failure -- fall
-    # back to the numerical Jacobian, but say so
-    if (inherits(jac, "try-error")) {
-      msg <- conditionMessage(attr(jac, "condition"))
-      if (!grepl("[JS]", msg, fixed = TRUE)) {
-        lav_msg_warn(gettextf(
-          "[JS] analytic Jacobian failed (%s); falling back to the
-           numerical Jacobian.", msg))
-      }
-      jac <- NULL
-    }
-  }
-  if (is.null(jac)) {
-    vec0 <- lav_implied_to_vec(
-      implied = lavh1$implied, lavmodel = lavmodel, drop_list = TRUE
-    )
-    # r = 2 Richardson extrapolation is accurate to ~1e-6 relative here
-    # and halves the number of map evaluations (the map itself is smooth)
-    jac <- numDeriv::jacobian(
-      func = function(v) {
-        as.numeric(lav_sem_js_estimate(
-          vec = v, eqs = eqs,
-          lavmodel = lavmodel, lavpartable = lavpartable,
-          lavsamplestats = lavsamplestats, lavh1 = lavh1,
-          lavoptions = lavoptions,
-          free_directed_idx = free_directed_idx,
-          free_undirected_idx = free_undirected_idx,
-          aggregated = aggregated
-        ))
-      },
-      x = vec0, method.args = list(r = 2L)
-    )
-  }
+  # Jacobian of the complete estimation map over the stacked moments
+  jac <- lav_sem_js_jac(
+    lavmodel = lavmodel, lavsamplestats = lavsamplestats,
+    lavoptions = lavoptions, lavpartable = lavpartable,
+    lavh1 = lavh1, eqs = eqs
+  )
 
   # moment covariance: block-diagonal over the groups,
   # gamma_big = bdiag(Gamma_b / nobs_b)
@@ -408,6 +371,106 @@ lav_sem_js_vcov <- function(lavmodel = NULL, lavsamplestats = NULL,
   }
 
   vcov
+}
+
+# Jacobian of the complete JS/JSA estimation map over the stacked sample
+# moments (per block: mean if meanstructure, then vech(S)), in the compact
+# (nx.free) parameter space: analytic (js_jacobian = "analytic", the
+# default) or numerical. Used by the delta-method standard errors
+# (lav_sem_js_vcov) and by the sam() two-step corrections (see
+# lav_noniter_influence)
+lav_sem_js_jac <- function(lavmodel = NULL, lavsamplestats = NULL,
+                           lavoptions = NULL, lavpartable = NULL,
+                           lavh1 = NULL, eqs = NULL) {
+  lavpta <- lav_pt_attributes(lavpartable)
+  lavpartable <- lav_pt_set_cache(lavpartable, lavpta)
+  aggregated <- identical(lavoptions$estimator, "JSA")
+
+  # directed versus undirected (free) parameters
+  undirected_idx <- which(lavpartable$free > 0L &
+    !duplicated(lavpartable$free) &
+    lavpartable$op == "~~")
+  directed_idx <- which(lavpartable$free > 0L &
+    !duplicated(lavpartable$free) &
+    lavpartable$op %in% c("=~", "~", "~1"))
+  free_directed_idx <- unique(lavpartable$free[directed_idx])
+  free_undirected_idx <- unique(lavpartable$free[undirected_idx])
+
+  if (is.null(eqs)) {
+    eqs <- lav_model_find_iv(lavmodel = lavmodel, lavpartable = lavpartable)
+  }
+
+  # Jacobian of the complete estimation map over the stacked moments:
+  # analytic (default) or numerical
+  js_jacobian <- tolower(lavoptions$estimator.args[["js_jacobian"]])
+  if (length(js_jacobian) == 0L) {
+    js_jacobian <- "analytic"
+  }
+  jac <- NULL
+  if (js_jacobian == "analytic") {
+    jac <- try(
+      lav_sem_js_jacobian(
+        lavmodel = lavmodel, lavsamplestats = lavsamplestats,
+        lavoptions = lavoptions, lavpartable = lavpartable,
+        lavh1 = lavh1, eqs = eqs
+      ),
+      silent = TRUE
+    )
+    # NULL = configuration not covered (silent, intended); "[JS]"-prefixed
+    # stops = data-dependent conditions the analytic path cannot handle
+    # (silent as well); anything else is an unexpected failure -- fall
+    # back to the numerical Jacobian, but say so
+    if (inherits(jac, "try-error")) {
+      msg <- conditionMessage(attr(jac, "condition"))
+      if (!grepl("[JS]", msg, fixed = TRUE)) {
+        lav_msg_warn(gettextf(
+          "[JS] analytic Jacobian failed (%s); falling back to the
+           numerical Jacobian.", msg))
+      }
+      jac <- NULL
+    }
+  }
+  if (is.null(jac)) {
+    vec0 <- lav_implied_to_vec(
+      implied = lavh1$implied, lavmodel = lavmodel, drop_list = TRUE
+    )
+    # the truncation multipliers of the barrier are frozen at their
+    # values at the estimates (the standard errors condition on them)
+    eqs_lam <- eqs
+    if (!any(vapply(unlist(eqs, recursive = FALSE), function(eq) {
+          !is.null(eq$js_lambda)
+        }, logical(1L)))) {
+      eqs_lam <- attr(lav_sem_js_estimate(
+        vec = NULL, eqs = eqs,
+        lavmodel = lavmodel, lavpartable = lavpartable,
+        lavsamplestats = lavsamplestats, lavh1 = lavh1,
+        lavoptions = lavoptions,
+        free_directed_idx = free_directed_idx,
+        free_undirected_idx = free_undirected_idx,
+        aggregated = aggregated
+      ), "eqs")
+    }
+    lambda_frozen <- lav_sem_js_lambda_frozen(eqs_lam)
+    # r = 2 Richardson extrapolation is accurate to ~1e-6 relative here
+    # and halves the number of map evaluations (the map itself is smooth)
+    jac <- numDeriv::jacobian(
+      func = function(v) {
+        as.numeric(lav_sem_js_estimate(
+          vec = v, eqs = eqs,
+          lavmodel = lavmodel, lavpartable = lavpartable,
+          lavsamplestats = lavsamplestats, lavh1 = lavh1,
+          lavoptions = lavoptions,
+          free_directed_idx = free_directed_idx,
+          free_undirected_idx = free_undirected_idx,
+          aggregated = aggregated,
+          lambda_frozen = lambda_frozen
+        ))
+      },
+      x = vec0, method.args = list(r = 2L)
+    )
+  }
+
+  jac
 }
 
 
@@ -544,7 +607,7 @@ lav_sem_js_check_block <- function(lavpartable = NULL, lavpta = NULL,
   # residual covariances among the observed variables are handled by
   # per-equation clean conditioning sets (see lav_sem_js_eq_plans) and by
   # masking the contaminated tetrads in the reliability estimates (see
-  # lav_sem_js_theta); unidentifiable configurations (no clean proxy, no
+  # lav_cfa_theta_pattern); unidentifiable configurations (no clean proxy, no
   # clean tetrad) are caught there with informative messages
 
   invisible(TRUE)
@@ -580,270 +643,156 @@ lav_sem_js_contam <- function(lavpartable = NULL, pt_block = NULL, b = 1L,
 }
 
 
-# Spearman/communality residual variances with tetrad masking: like
-# lav_cfa_theta_spearman (h2_i = mean over tetrads r_ia * r_ib / r_ab),
-# but tetrads that run through a contaminated pair (an active residual
-# covariance) are excluded from the averaging. When a variable has no
-# clean within-factor tetrad left, the tetrads are formed with EXTERNAL
-# variables z instead (Kano-1990 style: any observed model variable
-# outside the factor whose residual is uncorrelated with both members;
-# the formula r_ia * r_iz / r_az identifies the communality through the
-# factor correlations). Returns NA for a variable without any clean
-# tetrad at all. With no contaminated pairs within the factor block,
-# this reproduces lav_cfa_theta_spearman exactly.
+# path diagram of one block as a directed graph with hidden common
+# causes: nodes are the observed variables (ov_names), the latent
+# variables (lv_names), and one hidden node per active (free, or fixed to
+# a nonzero value) covariance between two distinct variables (a
+# bidirected edge lhs <-> rhs is represented as hidden -> lhs,
+# hidden -> rhs). Directed edges: lhs =~ rhs (lhs -> rhs) and lhs ~ rhs
+# (rhs -> lhs). The covariances among the exogenous covariates (exo = 1,
+# fixed at their sample values) count as active.
 #
-# s_full/contam cover ALL observed variables of the block; idx is the
-# factor's indicator set; zpool the external candidates.
-#
-# deriv = TRUE also returns the Jacobian of the theta values with respect
-# to vech(s_full) as the "dtheta" attribute (length(idx) x pstar), using
-# the moment form of the tetrad: r_ia r_ib / r_ab = S_ia S_ib / (S_ii S_ab)
-# (used by the analytic delta-method standard errors; see
-# lav_sem_js_deriv.R)
-lav_sem_js_theta_spearman_masked <- function(s_full = NULL, idx = NULL,
-                                             contam = NULL,
-                                             zpool = integer(0L),
-                                             bounds = "wide",
-                                             deriv = FALSE) {
-  r <- cov2cor(s_full)
-  p <- length(idx)
-  out <- rep(as.numeric(NA), p)
-  dout <- NULL
-  cm <- NULL
-  if (deriv) {
-    nvar <- nrow(s_full)
-    pstar <- nvar * (nvar + 1L) / 2L
-    dout <- matrix(0, nrow = p, ncol = pstar)
-    # vech coordinate of the (i, j) entry (lav_mat_vech order)
-    cm <- matrix(0L, nrow = nvar, ncol = nvar)
-    cm[lower.tri(cm, diag = TRUE)] <- seq_len(pstar)
-    cm <- cm + t(cm) - diag(diag(cm))
+# Used to decide, from the MODEL STRUCTURE alone, which Spearman tetrads
+# identify a residual variance (lav_sem_js_sep): the decisions never
+# depend on the data, so the estimation map stays a smooth function of
+# the sample moments
+lav_sem_js_graph <- function(lavpartable = NULL, pt_block = NULL, b = 1L,
+                             ov_names = NULL, lv_names = NULL) {
+  in_b <- pt_block == b
+  nodes <- c(ov_names, lv_names)
+  from <- integer(0L)
+  to <- integer(0L)
+
+  # measurement: factor -> indicator
+  mm_idx <- which(lavpartable$op == "=~" & in_b)
+  if (length(mm_idx) > 0L) {
+    from <- c(from, match(lavpartable$lhs[mm_idx], nodes))
+    to <- c(to, match(lavpartable$rhs[mm_idx], nodes))
   }
-  for (k in seq_len(p)) {
-    i <- idx[k]
-    others <- setdiff(idx, i)
-    # clean within-factor tetrads; tet collects the (a, b) pairs actually
-    # used (for the derivative)
-    vals <- numeric(0L)
-    tet <- matrix(0L, nrow = 2L, ncol = 0L)
-    if (length(others) >= 2L) {
-      pairs <- utils::combn(others, 2L)
-      for (m in seq_len(ncol(pairs))) {
-        a <- pairs[1L, m]
-        b <- pairs[2L, m]
-        if (contam[i, a] || contam[i, b] || contam[a, b]) {
-          next
-        }
-        vals <- c(vals, r[i, a] * r[i, b] / r[a, b])
-        if (deriv) {
-          tet <- cbind(tet, c(a, b))
-        }
-      }
-    }
-    # fall back to external tetrads when no clean within-factor tetrad
-    if (length(vals) == 0L && length(zpool) > 0L) {
-      for (a in others) {
-        if (contam[i, a]) {
-          next
-        }
-        for (z in zpool) {
-          if (contam[i, z] || contam[a, z]) {
-            next
-          }
-          vals <- c(vals, r[i, a] * r[i, z] / r[a, z])
-          if (deriv) {
-            tet <- cbind(tet, c(a, z))
-          }
-        }
-      }
-    }
-    if (length(vals) == 0L) {
-      next # no clean tetrad: NA
-    }
-    h2 <- mean(vals)
-    clipped <- FALSE
-    if (bounds == "standard") {
-      clipped <- h2 < 0 || h2 > 1
-      h2[h2 < 0] <- 0
-      h2[h2 > 1] <- 1
-    } else if (bounds == "wide") {
-      clipped <- h2 < -0.05 || h2 > +1.20
-      h2[h2 < -0.05] <- -0.05
-      h2[h2 > +1.20] <- +1.20
-    }
-    out[k] <- (1 - h2) * s_full[i, i]
-    if (deriv) {
-      # theta_k = (1 - h2) * S_ii with h2 the mean over the tetrads
-      # v = S_ia S_ib / (S_ii S_ab); when h2 was clipped, dh2 = 0
-      if (!clipped) {
-        dh2 <- numeric(ncol(dout))
-        s_ii <- s_full[i, i]
-        for (m in seq_len(ncol(tet))) {
-          a <- tet[1L, m]
-          b <- tet[2L, m]
-          s_ia <- s_full[i, a]
-          s_ib <- s_full[i, b]
-          s_ab <- s_full[a, b]
-          dh2[cm[i, a]] <- dh2[cm[i, a]] + s_ib / (s_ii * s_ab)
-          dh2[cm[i, b]] <- dh2[cm[i, b]] + s_ia / (s_ii * s_ab)
-          dh2[cm[a, b]] <- dh2[cm[a, b]] - s_ia * s_ib / (s_ii * s_ab^2)
-          dh2[cm[i, i]] <- dh2[cm[i, i]] - s_ia * s_ib / (s_ii^2 * s_ab)
-        }
-        dh2 <- dh2 / ncol(tet)
-        dout[k, ] <- -s_full[i, i] * dh2
-      }
-      dout[k, cm[i, i]] <- dout[k, cm[i, i]] + (1 - h2)
+  # regressions: regressor -> dependent
+  reg_idx <- which(lavpartable$op == "~" & in_b)
+  if (length(reg_idx) > 0L) {
+    from <- c(from, match(lavpartable$rhs[reg_idx], nodes))
+    to <- c(to, match(lavpartable$lhs[reg_idx], nodes))
+  }
+  # active covariances: hidden common cause
+  exo <- if (!is.null(lavpartable$exo)) lavpartable$exo else 0L
+  cov_idx <- which(lavpartable$op == "~~" & in_b &
+    lavpartable$lhs != lavpartable$rhs &
+    (lavpartable$free > 0L | exo == 1L |
+      (!is.na(lavpartable$ustart) & lavpartable$ustart != 0)))
+  if (length(cov_idx) > 0L) {
+    ii <- match(lavpartable$lhs[cov_idx], nodes)
+    jj <- match(lavpartable$rhs[cov_idx], nodes)
+    ok <- !is.na(ii) & !is.na(jj)
+    nh <- sum(ok)
+    if (nh > 0L) {
+      h_idx <- length(nodes) + seq_len(nh)
+      nodes <- c(nodes, paste0(".h", seq_len(nh)))
+      from <- c(from, h_idx, h_idx)
+      to <- c(to, ii[ok], jj[ok])
     }
   }
-  if (deriv) {
-    attr(out, "dtheta") <- dout
+  ok <- !is.na(from) & !is.na(to)
+  from <- from[ok]
+  to <- to[ok]
+  nn <- length(nodes)
+  parents <- vector("list", nn)
+  children <- vector("list", nn)
+  for (v in seq_len(nn)) {
+    parents[[v]] <- unique(from[to == v])
+    children[[v]] <- unique(to[from == v])
   }
-  out
+  list(nodes = nodes, nnodes = nn, nov = length(ov_names),
+       parents = parents, children = children)
 }
 
 
-# residual (measurement-error) variances of the observed indicators, needed
-# for the shrinkage (and, for JSA, the aggregation weights); by default the
-# Spearman/communality estimator applied per factor (Burghgraeve et al.,
-# 2021, Appendix B), with contaminated tetrads masked (see
-# lav_sem_js_theta_spearman). Indicators without a clean tetrad get NA;
-# whether that is a problem depends on whether they are needed as a
-# conditioning proxy (checked in lav_sem_js_eq_plans).
-lav_sem_js_theta <- function(s = NULL, ind_pat = NULL, ov_names = NULL,
-                             lv_names = NULL, lavoptions = NULL,
-                             aggregated = FALSE, contam = NULL,
-                             theta_fixed = NULL, deriv = FALSE) {
-  label <- if (aggregated) "JSA" else "JS"
-  nvar <- ncol(s)
-  pstar <- nvar * (nvar + 1L) / 2L
-  ea <- lavoptions$estimator.args
-  js_theta <- tolower(ea[["js_theta"]])
-  if (length(js_theta) == 0L) {
-    js_theta <- "spearman"
-  }
-  js_theta_bounds <- tolower(ea[["js_theta_bounds"]])
-  if (length(js_theta_bounds) == 0L) {
-    js_theta_bounds <- "wide"
-  }
-
-  # derivative of theta with respect to vech(s) (analytic standard errors)
-  dtheta <- if (deriv) matrix(0, nrow = nvar, ncol = pstar) else NULL
-
-  theta <- rep(as.numeric(NA), nvar)
-  if (js_theta == "user") {
-    values <- ea[["js_theta_values"]]
-    ind_idx <- which(rowSums(ind_pat != 0) > 0L)
-    missing_idx <- ind_idx[!ov_names[ind_idx] %in% names(values)]
-    if (length(missing_idx) > 0L) {
-      lav_msg_stop(gettextf(
-        "js_theta_values should provide a residual variance for every
-         indicator; missing: %s.",
-        lav_msg_view(ov_names[missing_idx], "none")))
-    }
-    theta[ind_idx] <- as.numeric(values[ov_names[ind_idx]])
-  } else {
-    # spearman, per factor
-    for (f in seq_len(ncol(ind_pat))) {
-      idx <- which(ind_pat[, f] != 0)
-      if (length(idx) >= 3L &&
-          (is.null(contam) || !any(contam[idx, idx]))) {
-        if (!deriv) {
-          theta[idx] <- lav_cfa_theta_spearman(s[idx, idx, drop = FALSE],
-            bounds = js_theta_bounds
-          )
-        } else {
-          # same values as lav_cfa_theta_spearman (no tetrad is masked
-          # when the factor block is clean), but with the derivative
-          tf <- lav_sem_js_theta_spearman_masked(
-            s_full = s, idx = idx,
-            contam = matrix(FALSE, nrow = nvar, ncol = nvar),
-            zpool = integer(0L),
-            bounds = js_theta_bounds, deriv = TRUE
-          )
-          theta[idx] <- as.numeric(tf)
-          dtheta[idx, ] <- attr(tf, "dtheta")
-        }
-      } else if (length(idx) >= 2L) {
-        # contaminated within-factor tetrads are masked; when a variable
-        # has none left -- including the 2-indicator case, which has no
-        # within-factor tetrads at all -- external tetrads take over
-        # (Kano-style, with the observed variables outside the factor in
-        # the z role; this requires the factor to be correlated with
-        # other model variables)
-        contam_f <- if (is.null(contam)) {
-          matrix(FALSE, nrow = nvar, ncol = nvar)
-        } else {
-          contam
-        }
-        tf <- lav_sem_js_theta_spearman_masked(
-          s_full = s, idx = idx, contam = contam_f,
-          zpool = setdiff(seq_len(nvar), idx),
-          bounds = js_theta_bounds, deriv = deriv
-        )
-        theta[idx] <- as.numeric(tf)
-        if (deriv) {
-          dtheta[idx, ] <- attr(tf, "dtheta")
-        }
+# d-connection (Bayes-ball reachability; Shachter 1998): the nodes that
+# are d-connected to 'from' given the conditioning set 'cond' in the graph
+# built by lav_sem_js_graph. For a linear (recursive) model with generic
+# parameter values, two variables are d-separated by a set exactly when
+# their model-implied partial covariance given that set is zero
+lav_sem_js_dconnected <- function(graph = NULL, from = NULL,
+                                  cond = integer(0L)) {
+  nn <- graph$nnodes
+  in_cond <- logical(nn)
+  in_cond[cond] <- TRUE
+  visited_up <- logical(nn)   # visited coming from a child
+  visited_down <- logical(nn) # visited coming from a parent
+  reached <- logical(nn)
+  q_node <- from
+  q_dir <- 1L # 1 = from a child, 2 = from a parent
+  while (length(q_node) > 0L) {
+    v <- q_node[1L]
+    d <- q_dir[1L]
+    q_node <- q_node[-1L]
+    q_dir <- q_dir[-1L]
+    if (d == 1L) {
+      if (visited_up[v]) {
+        next
       }
-      # else (single indicator): only a model-fixed residual variance can
-      # provide the reliability (below); otherwise theta stays NA and an
-      # informative error is raised when the proxy is actually needed
+      visited_up[v] <- TRUE
+    } else {
+      if (visited_down[v]) {
+        next
+      }
+      visited_down[v] <- TRUE
     }
-
-    # residual variances that are FIXED in the model provide the
-    # reliability directly for factors where the tetrad estimator is not
-    # available (fewer than 3 indicators); e.g. a single-indicator factor
-    # with its residual variance fixed to zero, or a 2-indicator factor
-    # with one known reliability
-    small_fac <- which(colSums(ind_pat != 0) < 3L)
-    if (length(small_fac) > 0L && !is.null(theta_fixed)) {
-      for (f in small_fac) {
-        idx <- which(ind_pat[, f] != 0)
-        fix_idx <- idx[!is.na(theta_fixed[idx])]
-        theta[fix_idx] <- theta_fixed[fix_idx]
-        if (deriv && length(fix_idx) > 0L) {
-          dtheta[fix_idx, ] <- 0 # model constants
-        }
+    if (!in_cond[v]) {
+      reached[v] <- TRUE
+    }
+    pa <- graph$parents[[v]]
+    ch <- graph$children[[v]]
+    if (d == 1L) {
+      # ball arriving from a child: an unobserved node passes it to
+      # its parents and children; an observed node blocks it
+      if (!in_cond[v]) {
+        q_node <- c(q_node, pa, ch)
+        q_dir <- c(q_dir, rep(1L, length(pa)), rep(2L, length(ch)))
+      }
+    } else {
+      # ball arriving from a parent: an unobserved node passes it to
+      # its children; an observed node bounces it back to its parents
+      # (an opened collider)
+      if (!in_cond[v]) {
+        q_node <- c(q_node, ch)
+        q_dir <- c(q_dir, rep(2L, length(ch)))
+      } else {
+        q_node <- c(q_node, pa)
+        q_dir <- c(q_dir, rep(1L, length(pa)))
       }
     }
   }
+  reached[from] <- FALSE
+  reached
+}
 
-  # non-indicator variables (observed covariates, endogenous observed
-  # variables) are error-free proxies of themselves; indicators without a
-  # clean tetrad keep NA
-  nonind_idx <- which(rowSums(ind_pat != 0) == 0L)
-  theta[nonind_idx] <- 0
-  if (deriv && length(nonind_idx) > 0L) {
-    dtheta[nonind_idx, ] <- 0
-  }
 
-  # keep the variances within [0, var(y)] (NA-safe)
-  diag_s <- diag(s)
-  too_small_idx <- which(theta < 0)
-  theta[too_small_idx] <- 0
-  too_large_idx <- which(theta > diag_s)
-  if (length(too_large_idx) > 0L) {
-    theta[too_large_idx] <- diag_s[too_large_idx]
+# admissible tetrad pairs for one factor: a logical nvar x nvar matrix
+# with sep[a, b] = TRUE when the observed variables a and b are both
+# d-connected to the factor and d-separated by it, so that the model
+# implies Cov(a, b | eta_f) = 0 with Cov(a, eta_f) and Cov(b, eta_f)
+# nonzero. For a pure indicator i of eta_f (its only model equation is
+# the loading on eta_f), the Spearman tetrad S_ia S_ib / S_ab then
+# identifies lambda_i^2 Var(eta_f) whenever sep[i, a], sep[i, b] and
+# sep[a, b] all hold -- whether a and b are indicators of eta_f (clean
+# or with cross-loadings whose extra factors are conditionally
+# uncorrelated given eta_f), indicators of other factors, covariates, or
+# endogenous observed variables
+lav_sem_js_sep <- function(graph = NULL, lv_idx = NULL) {
+  nov <- graph$nov
+  sep <- matrix(FALSE, nrow = nov, ncol = nov)
+  if (is.na(lv_idx)) {
+    return(sep)
   }
-  if (deriv) {
-    if (js_theta == "user") {
-      # user-given constants; a value clipped below may still become
-      # data-dependent, so zero the derivative BEFORE the clip handling
-      dtheta[] <- 0
-    }
-    if (length(too_small_idx) > 0L) {
-      dtheta[too_small_idx, ] <- 0
-    }
-    if (length(too_large_idx) > 0L) {
-      # theta_i = S_ii: derivative is the (i, i) vech coordinate
-      cm_diag <- lav_mat_diagh_idx(nvar)
-      dtheta[too_large_idx, ] <- 0
-      dtheta[cbind(too_large_idx, cm_diag[too_large_idx])] <- 1
-    }
-    attr(theta, "dtheta") <- dtheta
+  dcon <- lav_sem_js_dconnected(graph, from = lv_idx)[seq_len(nov)]
+  for (a in which(dcon)) {
+    ra <- lav_sem_js_dconnected(graph, from = a, cond = lv_idx)[seq_len(nov)]
+    sep[a, ] <- dcon & !ra
+    sep[a, a] <- FALSE
   }
-
-  theta
+  sep
 }
 
 
@@ -873,6 +822,123 @@ lav_sem_js_weights <- function(s = NULL, theta = NULL) {
     return(equal_w)
   }
   w / sw
+}
+
+
+# Fuller-type barrier for the disattenuated proxy matrix of one equation.
+# The kernel subtracts csmall * diag(errvar) (the measurement-error
+# variances of the latent-regressor proxies) from S_zz. In small samples
+# with two or more latent regressors the difference can be near-singular
+# (or indefinite) even when the population matrix is comfortably positive
+# definite, and the slopes explode. Let lambda be the smallest root of
+# |S_zz - lambda * csmall * diag(errvar)| = 0: the largest multiple of the
+# error variances that can be subtracted before the matrix becomes
+# singular (lambda > 1 means the full correction leaves a positive
+# definite matrix). When lambda - 1 is smaller than a floor, the
+# correction is truncated: the multiplier becomes
+# lambda_star = max(lambda - floor, 0) instead of 1 -- the SAM lambda
+# correction (lav_sam_veta), applied per equation. The floor is, by
+# default ("se"), a noise guard of two standard errors of log(lambda)
+# (delta method over vech(S) with the normal-theory moment covariance;
+# the log scale because lambda is a variance ratio whose sampling error
+# grows with lambda itself, and a reliable proxy with lambda = 25 +/- 15
+# must not trip the gate), i.e. floor = lambda * (1 - exp(-2 se/lambda)),
+# with 1/(n - 1) as minimum: a strict no-op when lambda is comfortably
+# above 1, and shrinkage toward least squares in the samples where the
+# data do not support the full disattenuation. A numeric floor is used
+# as such; "none" disables the barrier.
+#
+# se(lambda): the first-order perturbation of a pencil root is
+# d lambda = v' (dS_zz - lambda dP) v, with v the pencil eigenvector
+# normalized v' P v = 1 (P = csmall * diag(errvar)); with S_zz = U S U'
+# the first term is w' dS w, w = U' v, and dP runs through the tetrad
+# derivative of the proxies' residual variances (dtheta). The derivative
+# of the (JSA) aggregation weights is ignored here: the guard only needs
+# the order of magnitude of the sampling error of lambda.
+lav_sem_js_lambda_star <- function(s_zz = NULL, errvar = NULL, csmall = 1,
+                                   u_mat = NULL, s_mat = NULL,
+                                   dtheta = NULL, sets = NULL, w = NULL,
+                                   n = NULL, lambda_floor = "se") {
+  out <- list(lambda = Inf, lambda_star = 1, floor = as.numeric(NA),
+              se = as.numeric(NA), truncated = FALSE, frozen = FALSE)
+  if (identical(lambda_floor, "none") ||
+      !any(is.finite(errvar) & errvar > 0)) {
+    return(out)
+  }
+  p_mat <- diag(csmall * errvar, nrow = length(errvar))
+  lam <- try(suppressWarnings(lav_mat_sym_diff_smallest_root(
+    m = (s_zz + t(s_zz)) / 2, p = p_mat, vector = TRUE
+  )), silent = TRUE)
+  if (inherits(lam, "try-error") || !is.finite(lam)) {
+    return(out)
+  }
+  out$lambda <- as.numeric(lam)
+  if (is.numeric(lambda_floor)) {
+    floor_val <- lambda_floor
+  } else {
+    # "se": delta-method standard error of lambda
+    v <- attr(lam, "v")
+    se <- as.numeric(NA)
+    if (!is.null(v) && all(is.finite(v)) && !is.null(dtheta)) {
+      wv <- drop(crossprod(u_mat, v))
+      # quadratic part w' dS w in vech(S) coordinates (off-diagonal
+      # cells count twice)
+      quad <- tcrossprod(wv)
+      quad[lower.tri(quad)] <- 2 * quad[lower.tri(quad)]
+      jlam <- lav_mat_vech(quad)
+      # error-variance part: - lambda * csmall * sum_i v_i^2 d errvar_i
+      for (i in which(is.finite(errvar) & errvar > 0)) {
+        set_i <- sets[[i]]
+        w_i <- w[[i]]
+        derr <- colSums(w_i^2 * dtheta[set_i, , drop = FALSE])
+        jlam <- jlam - out$lambda * csmall * v[i]^2 * derr
+      }
+      var_lam <- lav_mat_k_gammant_kt(
+        m_k = matrix(jlam, nrow = 1L), s = s_mat,
+        meanstructure = FALSE, x_idx = integer(0L)
+      ) / n
+      se <- sqrt(max(as.numeric(var_lam), 0))
+    }
+    out$se <- se
+    floor_val <- if (is.finite(se)) {
+      out$lambda * (1 - exp(-2 * se / out$lambda))
+    } else {
+      0
+    }
+    floor_val <- max(floor_val, 1 / (n - 1))
+  }
+  out$floor <- floor_val
+  if (out$lambda < 1 + floor_val) {
+    out$lambda_star <- max(out$lambda - floor_val, 0)
+    out$truncated <- TRUE
+  }
+  out
+}
+
+
+# the truncation multipliers of a (previous) run of the estimation map,
+# as a nested list [[block]][[pass]][[equation]], used to FREEZE them in
+# the replays of the map for the numerical Jacobian (the standard errors
+# condition on lambda_star, as in the SAM lambda correction; the gate
+# itself is a discontinuous function of the moments)
+lav_sem_js_lambda_frozen <- function(eqs = NULL) {
+  if (is.null(eqs)) {
+    return(NULL)
+  }
+  lapply(eqs, function(eqs_b) {
+    pass_ids <- unique(unlist(lapply(eqs_b, function(eq) {
+      names(eq$js_lambda)
+    })))
+    out_b <- vector("list", length(pass_ids))
+    names(out_b) <- pass_ids
+    for (pass_id in pass_ids) {
+      out_b[[pass_id]] <- lapply(eqs_b, function(eq) {
+        jl <- eq$js_lambda[[pass_id]]
+        if (is.null(jl)) NULL else jl$lambda_star
+      })
+    }
+    out_b
+  })
 }
 
 
@@ -922,7 +988,7 @@ lav_sem_js_eq_plans <- function(eqs_b = NULL, aggregated = FALSE,
       return(TRUE) # fixed value
     }
     m_f <- match(markers[[lv_names[f]]], ov_names)
-    !contam[m_f, v] && !v %in% theta_na
+    single_pat[m_f] && !contam[m_f, v] && !v %in% theta_na
   }
 
   plans <- vector("list", length(eqs_b))
@@ -999,9 +1065,10 @@ lav_sem_js_eq_plans <- function(eqs_b = NULL, aggregated = FALSE,
       if (length(sets[[i]]) == 0L) {
         lav_msg_stop(gettextf(
           "estimator %1$s cannot construct an admissible conditioning proxy
-           for %2$s in the equation for %3$s: no indicator with an
+           for %2$s in the equation for %3$s: no pure indicator with an
            estimable reliability is available (too few indicators without
-           a fixed residual variance, or too many residual covariances).
+           a cross-loading, regressor or fixed residual variance, too many
+           residual covariances, or a scaling indicator that is not pure).
            Consider providing the residual variances directly via
            estimator_args = list(js_theta = \"user\",
            js_theta_values = ...).",
@@ -1035,6 +1102,7 @@ lav_sem_js_stage1_samp <- function(x = NULL, samplestats = FALSE,
                                    lavoptions = NULL,
                                    free_directed_idx = NULL,
                                    aggregated = FALSE,
+                                   lambda_frozen = NULL,
                                    record = FALSE) {
   # sample moments
   if (samplestats) {
@@ -1076,15 +1144,31 @@ lav_sem_js_stage1_samp <- function(x = NULL, samplestats = FALSE,
       )] <- 1
     }
 
-    single_pat <- rowSums(ind_pat != 0) == 1L
     label <- if (aggregated) "JSA" else "JS"
 
-    # residual-covariance (contamination) map + residual variances of the
-    # proxies (per block; contaminated tetrads are masked)
+    # pure indicators: a single loading and no regressors (the only
+    # observed variables that can serve as conditioning proxies, and the
+    # only ones whose residual variance a tetrad identifies)
+    regressed <- ov_names %in% lavpartable$lhs[lavpartable$op == "~" &
+      pt_block == b]
+    pure_mat <- (ind_pat != 0) & (rowSums(ind_pat != 0) == 1L) & !regressed
+    single_pat <- rowSums(pure_mat) == 1L
+
+    # residual-covariance (contamination) map (for the conditioning
+    # sets), the path diagram and the per-factor admissible tetrad pairs
+    # (the pairs of observed variables that the model d-separates by the
+    # factor; the tetrads through other pairs are masked)
     contam <- lav_sem_js_contam(
       lavpartable = lavpartable, pt_block = pt_block, b = b,
       ov_names = ov_names, lavpta = lavpta
     )
+    graph <- lav_sem_js_graph(
+      lavpartable = lavpartable, pt_block = pt_block, b = b,
+      ov_names = ov_names, lv_names = lv_names
+    )
+    sep_list <- lapply(seq_len(nfac), function(f) {
+      lav_sem_js_sep(graph = graph, lv_idx = nvar + f)
+    })
     # residual variances that are FIXED in the model (used for factors
     # with fewer than 3 indicators, where the tetrad estimator is not
     # available)
@@ -1097,12 +1181,27 @@ lav_sem_js_stage1_samp <- function(x = NULL, samplestats = FALSE,
       theta_fixed[match(lavpartable$lhs[var_idx], ov_names)] <-
         lavpartable$ustart[var_idx]
     }
-    theta <- lav_sem_js_theta(
+    # barrier for the disattenuated proxy matrices (lav_sem_js_lambda_star);
+    # its default noise guard needs the derivative of the residual
+    # variances
+    lambda_floor <- lavoptions$estimator.args[["js_lambda_floor"]]
+    if (is.null(lambda_floor)) {
+      lambda_floor <- "se"
+    }
+    need_dtheta <- record || identical(lambda_floor, "se")
+    theta <- lav_cfa_theta_pattern(
       s = s_mat, ind_pat = ind_pat, ov_names = ov_names,
       lv_names = lv_names,
-      lavoptions = lavoptions, aggregated = aggregated, contam = contam,
-      theta_fixed = theta_fixed, deriv = record
+      lavoptions = lavoptions, contam = contam,
+      sep_list = sep_list, pure_mat = pure_mat,
+      theta_fixed = theta_fixed, deriv = need_dtheta
     )
+    dtheta <- attr(theta, "dtheta")
+    lf_b <- if (!is.null(lambda_frozen) && length(lambda_frozen) >= b) {
+      lambda_frozen[[b]]
+    } else {
+      NULL
+    }
 
     # small-sample (Efron-Morris) shrinkage factor
     csmall <- (n - 3) / (n - 1)
@@ -1130,6 +1229,8 @@ lav_sem_js_stage1_samp <- function(x = NULL, samplestats = FALSE,
       s_mat = s_mat, m_vec = m_vec, n = n,
       ov_names = ov_names, lv_names = lv_names, markers = markers,
       contam = contam, theta = theta, csmall = csmall,
+      dtheta = dtheta, lambda_floor = lambda_floor,
+      lambda_frozen = lf_b[["p1a"]],
       lambda_mat = lambda_mat, lavpartable = lavpartable,
       lavmodel = lavmodel, x = x,
       record = record, pass_id = "p1a"
@@ -1149,6 +1250,8 @@ lav_sem_js_stage1_samp <- function(x = NULL, samplestats = FALSE,
         s_mat = s_mat, m_vec = m_vec, n = n,
         ov_names = ov_names, lv_names = lv_names, markers = markers,
         contam = contam, theta = theta, csmall = csmall,
+        dtheta = dtheta, lambda_floor = lambda_floor,
+        lambda_frozen = lf_b[["p1b"]],
         lambda_mat = lambda_mat, lavpartable = lavpartable,
         lavmodel = lavmodel, x = x,
         record = record, pass_id = "p1b"
@@ -1175,6 +1278,8 @@ lav_sem_js_stage1_samp <- function(x = NULL, samplestats = FALSE,
         s_mat = s_mat, m_vec = m_vec, n = n,
         ov_names = ov_names, lv_names = lv_names, markers = markers,
         contam = contam, theta = theta, csmall = csmall,
+        dtheta = dtheta, lambda_floor = lambda_floor,
+        lambda_frozen = lf_b[["jsa"]],
         lambda_mat = lambda_mat, lavpartable = lavpartable,
         lavmodel = lavmodel, x = x,
         record = record, pass_id = "jsa"
@@ -1261,6 +1366,8 @@ lav_sem_js_eqs_pass <- function(eqs_b = NULL, plans = NULL, only = NULL,
                                 ov_names = NULL, lv_names = NULL,
                                 markers = NULL, contam = NULL,
                                 theta = NULL, csmall = 1,
+                                dtheta = NULL, lambda_floor = "se",
+                                lambda_frozen = NULL,
                                 lambda_mat = NULL, lavpartable = NULL,
                                 lavmodel = NULL, x = NULL,
                                 record = FALSE, pass_id = "p1a") {
@@ -1352,10 +1459,29 @@ lav_sem_js_eqs_pass <- function(eqs_b = NULL, plans = NULL, only = NULL,
     s_zz <- u_mat %*% s_mat %*% t(u_mat)
     s_zy <- drop(u_mat %*% s_mat[, y_idx])
 
+    # Fuller-type barrier: the multiplier lambda_star of the error
+    # variances (1 = full correction; see lav_sem_js_lambda_star); frozen
+    # at a previously recorded value in the numerical-Jacobian replays
+    if (!is.null(lambda_frozen) && length(lambda_frozen) >= j &&
+        !is.null(lambda_frozen[[j]])) {
+      lam_info <- list(lambda = as.numeric(NA),
+                       lambda_star = lambda_frozen[[j]],
+                       floor = as.numeric(NA), se = as.numeric(NA),
+                       truncated = lambda_frozen[[j]] < 1, frozen = TRUE)
+    } else {
+      lam_info <- lav_sem_js_lambda_star(
+        s_zz = s_zz, errvar = errvar, csmall = csmall, u_mat = u_mat,
+        s_mat = s_mat, dtheta = dtheta, sets = sets_used, w = w_used,
+        n = n, lambda_floor = lambda_floor
+      )
+    }
+    lambda_star <- lam_info$lambda_star
+    eqs_b[[j]]$js_lambda[[pass_id]] <- lam_info
+
     # G: covariance of the regressors (latent or observed) with Z
     g_mat <- s_zz
     for (i in which(is_lv)) {
-      g_mat[i, i] <- g_mat[i, i] - csmall * errvar[i]
+      g_mat[i, i] <- g_mat[i, i] - lambda_star * csmall * errvar[i]
     }
     if (any(is_lv)) {
       g_mat[is_lv, ] <- g_mat[is_lv, , drop = FALSE] / kappa[is_lv]
@@ -1433,6 +1559,7 @@ lav_sem_js_eqs_pass <- function(eqs_b = NULL, plans = NULL, only = NULL,
         fac = match(eq$rhs, lv_names),
         sets = sets_used, w = w_used, lam = lam_used, w_fb = w_fb,
         u_mat = u_mat, kappa = kappa, errvar = errvar,
+        lambda_star = lambda_star,
         s_zz = s_zz, g_mat = g_mat, amat = amat, bvec = bvec,
         fix_idx = fix_idx, gcol_free = gcol_free,
         b_full = b_full, x_bar = x_bar, y_bar = y_bar

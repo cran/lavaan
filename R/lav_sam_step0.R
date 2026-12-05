@@ -19,19 +19,21 @@ lav_sam_step0 <- function(cmd = "sem", model = NULL, data = NULL,
     model = model, dotdotdot_parser = useparser
   )
 
-  # composites (<~) have no reflective measurement model, so there is no
-  # measurement block that step 1 could estimate in isolation
-  if (any(flat_model$op == "<~")) {
-    lav_msg_stop(gettext(
-      "composites (defined by the <~ operator) are not supported by the
-       SAM approach (yet); consider using sem() instead."))
-  }
-
   # correlation structures are not supported by the SAM machinery (yet)
   if (isTRUE(dotdotdot$correlation) ||
       is.character(dotdotdot$correlation)) {
     lav_msg_stop(gettext(
       "correlation structures (correlation = TRUE) are not supported by
+       the SAM approach (yet); consider using sem() instead."))
+  }
+
+  # random slopes (rv() modifier): the random-slope likelihood is casewise
+  # (conditional on the covariates in each cluster) and has no moment
+  # structure; the measurement blocks of step 1 can not be isolated, and
+  # the structural model of step 2 can not be fitted to Var(eta)
+  if (!is.null(flat_model$rv) && any(nchar(flat_model$rv) > 0L)) {
+    lav_msg_stop(gettext(
+      "random slopes (defined by the rv() modifier) are not supported by
        the SAM approach (yet); consider using sem() instead."))
   }
 
@@ -65,8 +67,24 @@ lav_sam_step0 <- function(cmd = "sem", model = NULL, data = NULL,
     se <- "twostep.robust"
   }
 
+  # naive factor score regression (sam_method = "fsr"): the classic twostep
+  # correction is based on the information matrix of the joint model, which
+  # describes the (consistent) local/global estimator, but not the naive
+  # FSR estimator (which is attenuated, and less variable): the classic
+  # standard errors are too large (25 to 30 percent in a simulation); switch
+  # to the robust variant, which uses the actual influence of step 1
+  # (needs the raw data, or a NACOV)
+  if (se == "twostep" && sam_method == "fsr" && !multilevel_flag &&
+      (!is.null(data) || !is.null(dotdotdot$NACOV) ||
+       !is.null(dotdotdot$nacov))) {
+    se <- "twostep.robust"
+  }
+
   if (se %in% c("local", "ij", "twostep.robust")) {
-    dotdotdot0$sample.icov <- TRUE
+    # (not needed for se = "local", which should also work if N < nvar)
+    if (se != "local") {
+      dotdotdot0$sample.icov <- TRUE
+    }
     # keep the moments of the exogenous covariates in the sample statistics
     # (their sampling variability is part of Gamma) -- but not when
     # conditional.x = TRUE, where the x-moments are fixed by design and
@@ -224,6 +242,16 @@ lav_sam_step0_se <- function(fit = NULL, se = "twostep",
     se <- "twostep.robust"
   }
 
+  # naive factor score regression: the classic twostep correction does not
+  # describe the naive FSR estimator (see lav_sam_step0(); repeated here
+  # for the re-entry case)
+  if (se == "twostep" && sam_method == "fsr" && fit@Data@nlevels == 1L &&
+      (fit@Data@data.type != "moment" ||
+       (length(fit@SampleStats@NACOV) > 0L &&
+        !is.null(fit@SampleStats@NACOV[[1]])))) {
+    se <- "twostep.robust"
+  }
+
   # PML: the two-step (robust) corrections need ingredients (eg the h1
   # information, the block influence P) that are not available for the
   # pairwise likelihood; only the naive (structural-fit) standard errors
@@ -283,4 +311,41 @@ lav_sam_step0_se <- function(fit = NULL, se = "twostep",
     se <- "twostep.robust"
   }
   se
+}
+
+# are the standard errors of the local approach (se = "local") available
+# in this setting? used to resolve the default se= argument of sam(); the
+# conditions mirror the checks in lav_sam_gamma_eta_2l() and
+# lav_sam_gamma_eta_pml()
+lav_sam_se_local_flag <- function(fit = NULL, local_options = list()) {
+  lavdata <- fit@Data
+  lv_int_flag <- length(unlist(fit@pta$vnames$lv.interaction)) > 0L
+  missing_flag <- any(vapply(lavdata@X, anyNA, logical(1L)))
+
+  # two-level data
+  if (lavdata@nlevels > 1L) {
+    if (lavdata@ngroups > 1L || fit@Model@categorical || lv_int_flag ||
+        missing_flag) {
+      return(FALSE)
+    }
+    tl_method <- local_options[["twolevel_method"]]
+    if (!is.null(tl_method) && tl_method != "h1") {
+      return(FALSE)
+    }
+  }
+
+  # PML
+  if (identical(fit@Options$estimator.orig, "PML")) {
+    ov_types <- lavdata@ov$type[match(unlist(lavdata@ov.names),
+                                      lavdata@ov$name)]
+    if (lavdata@ngroups > 1L || lavdata@nlevels > 1L ||
+        fit@Model@conditional.x || missing_flag ||
+        length(lavdata@sampling.weights) > 0L ||
+        fit@Model@eq.constraints || fit@Model@ceq.simple.only ||
+        !all(ov_types == "ordered")) {
+      return(FALSE)
+    }
+  }
+
+  TRUE
 }

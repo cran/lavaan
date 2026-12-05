@@ -96,6 +96,17 @@ anova(object, ...)
     The \code{anova} function for lavaan objects simply calls the
     \code{lavTestLRT} function, which has a few additional arguments.
 
+    For models with a casewise likelihood (data-defined, \code{":~"},
+    parameters estimated by an external backend; random slopes), no
+    chi-square test statistic exists. When all models belong to these
+    classes, the models are compared by their log-likelihoods directly:
+    twice the difference in log-likelihood between consecutive models
+    (ordered by their number of free parameters) is referred to a
+    chi-square distribution with the difference in the number of free
+    parameters as degrees of freedom. The \code{method}, \code{test} and
+    \code{type} arguments are ignored, and such models can not be
+    compared with models fitted to summary statistics.
+
     The chi-squared difference test is only valid when all models are
     (nested and) fitted to the same set of sample statistics. Several
     sanity checks are therefore carried out (in the spirit of
@@ -125,7 +136,10 @@ anova(object, ...)
     special scaled difference test statistic is computed. If \code{method} is
     \code{"satorra.bentler.2001"}, a simple approximation is used
     described in Satorra & Bentler (2001). In some settings,
-    this can lead to a negative test statistic. To ensure a positive
+    this can lead to a negative scaling factor (and hence a negative test
+    statistic). In that case, a warning is issued and the unscaled
+    chi-squared difference test is reported instead (the \code{"scaled"}
+    attribute of the result is then \code{FALSE}). To ensure a positive
     test statistic, we can use the method proposed by
     Satorra & Bentler (2010). Alternatively, when \code{method="satorra.2000"},
     the original formulas of Satorra (2000) are used. The latter is used for

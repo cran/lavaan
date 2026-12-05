@@ -129,7 +129,7 @@ lav_options_check <- function(opts, opt_check, subname) {
         }
         if (!is.null(opt_check1$chr) && is.character(opt_value)) {
           opt_value <- lav_options_checkvalues(
-            opt_name, opt_value,
+            paste0(subname, opt_name), opt_value,
             opt_check1$chr
           )
           opts[[j]] <- opt_value
@@ -173,11 +173,18 @@ lav_options_set <- function(opt = NULL) {
     optname <- names(opt_check)[j]
     optname_args <- paste0(optname, ".args")
     if (is.list(opt[[optname]])) {
-      if (optname == "bootstrap" && !is.null(opt[[optname]][["R"]])) {
+      if (optname == "bootstrap") {
         # special case for bootstrap, instead of "bootstrap" replications
-        # argument can be "R"
-        opt[[optname]][[optname]] <- opt[[optname]][["R"]]
-        opt[[optname]][["R"]] <- NULL
+        # argument can be "R" (or "r")
+        r_idx <- which(names(opt[[optname]]) %in% c("R", "r"))
+        if (length(r_idx) > 0L) {
+          names(opt[[optname]])[r_idx] <- optname
+          # if the number of draws occurs twice, the last one wins
+          dup_idx <- which(names(opt[[optname]]) == optname)
+          if (length(dup_idx) > 1L) {
+            opt[[optname]] <- opt[[optname]][-dup_idx[-length(dup_idx)]]
+          }
+        }
       }
       # allow the 'positional' convention (as used by efa()) where the
       # value is given as the first, unnamed element of the list, e.g.
@@ -204,8 +211,34 @@ lav_options_set <- function(opt = NULL) {
       # (eg geomin.epsilon) and its default (geomin_epsilon) would coexist
       # and lav_snake_case() would flag a duplicate.
       if (length(new_args) &&
-        optname %in% c("rotation", "em", "em.h1", "gn")) {
+        optname %in% c("rotation", "alignment", "em", "em.h1", "gn",
+                       "bootstrap")) {
         new_args <- lav_snake_case(new_args)
+      }
+      # alignment = list(method = ...) without the type of alignment: a
+      # fixed alignment
+      if (optname == "alignment" && is.null(new_value)) {
+        new_value <- "fixed"
+      }
+      # bootstrap = list(method = ...) without the number of draws
+      if (optname == "bootstrap" && is.null(new_value)) {
+        new_value <- 1000L
+      }
+      # a preset of the agreement rotation given inside the rotation list,
+      # eg rotation = list("oblimin", mg_agreement = "mgfr"): expand it on
+      # the user-supplied arguments only, so that explicit values win
+      if (optname == "rotation" && is.character(new_args$mg_agreement)) {
+        tmp <- list(rotation.args = new_args)
+        if (!is.null(new_value)) {
+          tmp$rotation <- new_value
+        }
+        tmp <- lav_options_mg_agreement_preset(tmp)
+        new_value <- tmp$rotation
+        new_args <- tmp$rotation.args
+        if (!is.null(tmp$meanstructure) &&
+          identical(opt$meanstructure, "default")) {
+          opt$meanstructure <- tmp$meanstructure
+        }
       }
       # merge the user-supplied arguments into the (default) OPT.args, so
       # arguments that were not specified keep their default value. This
@@ -222,6 +255,35 @@ lav_options_set <- function(opt = NULL) {
 
   if (is.list(opt$rotation.args)) {
     opt$rotation.args <- lav_snake_case(opt$rotation.args)
+  }
+  if (is.list(opt$alignment.args)) {
+    opt$alignment.args <- lav_snake_case(opt$alignment.args)
+  }
+  # a preset of the agreement rotation that was not expanded earlier (a
+  # character mg_agreement handed to lav_options_set() directly, as part of
+  # a complete list of options): only the values that differ from their
+  # defaults count as user-supplied, and those win over the preset values
+  if (is.list(opt$rotation.args) &&
+    is.character(opt$rotation.args$mg_agreement)) {
+    opt_default <- get("opt_default", lavaan_cache_env)
+    ropts <- opt$rotation.args
+    def_ropts <- opt_default$rotation.args
+    user_flag <- vapply(names(ropts), function(nm) {
+      !identical(ropts[[nm]], def_ropts[[nm]])
+    }, logical(1L))
+    user_opt <- list(rotation.args = ropts[user_flag])
+    if (!identical(opt$rotation, opt_default$rotation)) {
+      user_opt$rotation <- opt$rotation
+    }
+    if (!identical(opt$meanstructure, "default")) {
+      user_opt$meanstructure <- opt$meanstructure
+    }
+    user_opt <- lav_options_mg_agreement_preset(user_opt)
+    opt$rotation.args <- modifyList(ropts, user_opt$rotation.args)
+    opt$rotation <- user_opt$rotation
+    if (!is.null(user_opt$meanstructure)) {
+      opt$meanstructure <- user_opt$meanstructure
+    }
   }
   if (is.list(opt$em.args)) {
     opt$em.args <- lav_snake_case(opt$em.args)
@@ -315,6 +377,17 @@ lav_options_set <- function(opt = NULL) {
   if (!opt$do.fit) {
     if (opt$se == "default") opt$se <- "none"
     if (opt$test[1] == "default") opt$test <- "none"
+  }
+
+  # backend: a string (the name of a registered backend) or a function ####
+  if (!(is.character(opt$backend) && length(opt$backend) == 1L) &&
+      !is.function(opt$backend)) {
+    lav_msg_stop(gettext(
+      "the `backend' option must be a single string (the name of a
+       registered backend) or a function(object, args)."))
+  }
+  if (!is.list(opt$backend.args)) {
+    lav_msg_stop(gettext("the `backend.args' option must be a list."))
   }
 
   # did the user explicitly request meanstructure = FALSE? (needed further
@@ -492,11 +565,71 @@ lav_options_set <- function(opt = NULL) {
   if (opt$.multilevel) {
     opt$meanstructure <- TRUE
 
-    # no estimator supports sampling weights in the two-level case (yet);
-    # before 0.7-1 the ML machinery silently ignored them
-    if (!is.null(opt$.sampling.weights) && opt$.sampling.weights) {
-      lav_msg_stop(gettext(
-        "sampling weights are not supported for two-level models (yet)."))
+    # two-level GLS: this is two-level WLS, where the weight matrix is the
+    # normal-theory one (the expected information matrix of the h1 model,
+    # evaluated at the h1 estimates), instead of the inverse of the
+    # (cluster-robust) Gamma matrix; estimator.orig remains "GLS"
+    # (see lav_samp_wls_2l())
+    if (opt$estimator == "gls") {
+      if (opt$.categorical) {
+        lav_msg_stop(gettext(
+          "ordered categorical data is not supported when estimator is
+           GLS."))
+      }
+      opt$estimator <- "wls"
+    }
+
+    # sampling weights in the two-level case: level-1 weights
+    # (sampling_weights=, scaled per cluster: sampling.weights.scaling) and/or
+    # cluster (level-2) weights (sampling_weights_cluster=); continuous
+    # data only (for now); missing = "ml" only with estimator ML; before
+    # 0.7-1 the ML machinery silently ignored the sampling weights
+    if (isTRUE(opt$.sampling.weights.cluster) ||
+        isTRUE(opt$.sampling.weights)) {
+      if (!lav_options_estimatorgroup(opt$estimator) %in%
+            c("ML", "DEFAULT", "WLS", "DWLS", "ULS")) {
+        lav_msg_stop(gettext(
+          "in a two-level model, sampling weights are only supported for
+           estimator ML (or MLR), and for the least-squares estimators
+           (WLS, DWLS, ULS and their robust variants) (for now)."))
+      }
+      # two-level GLS (handled as WLS, see above) uses a normal-theory
+      # weight matrix, which is not valid with sampling weights
+      if (identical(opt$estimator.orig, "GLS")) {
+        lav_msg_stop(gettext(
+          "estimator GLS is not available in combination with sampling
+           weights in a two-level model (its normal-theory weight matrix
+           ignores the sampling weights); use estimator WLS (or ULSMV,
+           WLSMV) instead."))
+      }
+      if (opt$.categorical) {
+        lav_msg_stop(gettext(
+          "in a two-level model, sampling weights are not supported for
+           categorical data (yet)."))
+      }
+      # missing data (missing = "ml"): only for estimator ML (or MLR)
+      if (!opt$missing %in% c("default", "listwise")) {
+        if (!opt$missing %in% c("ml", "ml.x") ||
+            !lav_options_estimatorgroup(opt$estimator) %in%
+              c("ML", "DEFAULT")) {
+          lav_msg_stop(gettextf(
+            "in a two-level model with sampling weights, missing data can
+             only be handled by missing = \"ml\" in combination with
+             estimator ML (or MLR); missing = %1$s in combination with
+             estimator %2$s is not supported.", dQuote(opt$missing),
+            toupper(opt$estimator)))
+        }
+      }
+      if (isTRUE(opt$conditional.x)) {
+        lav_msg_stop(gettext(
+          "conditional_x = TRUE is not supported in combination with
+           sampling weights in a two-level model (yet)."))
+      }
+      if (isTRUE(opt$.rv) || isTRUE(opt$.within_x_cond)) {
+        lav_msg_stop(gettext(
+          "random slopes are not supported in combination with sampling
+           weights (yet)."))
+      }
     }
 
     # only listwise deletion and full-information ML can handle missing
@@ -512,31 +645,6 @@ lav_options_set <- function(opt = NULL) {
         "missing = %1$s is not supported for two-level models; use
          missing = %2$s or missing = %3$s instead.",
         dQuote(opt$missing), dQuote("ml"), dQuote("listwise")))
-    }
-
-    # two-level + conditional.x: the expected information would need the
-    # Delta matrix in the unconditional statistic space (the parameter-space
-    # kernel lav_mvn_cl_info_expected_delta works with unconditional
-    # moments); until that conversion exists, only observed/first.order
-    # information is supported (the default)
-    if (isTRUE(opt$conditional.x) && any(opt$information == "expected")) {
-      lav_msg_stop(gettext(
-        "information = \"expected\" is not supported (yet) for two-level
-         models with conditional_x = TRUE; use \"observed\" (the default)
-         or \"first.order\"."))
-    }
-
-    # ditto for a user-requested unstructured h1: the unstructured
-    # (unconditional) h1 information cannot be combined with the
-    # conditional.x Delta (before 0.7-1 this crashed with a cryptic
-    # "non-conformable arguments" error); note that the internal
-    # yuan.bentler.mplus route (which never mixes the two spaces) does
-    # not pass through this check
-    if (isTRUE(opt$conditional.x) &&
-        any(opt$h1.information == "unstructured")) {
-      lav_msg_stop(gettext(
-        "h1_information = \"unstructured\" is not supported (yet) for
-         two-level models with conditional_x = TRUE."))
     }
 
     # two-level least-squares estimation? (WLS/WLSM(V)/ULS(M,MV)/DWLS)
@@ -565,7 +673,7 @@ lav_options_set <- function(opt = NULL) {
         } else if (opt$parameterization != "theta") {
           lav_msg_stop(gettext(
             "two-level (D)WLS estimation with categorical data requires
-            parameterization = \"theta\"."))
+            parameterization = \"Theta\"."))
         }
         # - no (continuous) h1 model; the unrestricted statistics come
         #   from the stage-wise (univariate + bivariate) estimation
@@ -624,7 +732,11 @@ lav_options_set <- function(opt = NULL) {
         # ok, will be set later
       } else if (all(opt$test %in% c(
         "none", "standard", "yuan.bentler",
-        "yuan.bentler.mplus"
+        "yuan.bentler.mplus",
+        # Browne's residual tests: two-level ML (since 0.7-4; the
+        # unsupported settings are refused in lav_test_browne())
+        "browne.residual.nt", "browne.residual.nt.model",
+        "browne.residual.adf", "browne.residual.adf.model"
       ))) {
         # nothing to do
       } else {
@@ -632,7 +744,9 @@ lav_options_set <- function(opt = NULL) {
           "`test' argument must be one of %s in the multilevel case",
           lav_msg_view(c(
             "none", "standard", "yuan.bentler",
-            "yuan.bentler.mplus"
+            "yuan.bentler.mplus", "browne.residual.nt",
+            "browne.residual.nt.model", "browne.residual.adf",
+            "browne.residual.adf.model"
           ), log_sep = "or")
         ))
       }
@@ -665,9 +779,74 @@ lav_options_set <- function(opt = NULL) {
     }
   }
 
+  # lagged covariates in long panel data (panel=) ####
+  # (two-level; the likelihood is conditional on the observed within-only
+  #  covariates, as for random slopes: same kernel, same restrictions)
+  if (isTRUE(opt$.within_x_cond)) {
+    if (!isTRUE(opt$.multilevel)) {
+      lav_msg_stop(gettext(
+        "lagged variables in long panel data (panel=) require a two-level
+         model (level: 1 and level: 2 blocks)."))
+    }
+    if (opt$.categorical) {
+      lav_msg_stop(gettext(
+        "lagged variables in long panel data (panel=) are not supported for
+         categorical data."))
+    }
+    if (isTRUE(opt$.sampling.weights)) {
+      lav_msg_stop(gettext(
+        "lagged variables in long panel data (panel=) are not supported in
+         combination with sampling weights."))
+    }
+    if (!opt$estimator %in% c("ml", "mlr", "default")) {
+      lav_msg_stop(gettextf(
+        "lagged variables in long panel data (panel=) require estimator = %s
+         or %s.", dQuote("ML"), dQuote("MLR")))
+    }
+    if (opt$missing %in% c("ml.x", "two.stage", "robust.two.stage")) {
+      lav_msg_stop(gettextf(
+        "lagged variables in long panel data (panel=) support missing = %s or
+         missing = %s only.", dQuote("listwise"), dQuote("ml")))
+    }
+    if (isTRUE(opt$conditional.x)) {
+      lav_msg_stop(gettext(
+        "lagged variables in long panel data (panel=) are not supported in
+         combination with conditional_x = TRUE."))
+    }
+    if (!all(opt$test %in% c("default", "none")) &&
+        !(opt$estimator == "mlr" &&
+          all(opt$test %in% c("yuan.bentler", "yuan.bentler.mplus")))) {
+      lav_msg_warn(gettext(
+        "test statistics are not available (yet) for models with lagged
+         variables in long panel data; test set to \"none\"."))
+      opt$test <- "none"
+    }
+    opt$.rv <- TRUE
+  }
+
   # random slopes (rv() modifier) ####
   if (is.null(opt$.rv)) {
     opt$.rv <- FALSE
+  }
+
+  # data-defined (":~") parameters? (internal flag, set in step02)
+  if (is.null(opt$.dv)) {
+    opt$.dv <- FALSE
+  }
+  # casewise likelihood? (data-defined parameters, random slopes)
+  opt$.casewise <- opt$.dv || opt$.rv
+  if (opt$.dv) {
+    # no single set of model-implied moments: no saturated-model
+    # comparison, no chi-square test, no baseline model, no level-specific
+    # fit; lavaan itself has no casewise kernel for these models (yet)
+    opt$baseline <- FALSE
+    opt$fit.by.level <- FALSE
+    if (!all(opt$test %in% c("default", "none"))) {
+      lav_msg_warn(gettext(
+        "test statistics are not available for models with data-defined
+         (:~) parameters; test set to \"none\"."))
+    }
+    opt$test <- "none"
   }
   if (opt$.rv) {
     # random slopes are only available for two-level models with
@@ -704,9 +883,11 @@ lav_options_set <- function(opt = NULL) {
     }
     # note: fixed.x = FALSE may simply mean that the model contains no
     # observed exogenous covariates at all (e.g., all random slopes
-    # involve latent covariates); if an *observed* covariate does carry
-    # a random slope while fixed.x = FALSE, lav_mvn_cl_rs_info() stops
-    # with a specific message (the covariate must be exogenous/fixed.x)
+    # involve latent covariates); if the model does contain observed
+    # exogenous covariates (within or between) while fixed.x = FALSE,
+    # their moments are free parameters that do not enter the
+    # (conditional) loglikelihood, and lav_mvn_cl_rs_info() stops with a
+    # specific message
     # no saturated (h1) model exists for random-slope models: no
     # chi-square test statistic, no baseline model, no (incremental)
     # fit indices; only logl/AIC/BIC are available
@@ -753,6 +934,14 @@ lav_options_set <- function(opt = NULL) {
     }
   }
 
+  # pd.lv: resolve "default"
+  # random slopes: keep the variance-covariance matrix of the random
+  # effects positive definite, unless we mimic Mplus (which does not
+  # restrict this matrix)
+  if (identical(opt$pd.lv, "default")) {
+    opt$pd.lv <- if (opt$.rv && opt$mimic != "Mplus") "auto" else FALSE
+  }
+
   # em.h1.args: resolve "default" values
   # note: the single-level (missing data) EM converges when the change in
   # the parameter values is smaller than tol (tol was 1e-06 < 0.6-9), while
@@ -792,7 +981,7 @@ lav_options_set <- function(opt = NULL) {
                                "iv", "js", "jsa", "mgm"))) {
       opt$missing <- "two.stage"
     } else if (any(opt$estimator == c(
-      "mlm", "mlmv", "wlsm", "wlsmv", "ulsm", "ulsmv", "pml"
+      "mlm", "mlmv", "mlmvs", "wlsm", "wlsmv", "ulsm", "ulsmv", "pml"
     ))) {
       lav_msg_stop(gettextf(
         "missing=%1$s is not allowed for estimator %2$s",
@@ -812,7 +1001,7 @@ lav_options_set <- function(opt = NULL) {
                                "iv", "js", "jsa", "mgm"))) {
       opt$missing <- "two.stage"
     } else if (any(opt$estimator == c(
-      "mlm", "mlmv", "wlsm", "wlsmv", "ulsm", "ulsmv", "pml"
+      "mlm", "mlmv", "mlmvs", "wlsm", "wlsmv", "ulsm", "ulsmv", "pml"
     ))) {
       lav_msg_stop(gettextf(
         "missing=%1$s is not allowed for estimator %2$s",
@@ -830,7 +1019,7 @@ lav_options_set <- function(opt = NULL) {
     # uls/gls/wls/dls/dwls are allowed (continuous data only): they use the
     # two-stage EM moments for estimation and the robust.sem sandwich for SEs
     if (any(opt$estimator == c(
-      "mlm", "mlmv", "wlsm", "wlsmv",
+      "mlm", "mlmv", "mlmvs", "wlsm", "wlsmv",
       "ulsm", "ulsmv", "pml", "mml"
     ))) {
       lav_msg_stop(gettextf(
@@ -847,7 +1036,7 @@ lav_options_set <- function(opt = NULL) {
       ))
     }
     if (any(opt$estimator == c(
-      "mlm", "mlmv", "wlsm", "wlsmv",
+      "mlm", "mlmv", "mlmvs", "wlsm", "wlsmv",
       "ulsm", "ulsmv", "pml", "mml"
     ))) {
       lav_msg_stop(gettextf(
@@ -1015,6 +1204,17 @@ lav_options_set <- function(opt = NULL) {
     }
   }
 
+  # data-defined (":~") parameters require a casewise likelihood, and
+  # therefore (always) a mean structure
+  if (opt$.dv && !opt$meanstructure) {
+    if (meanstructure_false) {
+      lav_msg_warn(gettext(
+        "models with data-defined (:~) parameters require a mean structure;
+         forcing meanstructure = TRUE."))
+    }
+    opt$meanstructure <- TRUE
+  }
+
   # force meanstructure = TRUE if either int.lv.free or int.ov.free is TRUE
   # but only if lavaan() was used
   if (opt$cmd == "lavaan" && (opt$int.lv.free || opt$int.ov.free)) {
@@ -1022,9 +1222,12 @@ lav_options_set <- function(opt = NULL) {
   }
 
   # bootstrap ####
-  if (is.numeric(opt$bootstrap)) {
-    opt$bootstrap <- list(R = as.integer(opt$bootstrap))
-  }
+  # opt$bootstrap is always a single integer (the number of bootstrap
+  # draws); the other settings (method, guard, guard_tol) are stored in
+  # opt$bootstrap.args (a list given by the user was split above)
+  boot_opt <- lav_options_bootstrap(opt$bootstrap, opt$bootstrap.args)
+  opt$bootstrap <- boot_opt$R
+  opt$bootstrap.args <- boot_opt[c("method", "guard", "guard_tol")]
   if (opt$se == "bootstrap") {
     opt$information[1] <- "observed"
     if (length(opt$information) > 1L && opt$information[2] == "default") {
@@ -1433,6 +1636,9 @@ lav_options_set <- function(opt = NULL) {
       # make sure "standard" comes first
       opt$test <- c("standard", opt$test[-standard_idx])
     }
+    # a test requested more than once (eg test = c("standard", "standard",
+    # "satorra.bentler")) is computed and reported once
+    opt$test <- unique(opt$test)
   }
 
   # final check
@@ -1681,13 +1887,8 @@ lav_options_set <- function(opt = NULL) {
     }
   }
 
-  # override if bifactor
-  if (any(opt$rotation == c(
-    "bi-geomin", "bigeomin", "bi-quartimin",
-    "biquartimin"
-  ))) {
-    opt$rotation.args$order_lv_by <- "none"
-  }
+  # (bifactor rotation: order_lv_by is applied to the specific factors only;
+  # the general factor stays in the first column -- see lav_mat_rotate())
 
   # no standard errors for promax (for now)...
   if (opt$rotation == "promax") {
@@ -1721,6 +1922,25 @@ lav_options_set <- function(opt = NULL) {
     correlation_ml_ok <-
       (!opt$conditional.x && any(opt$missing == c("listwise", "ml"))) ||
       (opt$conditional.x && opt$missing == "listwise")
+    # unsupported missing-data settings on the ML route: say so BEFORE the
+    # GLS fallback below, which would otherwise warn about switching the
+    # estimator and then complain that an ML-family estimator is needed
+    if (lav_options_estimatorgroup(opt$estimator) == "ML" &&
+        any(opt$missing == c("ml", "ml.x"))) {
+      if (opt$missing == "ml.x") {
+        lav_msg_stop(gettext(
+          "correlation structures do not support missing = \"ml.x\"; use
+           missing = \"ml\" (with conditional_x = FALSE) or
+           missing = \"listwise\"."))
+      }
+      if (opt$conditional.x) {
+        lav_msg_stop(gettext(
+          "correlation structures with missing = \"ml\" are not supported
+           when conditional_x = TRUE; use conditional_x = FALSE (the
+           exogenous covariates are then part of the joint model, with
+           fixed_x = TRUE), or missing = \"listwise\"."))
+      }
+    }
     if (lav_options_estimatorgroup(opt$estimator) == "ML" &&
         correlation_ml_ok) {
       opt$.correlation.ml <- TRUE
@@ -1755,10 +1975,11 @@ lav_options_set <- function(opt = NULL) {
       }
     }
     if (any(opt$missing == c("ml", "ml.x")) && !opt$.correlation.ml) {
-      lav_msg_stop(gettext(
+      lav_msg_stop(gettextf(
         "correlation structures with missing = \"ml\" require an
-        ML-family estimator (and missing = \"ml.x\" is not supported)."
-      ))
+        ML-family estimator (estimator %s was requested); use
+        estimator = \"ML\" (or \"MLR\"), or missing = \"listwise\".",
+        opt$estimator.orig))
     }
     if (opt$.multilevel) {
       lav_msg_stop(gettext(
@@ -1883,4 +2104,203 @@ lav_options_set <- function(opt = NULL) {
   }
 
   opt
+}
+
+
+# presets of the multiple-group agreement rotation:
+# rotation.args = list(mg_agreement = "mgfr") or "alignment". The preset
+# fills in the mg_agreement_* options (and the rotation criterion and the
+# mean structure) that the user did not supply: opt is the list of
+# user-supplied arguments, and explicit values always win over the preset
+# values. On return, mg_agreement is TRUE and mg_agreement_preset records
+# the preset.
+#
+# "mgfr": the multigroup factor rotation of De Roover and Vermunt (2019):
+#   a joint oblimin rotation with the generalized procrustes agreement
+#   term, free factor scales (mean variance one), equal group weights; the
+#   lavaan weight 1/3 corresponds to the unweighted ".50GP + .50O"
+#   criterion recommended in that paper (lavaan's oblimin is half the
+#   paper's, so w_lavaan = w / (2 - w))
+# "alignment": the alignment of Mplus (Asparouhov and Muthen, 2014) for an
+#   ESEM: a per-group geomin rotation (epsilon 0.01, standardized
+#   indicators), followed by the alignment of the factor variances and
+#   means (fixed alignment: variance one and mean zero in the first group)
+#   under the relative-difference loss, with the sqrt(n_g n_h) pair weights
+lav_options_mg_agreement_preset <- function(opt = list()) {
+  ropts <- opt$rotation.args
+  if (!is.list(ropts)) {
+    return(opt)
+  }
+  preset <- ropts$mg_agreement
+  if (!is.character(preset)) {
+    preset <- ropts$mg_agreement_preset
+    if (is.null(preset) || preset == "none") {
+      return(opt)
+    }
+  }
+  preset <- tolower(preset)
+  if (!preset %in% c("mgfr", "alignment")) {
+    lav_msg_stop(gettextf(
+      "unknown mg_agreement preset %s; valid presets are %s.",
+      dQuote(preset), lav_msg_view(c("mgfr", "alignment"), "none")))
+  }
+  if (preset == "mgfr") {
+    vals <- list(
+      mg_agreement_method = "procrustes",
+      mg_agreement_weight = 1 / 3,
+      mg_agreement_scales = "free",
+      mg_agreement_rotate = TRUE,
+      mg_agreement_intercepts = "none",
+      mg_agreement_identification = "mean",
+      mg_agreement_group_weights = "equal"
+    )
+    top <- list(rotation = "oblimin")
+  } else {
+    vals <- list(
+      mg_agreement_method = "relative.alignment",
+      mg_agreement_epsilon = 0.01,
+      mg_agreement_weight = 1,
+      mg_agreement_scales = "free",
+      mg_agreement_rotate = FALSE,
+      mg_agreement_intercepts = "fixed",
+      mg_agreement_identification = "reference",
+      mg_agreement_group_weights = "sqrt.nobs",
+      geomin_epsilon = 0.01,
+      std_ov = TRUE
+    )
+    top <- list(rotation = "geomin", meanstructure = TRUE)
+  }
+  # the user-supplied values win
+  ropts <- modifyList(vals, ropts)
+  opt <- modifyList(top, opt)
+  ropts$mg_agreement <- TRUE
+  ropts$mg_agreement_preset <- preset
+  opt$rotation.args <- ropts
+  opt
+}
+
+# the bootstrap option: either a single number (the number of bootstrap
+# draws), or a list with (optional) elements:
+#  - R: the number of bootstrap draws (default 1000)
+#  - method: "refit" (the default): refit the model for every bootstrap
+#            sample; "ij": approximate the bootstrap draws by the
+#            infinitesimal jackknife (no refitting); "hoij2": idem, but
+#            using the second-order infinitesimal jackknife
+#  - guard: logical (default TRUE); only used if method = "hoij2": refit
+#           the model for the bootstrap samples where the approximation is
+#           not accurate enough
+#  - guard_tol: the (estimated) distance between an approximate draw and
+#           the exact solution for that bootstrap sample (in standard
+#           error units) above which the model is refitted (default 0.25)
+# the (optional) second argument is a list with the elements method, guard
+# and/or guard_tol (the bootstrap.args option); the elements of the first
+# argument win
+# always returns a list(R = , method = , guard = , guard_tol = )
+# (note: in the lavoptions list, only R is stored in the 'bootstrap' option;
+#  the other elements are stored in the 'bootstrap.args' option)
+lav_options_bootstrap <- function(bootstrap = NULL, bootstrap_args = NULL) {
+  out <- list(R = 1000L, method = "refit", guard = TRUE, guard_tol = 0.25)
+  if (is.null(bootstrap) && is.null(bootstrap_args)) {
+    return(out)
+  }
+  if (!is.null(bootstrap_args) && !is.list(bootstrap_args)) {
+    lav_msg_stop(gettext("The bootstrap_args option should be a list."))
+  }
+  if (is.null(bootstrap)) {
+    bootstrap <- list()
+  }
+  if (is.numeric(bootstrap)) {
+    bootstrap <- list(R = bootstrap[1L])
+  }
+  if (is.list(bootstrap) && length(bootstrap_args) > 0L) {
+    boot_names <- names(bootstrap)
+    if (is.null(boot_names)) {
+      boot_names <- rep("", length(bootstrap))
+    }
+    # the first element may be unnamed: the number of bootstrap draws
+    if (length(bootstrap) > 0L && !nzchar(boot_names[1L]) &&
+        is.numeric(bootstrap[[1L]])) {
+      boot_names[1L] <- "R"
+      names(bootstrap) <- boot_names
+    }
+    bootstrap <- c(bootstrap_args, bootstrap)
+  }
+  if (is.numeric(bootstrap)) {
+    bootstrap <- list(R = bootstrap[1L])
+  }
+  if (!is.list(bootstrap)) {
+    lav_msg_stop(gettext(
+      "The bootstrap option should be a single number (the number of
+       bootstrap draws) or a list."))
+  }
+  if (length(bootstrap) > 0L) {
+    opt_names <- names(bootstrap)
+    if (is.null(opt_names)) {
+      opt_names <- rep("", length(bootstrap))
+    }
+    # the first element may be unnamed: the number of bootstrap draws
+    if (!nzchar(opt_names[1L]) && is.numeric(bootstrap[[1L]])) {
+      opt_names[1L] <- "R"
+    }
+    opt_names[tolower(opt_names) %in% c("r", "bootstrap")] <- "R"
+    opt_names[tolower(opt_names) == "method"] <- "method"
+    opt_names[tolower(opt_names) == "guard"] <- "guard"
+    opt_names[tolower(opt_names) %in% c("guard_tol", "guard.tol")] <-
+      "guard_tol"
+    bad_idx <- which(!opt_names %in% c("R", "method", "guard", "guard_tol"))
+    if (length(bad_idx) > 0L) {
+      lav_msg_stop(gettextf(
+        "The bootstrap option should be a list with elements %s.",
+        lav_msg_view(c("R", "method", "guard", "guard_tol"),
+                     log_sep = "array")))
+    }
+    names(bootstrap) <- opt_names
+    # the user-specified elements have been merged with the defaults; if
+    # the same element occurs twice (eg guard_tol and guard.tol), the last
+    # (user-specified) one wins
+    bootstrap <- bootstrap[!duplicated(opt_names, fromLast = TRUE)]
+  }
+  if (!is.null(bootstrap$R)) {
+    r <- bootstrap$R
+    if (!is.numeric(r) || length(r) != 1L || !is.finite(r) || r < 1) {
+      lav_msg_stop(gettext(
+        "The number of bootstrap draws (R) should be a positive integer."))
+    }
+    out$R <- as.integer(r)
+  }
+  if (!is.null(bootstrap$method)) {
+    method <- bootstrap$method
+    if (!is.character(method) || length(method) != 1L) {
+      lav_msg_stop(gettext(
+        "The bootstrap method should be a single character string."))
+    }
+    method <- lav_keyword_canonical(method)
+    if (!method %in% c("refit", "ij", "hoij2")) {
+      lav_msg_stop(gettextf(
+        "Unknown bootstrap method: %1$s; valid choices are %2$s.",
+        dQuote(bootstrap$method),
+        lav_msg_view(c("refit", "ij", "hoij2"), log_sep = "or")))
+    }
+    out$method <- method
+  }
+  if (!is.null(bootstrap$guard)) {
+    guard <- bootstrap$guard
+    if (!is.logical(guard) || length(guard) != 1L || is.na(guard)) {
+      lav_msg_stop(gettext(
+        "The guard element of the bootstrap option should be TRUE or FALSE."))
+    }
+    out$guard <- guard
+  }
+  if (!is.null(bootstrap$guard_tol)) {
+    guard_tol <- bootstrap$guard_tol
+    if (!is.numeric(guard_tol) || length(guard_tol) != 1L ||
+        is.na(guard_tol) || guard_tol < 0) {
+      lav_msg_stop(gettext(
+        "The guard_tol element of the bootstrap option should be a single
+         nonnegative number."))
+    }
+    out$guard_tol <- as.numeric(guard_tol)
+  }
+
+  out
 }

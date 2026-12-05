@@ -36,6 +36,8 @@ lavaan <- function(
     group = NULL,
     # multiple levels?
     cluster = NULL,
+    # long panel data? (id and time variable)
+    panel = NULL,
     # constraints
     constraints = "",
     # user-specified variance matrices
@@ -43,6 +45,8 @@ lavaan <- function(
     nacov = NULL,
     # internal order of ov.names
     ov_order = "model",
+    # cluster (level-2) sampling weights (two-level models only)
+    sampling_weights_cluster = NULL,
     # full slots from previous fits
     slot_options = NULL,
     slot_par_table = NULL,
@@ -139,8 +143,58 @@ lavaan <- function(
   flat_model <- lav_step01_ovnames_initflat(
     slot_par_table   = slot_par_table,
     model            = model,
-    dotdotdot_parser = useparser
+    dotdotdot_parser = useparser,
+    long_lags        = !is.null(panel)
   )
+  # a level block labeled with the name of the cluster variable is the
+  # between level, even if it comes first in the model syntax
+  if (is.character(model) && is.character(cluster) && length(cluster) == 1L) {
+    flat_model <- lav_syntax_reorder_levels(flat_model, between = cluster)
+  }
+
+  # ------------ long panel data ------------------------------------------
+  # - two-level model: the data stay long, the id is the cluster variable,
+  #   and the lagged variables (y[t-1]) are created; the likelihood is then
+  #   conditional on the observed within-only covariates
+  # - otherwise: long data -> wide data (one row per id)
+  within_x_cond <- FALSE
+  lagged <- attr(flat_model, "lagged")
+  panel_twolevel <- !is.null(panel) && !is.null(flat_model$op) &&
+    any(flat_model$op == ":" & tolower(flat_model$lhs) == "level")
+  if (panel_twolevel) {
+    temp <- lav_data_panel_long(
+      data    = data,
+      panel   = panel,
+      lagged  = lagged,
+      cluster = cluster,
+      flat_model = flat_model
+    )
+    data <- temp$data
+    cluster <- temp$cluster
+    within_x_cond <- !is.null(lagged)
+  } else if (!is.null(panel)) {
+    if (!is.null(lagged)) {
+      lav_msg_stop(gettextf(
+        "panel=: a variable at an earlier occasion (such as %1$s[t-1]) in
+        long data needs a two-level model (level: 1 and level: 2 blocks); in
+        a single-level model, the data are reshaped to wide data, and the
+        index must be bound, as in %1$s[t in 2:4] ~ %1$s[t-1].",
+        lagged$var[1L]))
+    }
+    temp <- lav_data_panel(
+      data             = data,
+      panel            = panel,
+      flat_model       = flat_model,
+      ordered          = ordered,
+      aux              = aux,
+      group            = group,
+      cluster          = cluster,
+      sampling_weights = sampling_weights
+    )
+    data <- temp$data
+    ordered <- temp$ordered
+    aux <- temp$aux
+  }
 
   # ------------ ov.names 1b ----- handle 'old way' for composites -------
   if (!is.null(dotdotdot[["composites", exact = TRUE]]) &&
@@ -279,6 +333,7 @@ lavaan <- function(
   # the extra-observed-variable channel, lavData@aux), but they must NOT
   # enter the model-implied summary statistics
   dv_data_names <- character(0L)
+  dv_data_names_all <- character(0L)
   dv_rhs <- character(0L)
   tmp_con_flat <- attr(flat_model, "constraints")
   if (!is.null(tmp_con_flat) && length(tmp_con_flat) > 0L) {
@@ -304,6 +359,8 @@ lavaan <- function(
         in the data: %s.",
         lav_msg_view(dv_data_names[missing_idx], "none")))
     }
+    # all definition variables (for the case selection in lavData)
+    dv_data_names_all <- dv_data_names
     # variables that are already part of the model are available anyway
     dv_data_names <- setdiff(dv_data_names, unlist(ov_names))
   }
@@ -312,6 +369,7 @@ lavaan <- function(
   lavoptions <- lav_step02_options(
     slot_options      = slot_options,
     slot_data         = slot_data,
+    within_x_cond     = within_x_cond,
     flat_model       = flat_model,
     ordered          = ordered,
     ordered_orig     = ordered_orig,
@@ -321,6 +379,7 @@ lavaan <- function(
     sample_nobs      = sample_nobs,
     ov_names_l       = ov_names_l,
     sampling_weights = sampling_weights,
+    sampling_weights_cluster = sampling_weights_cluster,
     constraints      = constraints,
     group            = group,
     ov_names_x       = ov_names_x,
@@ -335,6 +394,18 @@ lavaan <- function(
     ov_names_x <- character(0L)
   }
   timing <- lav_add_timing(timing, "Options")
+
+  # ------------ external estimation backend ------------
+  # lavaan prepares the model (as with do.fit = FALSE); the backend
+  # estimates it, and its results are imported into the object at the end
+  backend_descriptor <- NULL
+  if (lavoptions$do.fit && !identical(lavoptions$backend, "lavaan")) {
+    backend_descriptor <- lav_backend_resolve(lavoptions$backend)
+    lavoptions$backend <- backend_descriptor$name # always a string
+    lavoptions$do.fit <- FALSE
+  } else if (is.function(lavoptions$backend)) {
+    lavoptions$backend <- lav_backend_resolve(lavoptions$backend)$name
+  }
 
   # ------------ auxiliary variables --------------
   # if the auxiliary variables were already added as saturated correlates
@@ -377,8 +448,10 @@ lavaan <- function(
     ov_names_x       = ov_names_x,
     ov_names_l       = ov_names_l,
     ov_names_aux     = ov_names_aux,
+    ov_names_dv      = dv_data_names_all,
     ordered          = ordered,
     sampling_weights = sampling_weights,
+    sampling_weights_cluster = sampling_weights_cluster,
     sample_cov       = sample_cov,
     sample_mean      = sample_mean,
     sample_th        = sample_th,
@@ -403,7 +476,8 @@ lavaan <- function(
     flat_model     = flat_model,
     lavoptions     = lavoptions,
     lavdata        = lavdata,
-    constraints    = constraints
+    constraints    = constraints,
+    meanstructure_explicit = isTRUE(dotdotdot$meanstructure)
   )
   lavoptions <- temp$lavoptions
   lavpartable <- temp$lavpartable
@@ -793,6 +867,20 @@ lavaan <- function(
   lavoptions$.rescale.vcov <- NULL
   lavoptions$.rescale.test <- NULL
 
+  # a requested (additional) Browne test that could not be computed was
+  # dropped with a warning by lav_model_test(); remove it from the options
+  # too, so that the internal refits below (baseline model, level-specific
+  # fit measures) do not request -- and warn about -- it again
+  browne_names <- c(
+    "browne.residual.nt", "browne.residual.nt.model",
+    "browne.residual.adf", "browne.residual.adf.model"
+  )
+  dropped_tests <- setdiff(intersect(lavoptions$test, browne_names),
+                           names(lavtest))
+  if (length(dropped_tests) > 0L) {
+    lavoptions$test <- setdiff(lavoptions$test, dropped_tests)
+  }
+
   # ----------- lavfit ----------
   lavfit <- lav_step14_fit(
     lavpartable = lavpartable,
@@ -837,6 +925,9 @@ lavaan <- function(
   if (!is.null(temp$lavboot)) {
     lavboot <- temp$lavboot
   }
+  # rotation information (per block, per efa set), stored in the @internal
+  # slot below (see lavInspect(fit, "rotation"))
+  lavrotation <- temp$lavrotation
 
   timing <- lav_add_timing(timing, "rotation")
 
@@ -864,6 +955,11 @@ lavaan <- function(
     lav_monte_carlo = lav_monte_carlo
   )
 
+  # ----------- rotation information (efa blocks only) ----------
+  if (!is.null(lavrotation)) {
+    out@internal$rotation <- lavrotation
+  }
+
   # ----------- fit.by.level (multilevel only) ----------
   # fit the partially saturated models (one per level), providing
   # level-specific fit measures; see fitMeasures(..., level = )
@@ -872,6 +968,18 @@ lavaan <- function(
     if (length(fbl) > 0L) {
       out@internal$fit.by.level <- fbl
     }
+  }
+
+  # external estimation backend: estimate, and import the results
+  if (!is.null(backend_descriptor)) {
+    out <- lav_backend_run(out, backend_descriptor,
+                           args = lavoptions$backend.args)
+    out@Options$do.fit <- TRUE # the object is fitted (needed by update(),
+                               # and by the bootstrap refits)
+    if (identical(lavoptions$se, "bootstrap")) {
+      out <- lav_backend_bootstrap(out, lavoptions = lavoptions)
+    }
+    out@timing <- lav_add_timing(out@timing, "backend")
   }
 
   # restore random seed
@@ -900,10 +1008,12 @@ cfa <- function(
   sample_nobs = NULL,
   group = NULL,
   cluster = NULL,
+  panel = NULL,
   constraints = "",
   wls_v = NULL,
   nacov = NULL,
   ov_order = "model",
+  sampling_weights_cluster = NULL,
   ...) {
   sc <- sys.call()
   sc[["model.type"]] <- quote("cfa")
@@ -927,10 +1037,12 @@ sem <- function(
     sample_nobs = NULL,
     group = NULL,
     cluster = NULL,
+    panel = NULL,
     constraints = "",
     wls_v = NULL,
     nacov = NULL,
     ov_order = "model",
+    sampling_weights_cluster = NULL,
     ...) {
   sc <- sys.call()
   sc[["model.type"]] <- quote("sem")
@@ -954,10 +1066,12 @@ growth <- function(
     sample_nobs = NULL,
     group = NULL,
     cluster = NULL,
+    panel = NULL,
     constraints = "",
     wls_v = NULL,
     nacov = NULL,
     ov_order = "model",
+    sampling_weights_cluster = NULL,
     ...) {
   sc <- sys.call()
   sc[["model.type"]] <- quote("growth")

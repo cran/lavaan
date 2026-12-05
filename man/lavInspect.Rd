@@ -352,8 +352,9 @@ Model features:
         variables were part of the model.}
     \item{\code{"fixed_x"}:}{Logical. \code{TRUE} if the exogenous x-covariates
         are treated as fixed.}
-    \item{\code{"parameterization"}:}{Character. Either \code{"delta"} or
-        \code{"theta"}.}
+    \item{\code{"parameterization"}:}{Character. Either \code{"delta"}
+        (the Delta parameterization) or \code{"theta"} (the Theta
+        parameterization); the stored value is in lower case.}
 }
 
 
@@ -479,6 +480,87 @@ Optimizer information:
         solution (unless the initial run did better).
         Alias: \code{"random_starts"}.}
     \item{\code{"npar"}:}{Integer. Number of free parameters (ignoring constraints).}
+}
+
+Rotation information (only if the model contains efa blocks and a rotation
+was applied; the output is a list with one element per block (group and/or
+level), or a single element if there is only one block and
+\code{drop_list_single_group = TRUE}):
+
+\describe{
+    \item{\code{"rotation"}:}{List. Per block, a list with one element per
+        efa block (named by the efa block label), containing all available
+        information about the rotation of that set of factors: the names of
+        the factors and indicators (\code{lv_names}, \code{ov_names}), the
+        rotation \code{method}, whether the rotation was \code{orthogonal},
+        the row weights, the \code{algorithm}, whether the algorithm
+        \code{converged}, the number of \code{iterations}, the value of the
+        rotation \code{criterion} at the solution, the rotation matrix
+        \code{rot} (rows: the unrotated factors; columns: the rotated
+        factors in their final order; the rotated loadings are
+        \code{A \%*\% rot} for an orthogonal rotation and
+        \code{A \%*\% solve(t(rot))} for an oblique rotation, with
+        \code{A} the unrotated loadings), the covariance matrix \code{phi}
+        of the rotated factors (a correlation matrix, except when
+        \code{mg_agreement = TRUE}, see \code{"rotation_matrix"} below),
+        the column permutation \code{order} applied
+        to the rotated solution (\code{order[k]} is the column of the
+        rotated solution placed in position \code{k}; see
+        \code{order_lv_by}), and the random starts (\code{starts}, see
+        \code{"rotation_starts"} below). For a multiple-group model with
+        \code{mg_agreement = TRUE}, \code{criterion}, \code{converged} and
+        \code{iterations} refer to the joint (agreement) rotation, while
+        \code{group_criterion}, \code{group_converged},
+        \code{group_iterations} and \code{starts} refer to the per-group
+        rotation that provided its starting point, and
+        \code{mg_agreement_scales} tells how the scale of each factor was
+        split over the groups (see \code{\link{esem}}); with the alignment
+        of the intercepts (\code{mg_agreement_intercepts}), \code{means}
+        holds the aligned factor means of the group;
+        \code{mg_agreement_reference_group} is the reference group, and
+        \code{scales_starts} (scales-only mode) the loss value and
+        convergence of every random start over the scales and means. For
+        a model with \code{alignment = "fixed"} or \code{"free"} (see
+        \code{\link{alignment}}), the \code{alignment} element holds the
+        aligned variances and means of the group, the loss value, the
+        reference group and the random starts. Alias:
+        \code{"rotation_info"}.}
+    \item{\code{"rotation_matrix"}:}{List. Per block, the rotation matrix
+        \eqn{H} for all latent variables of the block (the identity for
+        the latent variables outside the efa blocks): the rotated model
+        matrices are \code{lambda \%*\% solve(t(H))},
+        \code{t(H) \%*\% psi \%*\% H}, \code{t(H) \%*\% beta \%*\% solve(t(H))}
+        and \code{t(H) \%*\% alpha}, where \code{lambda}, \code{psi},
+        \code{beta} and \code{alpha} are the unrotated model matrices (see
+        \code{"est_unrotated"}). The column permutation and the sign
+        reflections are included in \eqn{H}; for a multiple-group model
+        with \code{mg_agreement = TRUE}, so is the rescaling of the rotated
+        factors to equal column sums of squares across groups (which is why
+        the factor variances are not one in that case).
+        Alias: \code{"rot"}.}
+    \item{\code{"lv_order"}:}{List. Per block, an integer vector with the
+        order of the latent variables after rotation: element \code{k} is
+        the index of the column of the rotated solution that was placed in
+        position \code{k} (see the \code{order_lv_by} option).
+        Alias: \code{"rotation_order"}.}
+    \item{\code{"rotation_criterion"}:}{List. Per block, a numeric vector
+        with the value of the rotation criterion at the solution, one per
+        efa block. Alias: \code{"rotation_value"}.}
+    \item{\code{"rotation_converged"}:}{List. Per block, a logical vector
+        indicating whether the rotation algorithm converged, one per efa
+        block.}
+    \item{\code{"rotation_starts"}:}{List. Per block and per efa block, the
+        results of the random starts of the rotation algorithm (see the
+        \code{rstarts} option): \code{value} is the vector with the value
+        of the rotation criterion at the end of each run (\code{Inf} for a
+        run that failed or ended in a degenerate solution),
+        \code{iterations} and \code{converged} the number of iterations and
+        the convergence flag of each run, and \code{rot} the list with the
+        corresponding rotation matrices (before the sign reflection and the
+        column reordering). The run with the smallest
+        value provided the solution. Comparing the values reveals whether
+        the criterion has several local minima. \code{NULL} if no random
+        starts were used. Alias: \code{"rotation_rstarts"}.}
 }
 
 Gradient, Hessian, observed, expected and first.order information matrices:
@@ -673,6 +755,14 @@ Miscellaneous:
         In the case of multiple groups: a list of character vectors.}
     \item{\code{"list"}:}{The parameter table. The same output as given
         by \code{parTable()}.}
+    \item{\code{"list_unmoderated"}:}{The parameter table of the
+        \sQuote{unmoderated} model, for models with data-defined
+        (\code{":~"}) parameters: the \code{":~"} definitions and their
+        component parameters are removed, and the moderated parameters are
+        ordinary free parameters again (see the \sQuote{Data-defined
+        (moderated) parameters} section in \code{\link{model.syntax}}). For
+        models without \code{":~"} definitions, the parameter table is
+        returned unchanged. Alias: \code{"partable_unmoderated"}.}
     \item{\code{"fit"}:}{The fit measures. Aliases: \code{"fitmeasures"},
         \code{"fit_measures"}, \code{"fit_indices"}. The same output as
         given by \code{fitMeasures()}.}
@@ -729,6 +819,24 @@ Miscellaneous:
         means) of step 1. \code{fitMeasures()}, \code{lavResiduals()} and
         \code{modindices()} operate on this object when they are called with
         the sam object itself. \code{"sam_struc"} is an alias.}
+    \item{\code{"sam_attenuation"}:}{For a model fitted with
+        \code{\link{sam}} using \code{sam_method = "local"}: the predicted
+        small-sample attenuation of the latent correlations induced by the
+        blockwise estimation of the measurement model (see the Details
+        section of \code{\link{sam}}). A list with the block terms
+        (\code{h}, one per latent variable; \code{NA} when the prediction
+        is not available for that factor), the sample size (\code{n}), the
+        estimated latent correlations (\code{cor}), the (stabilized)
+        curvature term of each pair (\code{c}), and the predicted
+        relative (\code{rel}) and absolute (\code{bias}) small-sample bias
+        of each correlation. When the plug-in correction was applied
+        (local option \code{bias_correction = "plugin"}), the list also
+        contains the correction factors (\code{factor}), the cap
+        (\code{kappa}), the shrinkage applied to keep the latent covariance
+        matrix positive definite (\code{shrink}, 1 = none) and the
+        corrected correlations (\code{cor_corrected}). In the case of
+        multiple groups: a list of such lists. \code{"sam_atten"} is an
+        alias.}
     \item{\code{"version"}:}{The lavaan version number that was used to
         construct the fitted lavaan object.}
 }

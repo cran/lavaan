@@ -49,6 +49,67 @@ moment covariance (\code{Gamma matrix: NT}, \code{ADF} or \code{TS}).
 
 Both continuous and ordered-categorical data are supported (for ordered data,
 the polychoric-based PIV estimator of Bollen & Maydeu-Olivares, 2007 is used).
+The observed variables can also be a mix of numeric and ordered variables: the
+sample statistics are then the thresholds, the means and variances of the
+numeric variables, and the polychoric and polyserial correlations and the
+covariances (the numeric variables keep their own metric), and the standard
+errors are based on the asymptotic covariance matrix of all these statistics.
+In the mixed setting, the intercept of a numeric marker indicator is fixed to
+zero and the mean of its factor is freely estimated (as for continuous data);
+the mean of a factor with an ordered marker indicator is fixed to zero. The
+thresholds, the intercepts of the numeric variables and the latent means are
+then solved jointly from the sample thresholds and means: if a latent mean is
+not zero, the thresholds of the ordered indicators of that factor are no
+longer equal to the sample thresholds.
+In a multiple-group analysis of ordered data, the thresholds can be
+constrained to be equal across groups (e.g.
+\code{group_equal = c("loadings", "thresholds")}). The scaling factors
+(\code{~*~}) and the intercepts of the ordered variables are then free in the
+second and later groups (delta parameterization). A free scaling factor is
+estimated first, from the thresholds only: it is the slope of the
+least-squares regression of the sample thresholds of the variable in that
+group on its sample thresholds in the group(s) where the scaling factor is
+fixed. This needs at least two thresholds (three response categories) of the
+variable that are equal across these groups; otherwise, an error is produced.
+The first stage then uses the sample statistics rescaled to the metric of the
+latent response variables of the model (where the loadings can be pooled
+across groups), and the thresholds, intercepts and latent means are again
+solved jointly. The standard errors of all the parameters take the sampling
+variability of the scaling factors into account. Equality constraints among
+the scaling factors and external instruments are not supported in combination
+with free scaling factors.
+The theta parameterization (\code{parameterization = "theta"}) is also
+supported. The residual variances of the latent response variables are then
+fixed (to one), and their total variances are no longer one: the scaling
+factor of a latent response is the square root of the ratio of its unique
+variance in the correlation metric and its residual variance in the model. The
+unique variances are estimated first, by a preliminary fit in the correlation
+metric that ignores all equality constraints (per-equation 2SLS, followed by
+ULS for the variances and covariances); if the residual variance of an
+ordered variable is free (in the second and later groups, if the thresholds
+are equal across groups), its scaling factor is based on the thresholds, as
+above. The sample statistics are then rescaled to the metric of the latent
+response variables of the model, the first stage (including the pooling
+of equal parameters) and the second stage are computed in that metric, and
+the thresholds, intercepts and latent means are solved jointly. Without
+equality constraints, the standardized solution and the test statistic are
+identical to those of the delta parameterization. The standard errors are
+based on a numerical Jacobian of the complete estimator (and the covariance
+matrix of the parameters has no zero blocks). External instruments are not
+supported in combination with the theta parameterization.
+
+The covariance matrix of the parameters is assembled block by block (the
+directed parameters, per equation for the \code{"lm.vcov"} flavours; the
+variances and covariances; the thresholds). The covariances between these
+blocks (and between the equations) are based on the delta method (the
+Jacobians of the blocks over the sample statistics, combined with the
+covariance matrix of the sample statistics), rescaled to the standard errors
+of the blocks. They are needed for the standard errors of functions that
+combine parameters of different blocks or equations: the standardized
+solution, defined parameters (\code{:=}), and Wald tests. (They remain zero
+for external instruments with continuous data, for the raw-data engine
+without a moment Jacobian, and if \code{iv_vcov_stage1 = "none"}.)
+
 Simple equality constraints (e.g. equal factor loadings) and general linear
 equality constraints (e.g. \code{a == 2*b}) are honored. Multiple groups are
 supported, with standard errors (for continuous, two-stage-missing and
@@ -164,6 +225,18 @@ The option names use snake_case. For backward compatibility, dot.case names
     default), the normal-theory weight matrix (gamma) used for the standard
     errors is based on the model-implied covariance matrix; if \code{FALSE},
     it is based on the unrestricted (H1) sample covariance matrix.}
+  \item{\code{iv_gamma}:}{Character. The covariance matrix of the sample
+    statistics (gamma) used for the standard errors with complete continuous
+    data. If \code{"nt"} (the default), the normal-theory version is used. If
+    \code{"adf"}, the distribution-free (ADF) version is used: the standard
+    errors of all the parameters are then delta-method standard errors
+    (\code{iv_vcov_stage1} is set to \code{"gamma"}), and the default test
+    statistic is \code{"browne.residual.adf"}. The ADF version is the default
+    if sampling weights are used, and it is implied by \code{se = "robust"}.
+    It requires the raw data and \code{iv_samplestats = TRUE}, and it is not
+    (yet) available in combination with external instruments. This argument
+    is ignored for categorical data (always ADF) and for two-stage missing
+    data.}
   \item{\code{iv_mean_structure}:}{Character. How the free mean-structure
     parameters (observed intercepts and latent means) are estimated. With
     \code{"wls"} (the default) they are obtained by a joint GLS solve that fits
@@ -173,7 +246,10 @@ The option names use snake_case. For backward compatibility, dot.case names
     (given the model-implied covariance matrix). With \code{"moments"} the
     intercepts are recomputed per equation and shared intercepts are pooled by
     a (simpler) nobs-weighted average. The two agree unless intercepts are
-    constrained across groups (scalar invariance).}
+    constrained across groups (scalar invariance). This argument is ignored
+    for categorical data, where the thresholds, intercepts and latent means
+    (if any) are solved jointly from the sample thresholds and the means of
+    the numeric variables.}
   \item{\code{iv_vcov_jack_numerical}, \code{iv_vcov_jaca_numerical},
     \code{iv_vcov_jacb_numerical}:}{Logical. If \code{TRUE}, the corresponding
     Jacobians used in the standard-error computation are obtained numerically
@@ -264,6 +340,24 @@ delete incomplete cases instead. Two-stage missing-data estimation is also
 available for multiple-group models.
 }
 
+\subsection{Robust standard errors and sampling weights}{
+
+For complete continuous data, the default standard errors and the default
+test statistic are based on normal theory. Setting \code{se = "robust"} (or
+\code{estimator_args = list(iv_gamma = "adf")}) replaces the normal-theory
+covariance matrix of the sample statistics by the distribution-free (ADF)
+version: the standard errors are then robust against non-normality, and the
+default test statistic is Browne's residual-based ADF statistic
+(\code{test = "browne.residual.adf"}).
+
+If sampling weights are used (the \code{sampling_weights} argument), the
+parameters are estimated from the weighted sample statistics, and the ADF
+version (which then reflects the sampling weights) is used by default; the
+normal-theory standard errors ignore the sampling weights and are too small.
+For categorical data, the standard errors and the test statistic are always
+based on the (weighted) ADF covariance matrix of the sample statistics.
+}
+
 \subsection{Multiple groups and measurement invariance}{
 
 Multiple-group models are supported, with point estimates and standard errors
@@ -303,10 +397,14 @@ Several \code{\link{lavInspect}} fields are specific to IV estimation:
     \code{lavInspect(fit, "hansen")} is an alias. When
     \code{iv_method = "LIML"} or \code{"FULLER"}, the 2SLS first-order
     conditions no longer hold and the classical Sargan form is replaced by
-    the (asymptotically equivalent under 2SLS) normal-theory residual
-    statistic \eqn{T_{2,NT}} of Maydeu-Olivares, Fisher, Bollen & Rosseel
-    (2026), reported in columns \code{t2nt.stat} and \code{t2nt.pval} with
-    the same degrees of freedom.}
+    the Anderson & Rubin (1949) likelihood-ratio statistic
+    \eqn{N \log(\hat\lambda)}, where \eqn{\hat\lambda} is the minimized
+    LIML variance ratio (the smallest eigenvalue of the LIML problem; Fuller
+    uses the same \eqn{\hat\lambda}). This is the maximum likelihood
+    chi-square statistic of the single-equation instrumental-variables
+    regression model (\code{y ~ x}, \code{x ~ z}, \code{y ~~ x}) fitted with
+    the normal likelihood. It is reported in columns \code{lr.stat} and
+    \code{lr.pval} with the same degrees of freedom.}
   \item{\code{lavInspect(fit, "eqs")}:}{the underlying per-equation
     information.}
 }
@@ -384,7 +482,8 @@ fit2 <- sem(model, data = PoliticalDemocracy,
 lavInspect(fit2, "sargan")
 
 ## LIML instead of 2SLS (less finite-sample bias with many instruments);
-## the per-equation overidentification test is then the T_2NT statistic
+## the per-equation overidentification test is then the Anderson-Rubin
+## likelihood-ratio statistic N log(lambda)
 fit.liml <- sem(model, data = PoliticalDemocracy,
                 estimator = list(estimator = "IV", iv_method = "LIML"))
 lavInspect(fit.liml, "sargan")

@@ -27,7 +27,7 @@
 # YR 10 Nov 2024: - detect sam object
 
 lavBootstrap <- function(object,                                   # nolint
-                            r = 1000L,
+                            R = 1000L,                             # nolint
                             type = "ordinary",
                             verbose = FALSE,
                             fun = "coef",
@@ -39,12 +39,37 @@ lavBootstrap <- function(object,                                   # nolint
                             cl = NULL,
                             iseed = NULL,
                             h0_rmsea = NULL,
+                            method = "refit",
+                            guard = TRUE,
+                            guard_tol = 0.25,
                             ...) {
   dotdotdot <- list(...)
+  # the number of bootstrap draws is 'R' (as in the bootstrap = list(R = )
+  # option, and in boot::boot()); the lower-case spelling 'r' is accepted
+  # too, but an explicit 'R' wins
+  if (!is.null(dotdotdot[["r"]])) {
+    if (missing(R)) {
+      R <- dotdotdot[["r"]]                                        # nolint
+    }
+    dotdotdot[["r"]] <- NULL
+  }
+  r <- R
   lav_adapt_func(environment(), dotdotdot, FALSE)
 
   # check object
   object <- lav_object_check_version(object)
+  if (!is.null(object@optim$backend)) {
+    # estimated by an external backend: every replicate is refitted
+    # through lavaan() with the stored options, hence by the backend
+    if (!tolower(type[1]) %in% c("nonparametric", "ordinary")) {
+      lav_msg_stop(gettext(
+        "only the ordinary (nonparametric) bootstrap is available for
+         models estimated by an external backend."))
+    }
+  } else {
+    lav_object_casewise_check(object, gettext("bootstrapping"),
+                              rv_too = FALSE)
+  }
 
   # checks
   type_1 <- tolower(type) # overwritten if nonparametric
@@ -82,6 +107,72 @@ lavBootstrap <- function(object,                                   # nolint
   if (object@Model@conditional.x) {
     lav_msg_stop(gettext(
       "this function is not (yet) available if conditional_x = TRUE"))
+  }
+
+  # approximate the bootstrap draws, without refitting the model?
+  boot_opt <- lav_options_bootstrap(list(
+    R = r, method = method, guard = guard, guard_tol = guard_tol
+  ))
+  method <- boot_opt$method
+  if (method != "refit") {
+    if (type_1 != "ordinary") {
+      lav_msg_stop(gettextf(
+        "The bootstrap method %1$s is only available for the ordinary
+         (nonparametric) bootstrap, not for type = %2$s.",
+        dQuote(method), dQuote(type_1)))
+    }
+    if (!(is.character(fun) && length(fun) == 1L && fun == "coef") &&
+        !identical(fun, coef) && !identical(fun, lavaan::coef)) {
+      lav_msg_stop(gettextf(
+        "The bootstrap method %s is only available (for now) for
+         fun = \"coef\".", dQuote(method)))
+    }
+    lavoptions_ij <- object@Options
+    lavoptions_ij["iseed"] <- list(iseed)
+    lavoptions_ij$bootstrap <- boot_opt$R
+    lavoptions_ij$bootstrap.args <-
+      boot_opt[c("method", "guard", "guard_tol")]
+    lavoptions_ij$parallel <- parallel
+    lavoptions_ij$ncpus <- ncpus
+    lavoptions_ij["cl"] <- list(cl)
+    if (lavoptions_ij$se == "bootstrap") {
+      lavoptions_ij$se <- "standard"
+    }
+    out <- lav_bootstrap_ij(
+      lavmodel = object@Model,
+      lavsamplestats = object@SampleStats,
+      lavdata = object@Data,
+      lavoptions = lavoptions_ij,
+      lavpartable = object@ParTable,
+      lavimplied = object@implied,
+      lavh1 = object@h1,
+      lavcache = object@Cache,
+      r = r,
+      method = method,
+      check_post = TRUE
+    )
+    # simple equality constraints: the draws are in the compact parameter
+    # space; expand them, so that the columns correspond to coef(object)
+    # (as for method = "refit")
+    if (object@Model@ceq.simple.only &&
+        ncol(out) == ncol(object@Model@ceq.simple.K)) {
+      out_attr <- attributes(out)
+      out <- out %*% t(object@Model@ceq.simple.K)
+      keep_idx <- which(!names(out_attr) %in% c("dim", "dimnames"))
+      attributes(out)[names(out_attr)[keep_idx]] <- out_attr[keep_idx]
+    }
+    colnames(out) <- names(coef(object))
+    nfailed <- length(attr(out, "error.idx"))
+    if (nfailed > 0L) {
+      lav_msg_warn(gettextf(
+        "%s bootstrap runs failed or did not converge.", nfailed))
+    }
+    notok <- length(attr(out, "nonadmissible"))
+    if (notok > 0L) {
+      lav_msg_warn(gettextf(
+        "%s bootstrap runs resulted in nonadmissible solutions.", notok))
+    }
+    return(out)
   }
 
   lavoptions <- list(
@@ -128,6 +219,7 @@ lav_bootstrap_internal <- function(object = NULL,
                                    # return.boot     = FALSE,
                                    h0_rmsea = NULL,
                                    efa_reference = NULL,
+                                   boot_idx_fixed = NULL,
                                    ...) {
   # warning: avoid use of 'options', 'sample' (both are used as functions
   # below...
@@ -184,6 +276,15 @@ lav_bootstrap_internal <- function(object = NULL,
     }
   }
 
+  # the bootstrap samples are given: a list (per group) of matrices with
+  # row indices (or cluster indices, for clustered data), one row per
+  # bootstrap sample; internal use only
+  if (!is.null(boot_idx_fixed)) {
+    stopifnot(type == "ordinary", is.list(boot_idx_fixed))
+    r <- nrow(boot_idx_fixed[[1]])
+    t_star <- t_star[seq_len(r), , drop = FALSE]
+  }
+
   # always shut off some options:
   current_verbose <- lav_verbose()
   if (missing(show_progress)) {
@@ -211,6 +312,13 @@ lav_bootstrap_internal <- function(object = NULL,
     if (lavoptions_1$estimator %in% c("IV", "JS", "JSA", "MGM")) {
       lavoptions_1$h1 <- TRUE
     }
+    # two-level least-squares estimation (continuous data): the sample
+    # 'statistics' are the estimates of the h1 model (see
+    # lav_samp_wls_2l()), so we need h1 as well
+    if (lavdata_1@nlevels > 1L && !isTRUE(lavoptions_1$.categorical) &&
+        lavoptions_1$estimator %in% c("WLS", "DWLS", "ULS")) {
+      lavoptions_1$h1 <- TRUE
+    }
   }
 
   # clustered/multilevel data?
@@ -234,9 +342,11 @@ lav_bootstrap_internal <- function(object = NULL,
         "the cluster bootstrap is currently only available for a single
          cluster (level-2) variable."))
     }
-    lav_msg_note(gettext(
-      "clustered/multilevel data detected: the bootstrap resamples whole
-       clusters (not individual observations)."))
+    if (is.null(boot_idx_fixed)) {
+      lav_msg_note(gettext(
+        "clustered/multilevel data detected: the bootstrap resamples whole
+         clusters (not individual observations)."))
+    }
   }
 
   # bollen.stine, yuan, or parametric: we need the Sigma.hat values
@@ -386,7 +496,12 @@ lav_bootstrap_internal <- function(object = NULL,
           cl_rows <- split(seq_along(cl_idx), cl_idx) # row indices / cluster
           nclus <- length(cl_rows)
           stopifnot(nclus > 1L)
-          cl_boot <- sample.int(nclus, replace = TRUE)
+          if (!is.null(boot_idx_fixed)) {
+            # the bootstrap samples are given (no random sampling)
+            cl_boot <- boot_idx_fixed[[g]][b, ]
+          } else {
+            cl_boot <- sample.int(nclus, replace = TRUE)
+          }
           boot_idx <- unlist(cl_rows[cl_boot], use.names = FALSE)
           # relabel: each resampled cluster instance gets a fresh id, so a
           # cluster drawn more than once is treated as several distinct
@@ -405,7 +520,12 @@ lav_bootstrap_internal <- function(object = NULL,
             pool <- seq_len(nrow(lavdata_1@X[[g]]))
           }
           stopifnot(length(pool) > 1L)
-          boot_idx <- pool[sample.int(length(pool), replace = TRUE)]
+          if (!is.null(boot_idx_fixed)) {
+            # the bootstrap samples are given (no random sampling)
+            boot_idx <- boot_idx_fixed[[g]][b, ]
+          } else {
+            boot_idx <- pool[sample.int(length(pool), replace = TRUE)]
+          }
         }
         boot_idx_1[[g]] <- boot_idx
         data_x[[g]] <- data_x[[g]][boot_idx, , drop = FALSE]
@@ -516,7 +636,8 @@ lav_bootstrap_internal <- function(object = NULL,
           # factors (sign + order) to the original solution (see #376)
           out <- try(lav_efa_bootstrap_align_coef(
             lavmodel = fit_boot@Model, lavpartable = fit_boot@ParTable,
-            ref_lambda = efa_reference$ref_lambda
+            ref_lambda = efa_reference$ref_lambda,
+            general_first = isTRUE(efa_reference$general_first)
           ), silent = TRUE)
           if (inherits(out, "try-error")) {
             if (show_progress) {
@@ -779,7 +900,7 @@ lav_bootstrap_indices <- function(r = 0L,
   stopifnot(!is.null(iseed))
 
   if (return_freq && !merge_groups) {
-    lav_msg_stop(gettext("return.freq only available if merge.groups = TRUE"))
+    lav_msg_stop(gettext("return_freq only available if merge_groups = TRUE"))
   }
 
   if (is.integer(nobs)) {
@@ -1028,6 +1149,108 @@ lav_bootstrap_acceleration <- function(boot_t, design) {
   })
 }
 
+# The acceleration constants for the BCa method can be obtained in two ways:
+#
+# - type = "design": by regressing the bootstrap realizations on the bootstrap
+#   frequencies (see lav_bootstrap_acceleration()); this needs more
+#   (successful) bootstrap runs than observations, and no sampling weights
+# - type = "ij": from the (analytic) infinitesimal jackknife influence values
+#   of the free parameters (the casewise scores, premultiplied by the inverse
+#   of the observed information); this works for any number of bootstrap
+#   runs, but it is only available if the casewise scores are available (see
+#   lav_bootstrap_ij_check()); for clustered data (cluster bootstrap), the
+#   influence values of the clusters are used
+#
+# The "ij" type is used if the bootstrap draws themselves were obtained by
+# the infinitesimal jackknife (bootstrap method "ij" or "hoij2"), or if the
+# prerequisites for the "design" type are not met.
+lav_bootstrap_bca_setup <- function(object, error_idx = integer(0L)) {
+  clustered <- length(object@Data@cluster) > 0L
+  r <- object@Options$bootstrap
+  design_ok <- (r - length(error_idx)) >= object@SampleStats@ntotal &&
+    is.null(object@Data@weights[[1]]) && !clustered
+  ij_ok <- !inherits(try(lav_bootstrap_ij_check(
+    lavmodel = object@Model, lavdata = object@Data,
+    lavoptions = object@Options, method = "ij"
+  ), silent = TRUE), "try-error")
+  use_ij <- ij_ok &&
+    (lav_bootstrap_method(object@Options) != "refit" || !design_ok)
+
+  if (!use_ij) {
+    # (this stops with an informative message if the prerequisites for
+    # the design matrix are not met)
+    design <- lav_bootstrap_bca_design(object, error_idx)
+    return(list(type = "design", design = design))
+  }
+
+  infl <- lav_bootstrap_ij_influence(
+    lavmodel = object@Model, lavsamplestats = object@SampleStats,
+    lavdata = object@Data, lavoptions = object@Options,
+    lavimplied = object@implied, lavh1 = object@h1, lavcache = object@Cache
+  )
+  # cluster bootstrap: the influence values of the clusters
+  if (clustered) {
+    for (g in seq_along(infl)) {
+      infl[[g]] <- rowsum.default(infl[[g]],
+        group = object@Data@Lp[[g]]$cluster.idx[[2L]], reorder = FALSE)
+    }
+  }
+  list(type = "ij", design = NULL, infl = infl)
+}
+
+# the acceleration constants for the columns of 'boot_t' (the bootstrap
+# realizations of some functions of the free parameters); 'boot_coef' are
+# the corresponding bootstrap realizations of the free parameters themselves
+lav_bootstrap_bca_acc <- function(bca, boot_t, boot_coef) {
+  boot_t <- as.matrix(boot_t)
+  if (bca$type == "design") {
+    stopifnot(nrow(bca$design) == nrow(boot_t))
+    return(lav_bootstrap_acceleration(boot_t, bca$design))
+  }
+
+  # the influence values of a function phi(theta) of the free parameters
+  # are the influence values of theta, times the gradient of phi; the
+  # gradient is estimated by regressing the bootstrap realizations of phi
+  # on those of theta
+  boot_coef <- as.matrix(boot_coef)
+  stopifnot(nrow(boot_coef) == nrow(boot_t))
+  x_ok <- stats::complete.cases(boot_coef) &
+    apply(boot_coef, 1L, function(x) all(is.finite(x)))
+  acc <- numeric(ncol(boot_t))
+  same <- identical(dim(boot_t), dim(boot_coef)) &&
+    isTRUE(all.equal(unclass(boot_t), unclass(boot_coef),
+                     check.attributes = FALSE))
+  for (j in seq_len(ncol(boot_t))) {
+    if (same) {
+      grad <- numeric(ncol(boot_coef))
+      grad[j] <- 1
+    } else {
+      ok <- x_ok & is.finite(boot_t[, j])
+      if (sum(ok) <= ncol(boot_coef) + 1L) {
+        next
+      }
+      grad <- stats::lm.fit(
+        x = cbind(1, boot_coef[ok, , drop = FALSE]), y = boot_t[ok, j]
+      )$coefficients[-1L]
+      grad[!is.finite(grad)] <- 0
+    }
+    # influence values, centered per group
+    num <- 0
+    den <- 0
+    for (g in seq_along(bca$infl)) {
+      tmp_l <- drop(bca$infl[[g]] %*% grad)
+      tmp_l <- tmp_l - mean(tmp_l)
+      num <- num + sum(tmp_l^3)
+      den <- den + sum(tmp_l^2)
+    }
+    if (den > 0) {
+      acc[j] <- num / (6 * den^1.5)
+    }
+  }
+
+  acc
+}
+
 # Build the design matrix used to compute empirical influence values for the
 # BCa method: an intercept column followed by the bootstrap frequency matrix,
 # with one reference case per group removed (to avoid collinearity, since the
@@ -1051,11 +1274,8 @@ lav_bootstrap_bca_design <- function(object, error_idx = integer(0L)) {
        data (cluster bootstrap)."))
   }
 
-  # number of bootstrap runs requested (the 'bootstrap' option is a list)
+  # number of bootstrap runs requested
   r <- lavoptions$bootstrap
-  if (is.list(r)) {
-    r <- r$R
-  }
 
   # we need enough (successful) bootstrap runs
   n_ok <- r - length(error_idx)

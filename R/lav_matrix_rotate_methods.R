@@ -431,8 +431,16 @@ lav_mat_rotate_tandem2 <- function(mm_lambda, ..., grad = FALSE) {
 # may be viewed as partially specified target rotation with
 # dynamically chosen weights
 #
-lav_mat_rotate_simplimax <- function(mm_lambda = NULL, k = nrow(mm_lambda),
-                                        ..., grad = FALSE) {
+# simplimax_k = 0 (the default) means k = p * (m - 1), the number of zero
+# loadings under perfect simple structure (following GPArotation >= 2026.8;
+# the old default was k = p); rotation.args = list(simplimax_k = ) sets k
+lav_mat_rotate_simplimax <- function(mm_lambda = NULL, simplimax_k = 0L,
+                                     ..., grad = FALSE) {
+  k <- as.integer(simplimax_k)
+  if (length(k) == 0L || is.na(k) || k < 1L) {
+    k <- nrow(mm_lambda) * (ncol(mm_lambda) - 1L)
+  }
+  k <- max(1L, min(k, length(mm_lambda)))
   l2 <- mm_lambda * mm_lambda
 
   # 'k' smallest element of L2
@@ -561,54 +569,276 @@ lav_mat_rotate_bigeomin <- function(mm_lambda, geomin_epsilon = 0.01, ...,
 }
 
 # multiple group rotation + agreement
+#
+# group_weights (optional, one per group, e.g. proportional to the sample
+# sizes): the per-group criteria are weighted, and each pair in the
+# agreement term by the product of its two weights (all weights 1: the
+# unweighted criterion)
+#
+# grad = TRUE adds the attribute "grad": the list of gradients of the
+# objective with respect to each (unscaled) loading matrix. With scale =
+# TRUE the chain rule runs through the column rescaling: with
+# lambda_tilde_g = lambda_g D_g, D_g = diag(sqrt(ss_ave / ss_g)), and
+# gt_g the gradient with respect to lambda_tilde_g,
+#   d/d lambda_g[k, j] = s_gj gt_g[k, j]
+#                        + lambda_g[k, j] (sum_h c_hj / (G ss_ave_j)
+#                                          - c_gj / ss_gj)
+# with c_hj = sum_i gt_h[i, j] lambda_tilde_h[i, j]
+# the common column sum of squares of the equal-scale rescaling: the
+# group average, the geometric mean or the first group's
+lav_mat_rotate_mg_ss_ref <- function(ss_list, identification = "mean",
+                                     reference_group = 1L) {
+  switch(identification,
+    mean = Reduce("+", ss_list) / length(ss_list),
+    product = exp(Reduce("+", lapply(ss_list, log)) / length(ss_list)),
+    reference = ss_list[[reference_group]]
+  )
+}
+
 lav_mat_rotate_mg_agreement <- function(lambda_list, method_fname = "geomin",
                                    method_args = list(),
                                    mg_agreement_method = "procrustes",
-                                   w = 0.5, scale = TRUE) {
+                                   mg_agreement_epsilon = 0.01,
+                                   w = 0.5, scale = TRUE,
+                                   identification = "mean",
+                                   group_weights = NULL,
+                                   nu_list = NULL, mean_list = NULL,
+                                   nu_row_idx = NULL,
+                                   grad = FALSE) {
   ngroups <- length(lambda_list)
+  lambda_orig <- lambda_list
+  if (is.null(group_weights)) {
+    group_weights <- rep(1, ngroups)
+  }
+  # intercept alignment: nu_list are the (unrotated) intercepts of the
+  # indicators, mean_list the factor means; the aligned intercepts are
+  # nu_g - lambda_g mean_g (lambda_g the scaled loadings), and the
+  # agreement term is applied to them as well. nu_row_idx maps every entry
+  # of nu_list to a row of lambda (several entries per row for the
+  # thresholds of an ordered indicator; the default is one per row)
+  align_means <- !is.null(nu_list) && !is.null(mean_list)
+  if (align_means && is.null(nu_row_idx)) {
+    nu_row_idx <- seq_len(nrow(lambda_list[[1L]]))
+  }
 
-  # 0. rescale, so all columns have the same (average) sum-of-squares
+  # 0. rescale, so all columns have the same sum-of-squares: the group
+  #    average (identification = "mean"), the geometric mean ("product")
+  #    or the first group's ("reference")
   if (scale) {
     ss_list <- lapply(lambda_list, function(x) colSums(x * x))
-    ss_ave <- Reduce("+", ss_list) / length(ss_list)
+    ss_ave <- lav_mat_rotate_mg_ss_ref(ss_list, identification)
+    s_list <- lapply(ss_list, function(x) sqrt(ss_ave / x))
     for (g in seq_len(ngroups)) {
-      lambda_list[[g]] <- t(t(lambda_list[[g]]) /
-        sqrt(ss_list[[g]]) * sqrt(ss_ave))
+      lambda_list[[g]] <- t(t(lambda_list[[g]]) * s_list[[g]])
     }
   }
 
   # 1. simple structure crit for each group
   q_group <- numeric(ngroups)
+  gq_list <- vector("list", ngroups)
   for (g in seq_len(ngroups)) {
-    q_group[g] <- do.call(method_fname, c(
+    q_g <- do.call(method_fname, c(
       list(mm_lambda = lambda_list[[g]]),
-      method_args, list(grad = FALSE)
+      method_args, list(grad = grad)
     ))
+    if (grad) {
+      gq_list[[g]] <- attr(q_g, "grad")
+    }
+    q_group[g] <- as.numeric(q_g)
   }
-  # FIXME: should we 'weight' the groups, based on sample size?
-  q_mg <- sum(q_group)
+  q_mg <- sum(group_weights * q_group)
 
-  # 2. agreement (generalized procrustes) across all groups
+  # 2. agreement (generalized procrustes) across all groups:
+  #    sum_{g < h} omega_g omega_h ||lambda_g - lambda_h||^2
+  #      = (sum_g omega_g) (sum_g omega_g ||lambda_g||^2)
+  #        - ||sum_g omega_g lambda_g||^2
   if (mg_agreement_method == "procrustes") {
+    w_sum <- sum(group_weights)
+    lambda_wsum <- group_weights[1L] * lambda_list[[1L]]
+    ss_wsum <- group_weights[1L] * sum(lambda_list[[1L]]^2)
+    for (g in seq_len(ngroups)[-1L]) {
+      lambda_wsum <- lambda_wsum + group_weights[g] * lambda_list[[g]]
+      ss_wsum <- ss_wsum + group_weights[g] * sum(lambda_list[[g]]^2)
+    }
+    a_mg <- w_sum * ss_wsum - sum(lambda_wsum^2)
+  } else if (mg_agreement_method %in% c("loading.alignment",
+                                        "relative.alignment")) {
+    # the component loss of the alignment method:
+    #   sum_{g < h} omega_g omega_h sum_ij f(d_ij),
+    #   f(x) = (x^2 + epsilon)^(1/4)
+    # with d the difference between the two loadings ("loading.alignment")
+    # or between the transformed loadings t(lambda) = log(lambda^2 +
+    # epsilon) / 2 ("relative.alignment": the log ratio of the two loadings
+    # when both are well above sqrt(epsilon), damped to zero for near-zero
+    # loadings; the loss is then invariant to the scale of the indicators)
+    # small differences are penalized more than proportionally, large ones
+    # less: the solution has many (near) invariant loadings and a few
+    # large differences
+    relative <- mg_agreement_method == "relative.alignment"
+    if (relative) {
+      t_list <- lapply(lambda_list, function(x) {
+        0.5 * log(x * x + mg_agreement_epsilon)
+      })
+      if (grad) {
+        # dt / dlambda = lambda / (lambda^2 + epsilon)
+        dt_list <- lapply(lambda_list, function(x) {
+          x / (x * x + mg_agreement_epsilon)
+        })
+      }
+    } else {
+      t_list <- lambda_list
+    }
     a_mg <- 0
-    pairs <- utils::combn(seq_len(ngroups), 2L)
-    for (p in seq_len(ncol(pairs))) {
-      g1 <- pairs[1L, p]
-      g2 <- pairs[2L, p]
-      diff <- (lambda_list[[g1]] - lambda_list[[g2]])
-      diff2 <- diff * diff
-      # FIXME: should we 'weight' the groups, based on sample size?
-      a_mg <- a_mg + sum(diff2)
+    if (grad) {
+      agr_list <- lapply(lambda_list, function(x) x * 0)
+    }
+    for (g in seq_len(ngroups - 1L)) {
+      for (h in (g + 1L):ngroups) {
+        d <- t_list[[g]] - t_list[[h]]
+        d2e <- d * d + mg_agreement_epsilon
+        omega <- group_weights[g] * group_weights[h]
+        a_mg <- a_mg + omega * sum(sqrt(sqrt(d2e)))
+        if (grad) {
+          # f'(x) = x / (2 (x^2 + epsilon)^(3/4))
+          fd <- omega * d / (2 * d2e^0.75)
+          if (relative) {
+            agr_list[[g]] <- agr_list[[g]] + fd * dt_list[[g]]
+            agr_list[[h]] <- agr_list[[h]] - fd * dt_list[[h]]
+          } else {
+            agr_list[[g]] <- agr_list[[g]] + fd
+            agr_list[[h]] <- agr_list[[h]] - fd
+          }
+        }
+      }
     }
   } else {
-    lav_msg_stop(gettext(
-      "only mg.agreement.method procrustes is supported for now"))
+    lav_msg_stop(gettextf(
+      "unknown mg_agreement_method: %s", dQuote(mg_agreement_method)))
   }
 
-  out <- (w * a_mg) + ((1 - w) * q_mg)
+  # 2b. agreement of the aligned intercepts (same loss, same weights);
+  #     with "relative.alignment" the difference between two intercepts
+  #     is divided by the scale of the indicator: the average over the two
+  #     groups of the (damped) norm of its row of loadings
+  a_nu <- 0
+  if (align_means) {
+    nu_list <- lapply(seq_len(ngroups), function(g) {
+      as.numeric(nu_list[[g]] -
+        lambda_list[[g]][nu_row_idx, , drop = FALSE] %*% mean_list[[g]])
+    })
+    relative <- mg_agreement_method == "relative.alignment"
+    if (relative) {
+      r_list <- lapply(lambda_list, function(x) {
+        sqrt(rowSums(x * x) + mg_agreement_epsilon)
+      })
+    }
+    if (grad) {
+      gn_list <- lapply(nu_list, function(x) x * 0)
+    }
+    for (g in seq_len(ngroups - 1L)) {
+      for (h in (g + 1L):ngroups) {
+        d <- nu_list[[g]] - nu_list[[h]]
+        omega <- group_weights[g] * group_weights[h]
+        if (mg_agreement_method == "procrustes") {
+          a_nu <- a_nu + omega * sum(d * d)
+          if (grad) {
+            fd <- 2 * omega * d
+          }
+        } else {
+          if (relative) {
+            s_gh <- ((r_list[[g]] + r_list[[h]]) / 2)[nu_row_idx]
+            d <- d / s_gh
+          }
+          d2e <- d * d + mg_agreement_epsilon
+          a_nu <- a_nu + omega * sum(sqrt(sqrt(d2e)))
+          if (grad) {
+            fd <- omega * d / (2 * d2e^0.75)
+            if (relative) {
+              # through the row scales: d/d s_i = - f'(d) d / s_i (summed
+              # over the entries that share a row), and
+              # d s_i / d lambda_g[i, ] = lambda_g[i, ] / (2 r_g[i])
+              ds <- rowsum(-fd * d / s_gh, group = nu_row_idx,
+                           reorder = TRUE)
+              row_set <- as.integer(rownames(ds))
+              for (k in c(g, h)) {
+                agr_list[[k]][row_set, ] <-
+                  agr_list[[k]][row_set, , drop = FALSE] +
+                  lambda_list[[k]][row_set, , drop = FALSE] *
+                  (as.numeric(ds) / (2 * r_list[[k]][row_set]))
+              }
+              fd <- fd / s_gh
+            }
+          }
+        }
+        if (grad) {
+          gn_list[[g]] <- gn_list[[g]] + fd
+          gn_list[[h]] <- gn_list[[h]] - fd
+        }
+      }
+    }
+  }
+
+  out <- (w * (a_mg + a_nu)) + ((1 - w) * q_mg)
 
   attr(out, "Q.mg") <- q_mg
-  attr(out, "A.mg") <- a_mg
+  attr(out, "A.mg") <- a_mg + a_nu
+  attr(out, "A.nu") <- a_nu
+
+  if (grad) {
+    if (any(vapply(gq_list, is.null, logical(1L)))) {
+      # criterion without a gradient
+      attr(out, "grad") <- NULL
+      return(out)
+    }
+    # gradient with respect to the (scaled) loading matrices
+    gt_list <- vector("list", ngroups)
+    for (g in seq_len(ngroups)) {
+      if (mg_agreement_method == "procrustes") {
+        # d a_mg / d lambda_g = 2 omega_g sum_{h != g} omega_h (lambda_g -
+        # lambda_h)
+        agr <- 2 * group_weights[g] *
+          (w_sum * lambda_list[[g]] - lambda_wsum)
+      } else {
+        agr <- agr_list[[g]]
+      }
+      if (align_means) {
+        # d a_nu / d lambda_g = - gn_g mean_g' (summed over the entries
+        # that share a row of lambda)
+        gn_rows <- rowsum(tcrossprod(gn_list[[g]], mean_list[[g]]),
+                          group = nu_row_idx, reorder = TRUE)
+        row_set <- as.integer(rownames(gn_rows))
+        agr[row_set, ] <- agr[row_set, , drop = FALSE] - gn_rows
+      }
+      gt_list[[g]] <- (1 - w) * group_weights[g] * gq_list[[g]] + w * agr
+    }
+    if (scale) {
+      # chain rule through the column rescaling
+      c_mat <- vapply(seq_len(ngroups), function(h) {
+        colSums(gt_list[[h]] * lambda_list[[h]])
+      }, numeric(ncol(lambda_list[[1L]])))
+      c_mat <- matrix(c_mat, ncol = ngroups)
+      c_sum <- rowSums(c_mat)
+      for (g in seq_len(ngroups)) {
+        # d log(ss_ref) / d lambda_g = 2 lambda_g * fac_g
+        fac_g <- switch(identification,
+          mean = 1 / (ngroups * ss_ave),
+          product = 1 / (ngroups * ss_list[[g]]),
+          reference = if (g == 1L) 1 / ss_list[[1L]] else 0
+        )
+        gt_list[[g]] <- t(t(gt_list[[g]]) * s_list[[g]]) +
+          t(t(lambda_orig[[g]]) *
+            (c_sum * fac_g - c_mat[, g] / ss_list[[g]]))
+      }
+    }
+    attr(out, "grad") <- gt_list
+    if (align_means) {
+      # gradient with respect to the factor means: - w lambda_g' gn_g
+      attr(out, "grad_mean") <- lapply(seq_len(ngroups), function(g) {
+        -1 * w * as.numeric(crossprod(
+          lambda_list[[g]][nu_row_idx, , drop = FALSE], gn_list[[g]]))
+      })
+    }
+  }
 
   out
 }

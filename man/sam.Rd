@@ -6,14 +6,14 @@
 Fit a Structural Equation Model (SEM) using the Structural After Measurement
 (SAM) approach.}
 \usage{
-sam(model = NULL, data = NULL, aux = NULL, cmd = "sem", se = "twostep",
+sam(model = NULL, data = NULL, aux = NULL, cmd = "sem", se = "default",
     mm_list = NULL, mm_args = list(bounds = "wide.zerovar"), 
     struc_args = list(estimator = "ML"), 
     sam_method = "local", ..., 
     local_options = list(m_method = "ML", lambda_correction = TRUE,
                          lambda1_floor = "debias", lambda2_floor = "debias",
                          alpha_correction = 0L, twolevel_method = "h1",
-                         gamma_eta = "casewise"),
+                         gamma_eta = "casewise", bias_correction = "none"),
     global_options = list(), 
     bootstrap = list(R = 1000L, type = "ordinary", show_progress = FALSE),
     output = "lavaan",
@@ -35,9 +35,25 @@ sam(model = NULL, data = NULL, aux = NULL, cmd = "sem", se = "twostep",
     choices are \code{"sem"}, \code{"cfa"} or \code{"lavaan"}, determining how
     we deal with default options.}
 \item{se}{Character. The type of standard errors that are used in the
-    final (structural) model. If \code{"twostep"} (the default), the
+    final (structural) model. If \code{"default"}, the standard errors
+    of the local approach (\code{se = "local"}) are used whenever they are
+    available: the structural model is fitted to the latent moments, and a
+    sandwich-type estimator is used with the covariance matrix of these
+    latent moments (which reflects the estimation uncertainty of the
+    first (measurement) stage) in the meat; they do not rely on normality,
+    and they remain valid if the measurement model is misspecified.
+    If they are not available, a fall back is used:
+    \code{se = "local.nt"} (the normal-theory variant of
+    \code{se = "local"}) if only summary statistics are provided (and no
+    \code{NACOV=} argument), and \code{se = "twostep"} if
+    \code{sam_method = "global"}, or in a setting where the covariance
+    matrix of the latent moments is not available (yet) (eg two-level models
+    with multiple groups, missing or categorical data). (In earlier versions,
+    the default was \code{se = "twostep"}.)
+    If \code{"twostep"}, the
     standard errors take the estimation uncertainty of the first (measurement)
-    stage into account. If \code{"standard"}, this uncertainty is ignored,
+    stage into account by means of the classic two-step correction, which
+    is based on the information matrix of the joint model. If \code{"standard"}, this uncertainty is ignored,
     and we treat the measurement information as known. If \code{"none"},
     no standard errors are computed. The experimental
     \code{"twostep.huber.white"} variant computes the two-step correction
@@ -51,7 +67,13 @@ sam(model = NULL, data = NULL, aux = NULL, cmd = "sem", se = "twostep",
     \code{se = "twostep"} is automatically replaced by
     \code{se = "twostep.robust"}, and the standard errors (also for
     \code{se = "local"} and \code{se = "bootstrap"}, which resamples whole
-    clusters) account for the clustering. For two-level models,
+    clusters) account for the clustering. If
+    \code{sam_method = "fsr"} (naive factor score regression),
+    \code{se = "twostep"} is also replaced by \code{se = "twostep.robust"}
+    (if the raw data are available): the classic two-step correction is
+    based on the information matrix of the joint model, which does not
+    describe the (attenuated) naive estimator, and the resulting standard
+    errors are too large. For two-level models,
     \code{se = "local"} is available for the single-group continuous
     complete-data setting; it uses the cluster-sandwich covariance of the
     saturated (h1) estimates, and also enables the corrected structural
@@ -65,18 +87,39 @@ sam(model = NULL, data = NULL, aux = NULL, cmd = "sem", se = "twostep",
      Each element of the list should
      be either a single name of a latent variable, or a vector of latent
      variable names.  If omitted, a separate measurement
-     block is used for each latent variable.}
+     block is used for each latent variable. Composites (defined by the
+     \code{<~} operator) are joined in a single measurement block: a
+     measurement block with a single composite is not identified (the
+     weights are only identified by the covariances between the indicators
+     of the composite and the other variables in the block). If the model
+     contains a single composite, use \code{mm_list} to join the
+     composite and (at least) one latent variable in the same measurement
+     block. In the structural part, a composite is an observed variable
+     (a weighted sum of its indicators, without measurement error).
+     Composites are not available (yet) for \code{sam_method = "cfsr"},
+     in combination with latent interaction terms, or if a noniterative
+     estimator is used for their measurement block.}
 \item{mm_args}{List. Optional arguments for the fitting
     function(s) of the measurement block(s) only. See \code{\link{lavOptions}}
-    for a complete list. The measurement blocks may also be estimated by the
-    noniterative MGM estimator (\code{mm.args = list(estimator = "MGM")};
+    for a complete list. The measurement blocks may also be estimated by a
+    noniterative estimator (\code{"IV"}, \code{"JS"}, \code{"JSA"} or
+    \code{"MGM"}; eg \code{mm_args = list(estimator = "MGM")}; MGM:
     continuous, single-level data only): the two-step corrected standard
     errors (for both \code{sam_method = "local"} and \code{"global"}) then
-    use the robust (Yuan-Chan) correction with the MGM influence matrix,
-    and \code{se = "twostep"} is silently upgraded to
-    \code{"twostep.robust"}; \code{se = "local"} is available as well.}
+    use the robust (Yuan-Chan) correction with the influence matrix of the
+    estimator (the jacobian of the estimates with respect to the sample
+    moments), and \code{se = "twostep"} is silently upgraded to
+    \code{"twostep.robust"}; \code{se = "local"} is available as well.
+    If a noniterative estimator is given as a common option
+    (eg \code{estimator = "IV"}), it is used for the measurement blocks
+    only (as if it was given in \code{mm_args}).}
 \item{struc_args}{List. Optional arguments for the fitting function of the
     structural part only. See \code{\link{lavOptions}} for a complete list.
+    The values are processed as in \code{\link{lavaan}} (aliases such as
+    \code{scaled_test = "rls"} are accepted), and take precedence over the
+    common options given as top-level arguments: in particular, a
+    \code{test} (or \code{scaled_test}) given here replaces the one given as
+    a top-level argument for the structural test (see below).
     Note that when \code{se = "local"}, the bread of the local sandwich
     standard errors is (since 0.7-2) by default the observed information
     matrix of the structural model, while all other ingredients (and the
@@ -119,7 +162,7 @@ sam(model = NULL, data = NULL, aux = NULL, cmd = "sem", se = "twostep",
      only when the smallest generalized eigenvalue of the pencil is
      within (twice) its own sampling noise of the boundary is the
      truncation margin replaced by a bootstrap debiased estimate of the
-     population margin. \code{"default"} requests the historical
+     population margin. \code{"classic"} requests the historical
      (vanishing-with-N) rules: margin 1/(N-1) for the first order, and
      P2/(N-1) for the second order, where P2 is the number of latent
      variables plus the number of product terms; in weakly-identified
@@ -128,36 +171,50 @@ sam(model = NULL, data = NULL, aux = NULL, cmd = "sem", se = "twostep",
      A single nonnegative number fixes the margin at that value. The
      gated rules require raw, complete, single-level continuous data (no
      \code{conditional_x}); in all other settings they automatically
-     fall back to \code{"default"}. (Before September 2026,
+     fall back to \code{"classic"}. (Before September 2026,
      \code{lambda2_floor} was briefly called \code{lambda.floor} -- with
-     \code{"default"} as its default -- and the old name is still
-     accepted with a warning.) The standard errors of the
+     the classic rule as its default -- and the old name is still
+     accepted with a warning. Before version 0.7-4, the value
+     \code{"classic"} was called \code{"default"}; the old value is
+     still accepted.) The standard errors of the
      local family (and the corrected structural test statistic) account
      for the sampling variability of a binding truncation -- both the
      first-order one and, for models with latent product terms, the
      second-order one; when no truncation binds, they are unaffected.
      Note that when the debiased truncation engages, large product-term
-     coefficients are somewhat shrunken, and their confidence intervals
-     can be slightly anti-conservative. When a truncation engaged,
-     \code{summary()} prints a note with the truncated multiplier(s)
-     and (where available) two diagnostics for the regression
-     coefficients, also expressed in standard error units: a
+     coefficients are somewhat shrunken (toward zero), and their
+     confidence intervals can be anti-conservative: in a demanding
+     simulation setting (four correlated latent predictors, reliabilities
+     of 0.4, fourteen structural terms), the coverage of the 95\%
+     intervals of the strongly shrunken product terms was about 90\%,
+     while the linear terms and the product terms with a true value of
+     zero were covered at the nominal level. The intervals are not
+     adjusted for this bias: the per-sample (delta-method) estimate of the
+     shrinkage bias is too noisy (its sampling variability exceeds the
+     standard error of the coefficient) to center the intervals, and
+     widening the intervals by this estimate would make the intervals of
+     all the other coefficients very conservative. When a truncation engaged,
+     \code{summary()} prints a note with the truncated multiplier(s).
+     Two diagnostics for the regression coefficients are computed (where
+     available), also expressed in standard error units: a
      delta-method approximation of the maximal shrinkage bias, and the
-     maximal (exact) shift away from the estimates that the historical
+     maximal (exact) shift away from the estimates that the classic
      rule would have produced; the per-coefficient values are
      stored in the fitted object
      (\code{object@internal$sam_trunc$bias} and \code{$move}). As long
      as neither of them exceeds half a standard error, the
      truncation is of little practical consequence, and the note is
-     merely informative. This is the typical situation when the
+     a single (merely informative) line. This is the typical situation when the
      truncation engages because a latent outcome is (almost) perfectly
      predicted (a residual variance close to zero, or equivalently a
      very high correlation between a latent predictor and its outcome),
      as opposed to (almost) collinear latent predictors, where the
-     truncation can change the estimates substantially. (To reproduce
+     truncation can change the estimates substantially. Only in the
+     latter case, the note also warns that the structural estimates may
+     be biased, and it shows the maximal approximate shrinkage bias. (To reproduce
      the results of older versions of lavaan, use
-     \code{lambda1_floor = "default"} and
-     \code{lambda2_floor = "default"}.)
+     \code{lambda1_floor = "classic"} and
+     \code{lambda2_floor = "classic"}.)
      The option \code{gamma_eta} is only relevant if the model contains
      latent quadratic/interaction terms. It determines how the sampling
      variability of the step 1 (measurement) estimates enters the
@@ -184,7 +241,36 @@ sam(model = NULL, data = NULL, aux = NULL, cmd = "sem", se = "twostep",
      and the bias-correction is the same as with local SAM. When equal to N-1,
      the bias-correction is eliminated, and the results are the same as
      naive FSR. Typical values are 0, P+1 (where P is the number of
-     predictors in the structural model), P+5, and (N-1)/2.}
+     predictors in the structural model), P+5, and (N-1)/2.
+     The option \code{bias_correction} is either \code{"none"} (the
+     default) or \code{"plugin"}. If \code{"plugin"}, the latent
+     correlations are corrected for the small-sample attenuation of the
+     blockwise step 1 (see the Details section): each latent covariance
+     is multiplied by \eqn{1 + \min(c, \kappa (N-1))/(N-1)}, where
+     \eqn{c = (1 - \rho^2)/2 + h_k + h_l} is the predicted (stabilized)
+     curvature term of the pair, and \eqn{\kappa = 1/2} if \eqn{N \ge
+     100} and \eqn{1/4} otherwise. The latent variances are not changed.
+     The correction is only applied to the pairs of factors for which the
+     prediction is available (see Details); if the corrected latent
+     covariance matrix is not positive definite, the correction is shrunk
+     (with a warning). The standard errors condition on the correction
+     factor: the step-1 jacobian of the latent moments is rescaled by the
+     factor, and when a correction was applied the classic two-step
+     standard errors (\code{se = "twostep"}, \code{"twostep.robust"},
+     \code{"twostep.huber.white"} or \code{"standard"}, which do not see
+     the factor) are replaced by \code{se = "local"} with a note;
+     \code{se = "bootstrap"} recomputes the correction in every bootstrap
+     sample. The summary lists the corrected and uncorrected correlations
+     (for pairs where the correction is at least 0.05). Note that the
+     correction targets the latent correlations, and hence the
+     standardized structural coefficients (exactly so for a saturated
+     two-factor regression, as a first-order approximation otherwise);
+     the unstandardized coefficients in the marker-variable metric also
+     depend on the marker loadings of step 1, whose own small-sample bias
+     partly offsets the attenuation and is not corrected, so that in the
+     marker metric the corrected unstandardized coefficients can
+     overshoot. Use \code{std.lv = TRUE} (or the standardized solution)
+     when the correction is requested.}
 \item{global_options}{List. Options specific for global SAM method (not
      used for now).}
 \item{bootstrap}{List. Only used when \code{se = "bootstrap"}. Typical
@@ -235,6 +321,55 @@ sam(model = NULL, data = NULL, aux = NULL, cmd = "sem", se = "twostep",
     other settings the corrected tests are dropped with a warning).
     Several tests can be combined, for instance
     \code{test = c("satorra.bentler", "mean.var.adjusted.corrected")}.
+    The structural model contains all latent variables of the model (not
+    only the ones that appear in a regression), together with the observed
+    variables that appear in a regression: the variances of the latent
+    variables, and their covariances, are structural parameters, estimated
+    in step 2 (in a higher-order model, the lower-order factors belong to
+    the measurement part, unless they appear in a regression themselves).
+    The measurement blocks of step 1 inherit the \code{test} argument as
+    well (unless overridden in \code{mm_args}): when a scaled test is
+    requested, the block table in the summary shows that (first) scaled
+    test statistic (columns \code{Chisq.scaled} and \code{Df.scaled}),
+    otherwise the standard chi-square statistic.
+
+    With one factor per measurement block (the default \code{mm_list}), the
+    blockwise estimation of the loadings and residual variances in step 1
+    induces a small-sample bias in the estimated latent correlations: they
+    are attenuated (pulled towards zero) by a factor of approximately
+    \eqn{1 - [(1 - \rho^2)/2 + h_k + h_l]/(N - 1)}, where the block terms
+    \eqn{h_k} and \eqn{h_l} depend only on the noise-to-signal ratios
+    \eqn{\theta_i/\lambda_i^2} of the indicators of the two factors: they
+    vanish for reliable indicators, grow quadratically in the noise-to-signal
+    ratio, and decrease roughly in proportion to the number of indicators
+    per factor. For example, with three indicators per factor, standardized
+    loadings of 0.5 and a true correlation of 0.6, the predicted attenuation
+    is about -0.13 when \eqn{N = 100} and -0.03 when \eqn{N = 400}; with
+    standardized loadings of 0.7 it is -0.03 and -0.01. After step 1,
+    \code{sam()} computes this prediction (stabilized as in the analytic
+    plug-in correction: noise-to-signal ratios winsorized at three times the
+    pooled ratio of their block, relative attenuation capped at 50 percent)
+    for every pair of factors that are measured by separate congeneric
+    blocks of at least three indicators, when the data are continuous,
+    complete and single-level, the measurement blocks are estimated by ML
+    without equality constraints, and the ML mapping is used. The
+    \code{summary()} lists the latent correlations whose predicted bias is
+    at least 0.05 in absolute value; the full results are available through
+    \code{lavInspect(fit, "sam_attenuation")}. By default the estimates
+    are not corrected; the local option \code{bias_correction = "plugin"}
+    applies the analytic plug-in correction (the attenuation factor is
+    estimated from the step-1 estimates and divided out of the latent
+    correlations; in simulations this removes most of the attenuation for
+    \eqn{N \ge 100}, at an RMSE cost of at most a few percent, and does
+    better than a bootstrap bias correction in both bias and RMSE).
+    The bias is absent when all factors are placed in a single
+    measurement block (e.g., \code{mm_list = list(c("f1", "f2", "f3"))}):
+    the latent covariance matrix then equals the (bounded) joint ML
+    estimate, which keeps the robustness of SAM against a misspecified
+    structural model, but gives up the protection against measurement
+    misspecification in other blocks. Merging only the weakly measured
+    factors into a common block, or using more indicators per factor, are
+    intermediate options.
 
     If \code{sam.method} is \code{"global"}, the returned object is an
     ordinary (joint) lavaan object, and \code{fitMeasures} returns the usual
@@ -262,14 +397,14 @@ sam(model = NULL, data = NULL, aux = NULL, cmd = "sem", se = "twostep",
     \code{conditional_x = TRUE} as well (each block latent variable is
     regressed on all exogenous covariates, MIMIC style), so that the
     measurement parameters live on the same conditional latent-response
-    scale (\code{Var(y*|x) = 1}, delta parameterization) as the joint model.
+    scale (\code{Var(y*|x) = 1}, Delta parameterization) as the joint model.
     An \emph{ordered endogenous} variable in the structural part is
     supported too (with or without covariates): it enters the structural
     model on its latent-response scale, while its thresholds are fixed at
     their sample-based values.
 
     When \code{conditional_x = TRUE} is combined with a local
-    \code{sam.method}, the default \code{se = "twostep"} is automatically
+    \code{sam.method}, \code{se = "twostep"} is automatically
     replaced by \code{se = "twostep.robust"}: the classic two-step formula is
     built on the joint information matrix, which does not describe the local
     step-2 estimator in this setting (it underestimates the sampling

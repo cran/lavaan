@@ -245,7 +245,15 @@ lav_implied_to_vec <- function(implied = NULL, lavmodel = NULL,
 
     var <- NULL
     res_var <- NULL
-    if (lavmodel@conditional.x) {
+    if (lavmodel@categorical) {
+      # all the variances: lav_samp_wls_obs() selects the variances of
+      # the numeric variables (if any) itself
+      if (lavmodel@conditional.x) {
+        res_var <- diag(implied$res.cov[[g]])
+      } else {
+        var <- diag(implied$cov[[g]])
+      }
+    } else if (lavmodel@conditional.x) {
       res_var <- diag(implied$res.cov[[g]])
       res_var <- res_var[res_var != 1]
     } else {
@@ -330,7 +338,9 @@ lav_vec_to_implied <- function(x = NULL, lavmodel) {
         idx <- seq_along(num_idx)
         var_g[num_idx] <- x[idx]
         x <- x[-idx]
-        # FIXME: change sign?
+        # the vector holds minus the means of the numeric variables (see
+        # lav_samp_wls_obs()), while the 'th' element holds the means
+        th_g[lavmodel@th.idx[[g]] == 0] <- -th_g[lavmodel@th.idx[[g]] == 0]
         mean_g[num_idx] <- th_g[lavmodel@th.idx[[g]] == 0]
       }
 
@@ -415,12 +425,16 @@ lav_utils_wls_linearization <- function(delta = NULL, s = NULL,
                                         svec = NULL,
                                         return_h = FALSE,
                                         con_jac = NULL,
-                                        con_rhs = NULL) {
+                                        con_rhs = NULL,
+                                        num_idx = integer(0L)) {
   nvar <- nrow(s)
   if (categorical) {
     meanstructure <- FALSE
-    # all ordinal (for now)
-    pstar <- nvar * (nvar - 1L) / 2L
+    # the (co)variance part of the moment vector: the variances of the
+    # numeric variables (if any; num_idx), followed by the off-diagonal
+    # elements (correlations/covariances)
+    nnum <- length(num_idx)
+    pstar <- nnum + nvar * (nvar - 1L) / 2L
   } else {
     pstar <- nvar * (nvar + 1L) / 2L
   }
@@ -434,9 +448,11 @@ lav_utils_wls_linearization <- function(delta = NULL, s = NULL,
   if (!categorical) {
     # half-weight the diagonal elements of vech(): they are counted once,
     # while each off-diagonal element represents two (symmetric) entries.
-    # (For categorical data, the cov part only contains off-diagonal
-    # correlations, so no diagonal weighting is needed.)
+    # (For categorical data, the cov part only contains the off-diagonal
+    # elements, preceded by the variances of the numeric variables.)
     w[lav_mat_diagh_idx(nvar)] <- 0.5
+  } else if (nnum > 0L) {
+    w[seq_len(nnum)] <- 0.5
   }
 
   # split Delta/svec
@@ -658,8 +674,42 @@ lav_adapt_func <- function(envir, dotdotdot, options_ddd) {
     dddnames <- names(dotdotdot)
     dddnewnames <- lav_snake_case(dddnames)
     newargs <- dddnewnames %in% lijst
+    # the formals of the adapted function (the caller), to recognize an
+    # explicit argument that merely repeats its default
+    caller_formals <- tryCatch(formals(sys.function(sys.parent())),
+                               error = function(e) NULL)
     for (j in which(newargs)) {
-      assign(dddnewnames[j], dotdotdot[[dddnames[j]]], envir)
+      # the current name was supplied explicitly as well? then it wins,
+      # and the old name (only an alias) is dropped silently: a wrapper
+      # that builds the call programmatically may carry both (e.g.
+      # lavaan.mi passes its own fun = next to the user's FUN =), and
+      # overwriting the explicit value with the alias corrupts the call
+      explicit <- tryCatch(
+        !eval(call("missing", as.name(dddnewnames[j])), envir),
+        error = function(e) FALSE
+      )
+      # ... unless the explicit value is just the default of the formal:
+      # a wrapper that starts from formals() and then sets the old name
+      # (EGAnet: formals(cfa) with sample_cov = NULL next to the user's
+      # sample.cov = S) carries no information in the current name, and
+      # dropping the alias would silently discard the data
+      if (explicit && !is.null(caller_formals) &&
+          dddnewnames[j] %in% names(caller_formals)) {
+        default <- caller_formals[[dddnewnames[j]]]
+        has_default <- !(is.symbol(default) && !nzchar(as.character(default)))
+        if (has_default) {
+          default_value <- tryCatch(eval(default, envir),
+                                    error = function(e) quote(no_default))
+          current_value <- tryCatch(get(dddnewnames[j], envir),
+                                    error = function(e) quote(no_default))
+          if (identical(current_value, default_value)) {
+            explicit <- FALSE
+          }
+        }
+      }
+      if (!explicit) {
+        assign(dddnewnames[j], dotdotdot[[dddnames[j]]], envir)
+      }
       dotdotdot[[dddnames[j]]] <- NULL
     }
     if (length(dotdotdot) > 0L) {

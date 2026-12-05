@@ -11,7 +11,7 @@ sam <- function(model = NULL,
                 data = NULL,
                 aux = NULL,
                 cmd = "sem",
-                se = "twostep",
+                se = "default",
                 mm_list = NULL,
                 mm_args = list(bounds = "wide.zerovar"),
                 struc_args = list(estimator = "ML"),
@@ -20,11 +20,12 @@ sam <- function(model = NULL,
                 local_options = list(
                   m_method = "ML", # mapping matrix
                   lambda_correction = TRUE,
-                  lambda1_floor = "debias", # or "default", or a number
-                  lambda2_floor = "debias", # or "default", or a number
+                  lambda1_floor = "debias", # or "classic", or a number
+                  lambda2_floor = "debias", # or "classic", or a number
                   alpha_correction = 0L, # 0 -> (N-1)
                   twolevel_method = "h1",
-                  gamma_eta = "casewise" # or "additive" (lv interactions)
+                  gamma_eta = "casewise", # or "additive" (lv interactions)
+                  bias_correction = "none" # or "plugin"
                 ),
                 # h1, anova, mean
                 global_options = list(), # not used for now
@@ -37,6 +38,13 @@ sam <- function(model = NULL,
   mc <- match.call()
   dotdotdot <- list(...)
   lav_adapt_func(environment(), dotdotdot, TRUE)
+
+  # cluster (level-2) sampling weights: not supported (yet)
+  if (!is.null(dotdotdot$sampling_weights_cluster) ||
+      !is.null(dotdotdot$sampling.weights.cluster)) {
+    lav_msg_stop(gettext(
+      "sampling_weights_cluster is not supported by sam() (yet)."))
+  }
 
   # auxiliary variables: forward via dotdotdot, so they reach the
   # underlying measurement-block (and structural) lavaan() calls
@@ -60,6 +68,13 @@ sam <- function(model = NULL,
       "the bootstrap= argument must be a list (eg list(R = 1000L)) or a
        single number (the number of bootstrap draws)."))
   }
+  # the options for the structural part: canonical names and values (aliases
+  # such as scaled_test = "rls", estimator = "ml"), as lavaan() would store
+  # them; see lav_sam_struc_args_canonical(). (Assigning to the formal
+  # makes missing() FALSE from here on: record it first, for the re-entry
+  # with a stored sam object below.)
+  struc_args_missing <- missing(struc_args)
+  struc_args <- lav_sam_struc_args_canonical(struc_args)
 
   # check model= argument
   has_sam_object_flag <- FALSE
@@ -103,15 +118,6 @@ sam <- function(model = NULL,
         on.exit(lav_verbose(current_verbose), TRUE)
       dotdotdot$verbose <- NULL
     }
-    # check for orthogonal= argument
-    if (!is.null(dotdotdot$orthogonal) &&
-        dotdotdot$orthogonal &&
-        sam_method != "global") {
-      lav_msg_warn(gettext(
-        "local sam does not support orthogonal = TRUE -> switching to
-         global sam"))
-     sam_method <- "global"
-    }
   } # length(dotdotdot) > 0L
 
   # check output= argument
@@ -122,8 +128,27 @@ sam <- function(model = NULL,
   }
 
   # check se= argument
-  if (!missing(se)) {
-    se <- tolower(se)
+  # (keep track of a missing se argument *before* we touch it)
+  se_missing <- missing(se)
+  # se = "default": the standard errors of the local approach (se = "local")
+  # whenever they are available; if not, a fall back is used:
+  # - se = "local.nt" if only summary statistics are provided (no raw data,
+  #   no NACOV)
+  # - se = "twostep" if sam_method = "global", or in a setting where
+  #   Gamma.eta is not available (yet); see lav_sam_se_local_flag()
+  se <- tolower(se)
+  se_default_flag <- (se == "default")
+  if (se_default_flag && !has_sam_object_flag) {
+    if (sam_method == "global") {
+      se <- "twostep"
+    } else if (is.null(data) && is.null(dotdotdot$NACOV) &&
+               is.null(dotdotdot$nacov)) {
+      se <- "local.nt"
+    } else {
+      se <- "local"
+    }
+  }
+  if (!se_missing && !se_default_flag) {
     # aliases
     if (se %in% c("two-step", "two_step", "two.step")) {
       se <- "twostep"
@@ -154,8 +179,8 @@ sam <- function(model = NULL,
       lav_msg_stop(gettextf(
         "invalid se= argument (%1$s) for sam(); valid options are %2$s.",
         se,
-        lav_msg_view(c("twostep", "twostep.robust", "twostep.huber.white",
-                       "local", "local.nt",
+        lav_msg_view(c("default", "local", "local.nt",
+                       "twostep", "twostep.robust", "twostep.huber.white",
                        "naive", "standard", "bootstrap", "none"),
                      log_sep = "or")))
     }
@@ -167,25 +192,36 @@ sam <- function(model = NULL,
       }
     }
   }
-  # default is twostep
 
-  # measurement blocks estimated by MGM (mm.args = list(estimator = "MGM"))
+  # a noniterative estimator (IV, JS, JSA, MGM) given as a common option
+  # (estimator = "IV") is meant for the measurement blocks: the structural
+  # part is fitted with its own estimator (see struc_args). Move it to
+  # mm_args (unless mm_args has an estimator of its own), so that the joint
+  # model and the structural part keep their (iterative) defaults
+  if (!has_sam_object_flag && lav_sam_noniter_flag(dotdotdot[["estimator"]])) {
+    if (is.null(mm_args[["estimator"]])) {
+      mm_args[["estimator"]] <- dotdotdot[["estimator"]]
+    }
+    dotdotdot[["estimator"]] <- NULL
+  }
+
+  # measurement blocks estimated by a noniterative estimator
+  # (eg mm_args = list(estimator = "MGM"))
   mm_est <- mm_args[["estimator"]]
-  mgm_mm_flag <- is.character(mm_est) && length(mm_est) == 1L &&
-    tolower(mm_est) %in% c("mgm", "guttman", "gutman", "gutmann",
-                           "guttman1952")
-  if (mgm_mm_flag) {
+  mgm_mm_flag <- lav_sam_noniter_flag(mm_est, mgm_only = TRUE)
+  noniter_mm_flag <- lav_sam_noniter_flag(mm_est)
+  if (noniter_mm_flag) {
     # the classic two-step correction linearizes an ML step 1; for the
-    # (moment-based, noniterative) MGM estimator use the robust
-    # (Yuan & Chan) correction instead, which plugs in the MGM influence
-    # matrix P (cf. categorical data in lav_sam_step0())
+    # (moment-based) noniterative estimators use the robust (Yuan & Chan)
+    # correction instead, which plugs in the influence matrix P of the
+    # estimator (cf. categorical data in lav_sam_step0())
     if (se == "twostep") {
       se <- "twostep.robust"
     } else if (se == "twostep.huber.white") {
       # the casewise-score sandwich linearizes an ML step 1
-      lav_msg_warn(gettext(
-        "se = \"twostep.huber.white\" is not available with MGM measurement
-         blocks; using se = \"twostep.robust\" instead."))
+      lav_msg_warn(gettextf(
+        "se = \"twostep.huber.white\" is not available with %s measurement
+         blocks; using se = \"twostep.robust\" instead.", toupper(mm_est)))
       se <- "twostep.robust"
     }
   }
@@ -219,8 +255,9 @@ sam <- function(model = NULL,
     } else {
       mm_args <- mm_args
     }
-    if (missing(struc_args)) {
-      struc_args <- fit@internal$sam.struc.args
+    if (struc_args_missing) {
+      # (an object stored by an older version may hold raw values)
+      struc_args <- lav_sam_struc_args_canonical(fit@internal$sam.struc.args)
     } else {
       struc_args <- struc_args
     }
@@ -235,9 +272,27 @@ sam <- function(model = NULL,
     if (missing(global_options)) {
       global_options <- fit@internal$sam.global.options
     }
-    if (missing(se)) {
+    if (se_missing) {
       se <- fit@Options$se
-    } else {
+      # if the stored se was the (resolved) default, resolve it again:
+      # the setting may have changed (eg another sam_method)
+      se_default_flag <- isTRUE(fit@internal$sam_se_default)
+    }
+    if (!se_missing || se_default_flag) {
+      if (se_default_flag) {
+        if (sam_method == "global") {
+          se <- "twostep"
+        } else if (fit@Data@data.type == "moment" &&
+                   !(length(fit@SampleStats@NACOV) > 0L &&
+                     !is.null(fit@SampleStats@NACOV[[1]]))) {
+          se <- "local.nt"
+        } else if (lav_sam_se_local_flag(fit = fit,
+                     local_options = local_options)) {
+          se <- "local"
+        } else {
+          se <- "twostep"
+        }
+      }
       # a new se= argument: apply the same setting-specific adaptations as
       # a fresh call (eg categorical data: twostep -> twostep.robust)
       se <- lav_sam_step0_se(fit = fit, se = se, sam_method = sam_method)
@@ -246,13 +301,12 @@ sam <- function(model = NULL,
     if (missing(cmd)) {
       cmd <- fit@internal$sam.cmd
     }
-    # re-evaluate the MGM flag: mm_args may have been restored from the
+    # re-evaluate the flags: mm_args may have been restored from the
     # stored object only just above
     mm_est <- mm_args[["estimator"]]
-    mgm_mm_flag <- is.character(mm_est) && length(mm_est) == 1L &&
-      tolower(mm_est) %in% c("mgm", "guttman", "gutman", "gutmann",
-                             "guttman1952")
-    if (mgm_mm_flag && se %in% c("twostep", "twostep.huber.white")) {
+    mgm_mm_flag <- lav_sam_noniter_flag(mm_est, mgm_only = TRUE)
+    noniter_mm_flag <- lav_sam_noniter_flag(mm_est)
+    if (noniter_mm_flag && se %in% c("twostep", "twostep.huber.white")) {
       se <- "twostep.robust"
       fit@Options$se <- se
     }
@@ -275,6 +329,28 @@ sam <- function(model = NULL,
     )
     # lav_sam_step0() may have adapted the se= argument to the setting
     se <- fit@Options$se
+
+    # default se: fall back to se = "twostep" if the local standard errors
+    # are not available in this setting; the model is processed again,
+    # because the initial processing depends on the se= argument
+    if (se_default_flag && se %in% c("local", "local.nt") &&
+        fit@Data@data.type != "none" &&
+        length(unlist(fit@pta$vnames$lv.interaction)) == 0L &&
+        (!lav_sam_se_local_flag(fit = fit, local_options = local_options) ||
+         (se == "local.nt" && fit@Model@categorical))) {
+      fit <- lav_sam_step0(
+        cmd = cmd, model = model, data = data, se = "twostep",
+        sam_method = sam_method, dotdotdot = dotdotdot
+      )
+      se <- fit@Options$se
+    }
+
+    # two-level models: (level-1) sampling weights are not supported (yet)
+    if (fit@Data@nlevels > 1L && !is.null(fit@Data@Lp[[1]]$unit_weights)) {
+      lav_msg_stop(gettext(
+        "sampling weights are not supported by sam() for two-level models
+         (yet)."))
+    }
 
     # check for data.type == "none"
     if (fit@Data@data.type == "none") {
@@ -299,15 +375,15 @@ sam <- function(model = NULL,
     if (mgm_mm_flag) {
       if (fit@Model@categorical) {
         lav_msg_stop(gettext(
-          "estimator MGM (in mm.args) does not support categorical data."))
+          "estimator MGM (in mm_args) does not support categorical data."))
       }
       if (fit@Data@nlevels > 1L) {
         lav_msg_stop(gettext(
-          "estimator MGM (in mm.args) does not support multilevel data."))
+          "estimator MGM (in mm_args) does not support multilevel data."))
       }
       if (length(fit@Data@cluster) > 0L) {
         lav_msg_stop(gettext(
-          "estimator MGM (in mm.args) does not support clustered data
+          "estimator MGM (in mm_args) does not support clustered data
            (no cluster-robust standard errors are available for MGM)."))
       }
     }
@@ -343,11 +419,12 @@ sam <- function(model = NULL,
       lav_msg_stop(gettext("se = \"bootstrap\" needs the raw data (data=
         argument)."))
     }
-    if (mgm_mm_flag && se == "twostep.robust" && !nacov_flag) {
-      lav_msg_stop(gettext("estimator MGM (in mm.args) needs either the raw
+    if (noniter_mm_flag && se == "twostep.robust" && !nacov_flag) {
+      lav_msg_stop(gettextf("estimator %s (in mm_args) needs either the raw
         data (data= argument) or the NACOV= argument for its (robust)
         standard errors if only summary statistics are provided;
-        alternatively, use se = \"naive\" or se = \"none\"."))
+        alternatively, use se = \"naive\" or se = \"none\".",
+        toupper(mm_est)))
     }
     if (se %in% c("local", "twostep.robust") && !nacov_flag) {
       lav_msg_stop(gettextf("se = \"%1$s\" needs either the raw data (data=
@@ -363,7 +440,7 @@ sam <- function(model = NULL,
   if (lv_interaction_flag) {
     if (sam_method != "local") {
       lav_msg_stop(gettextf("latent interaction terms are only supported by
-        sam.method = \"local\" (not sam.method = \"%s\").", sam_method))
+        sam_method = \"local\" (not sam_method = \"%s\").", sam_method))
     }
     if (fit@Data@ngroups > 1L && !se %in% c("none", "bootstrap")) {
       lav_msg_stop(gettext("analytic standard errors are not available (yet)
@@ -475,7 +552,8 @@ sam <- function(model = NULL,
       lambda2_floor = "debias",
       alpha_correction = 0L,
       twolevel_method = "h1",
-      gamma_eta = "casewise"
+      gamma_eta = "casewise",
+      bias_correction = "none"
     )
     # accept the snake_case spelling of the (dot.case) option names
     local_options <- lav_args_canonical(local_options, names(local_opt))
@@ -501,13 +579,42 @@ sam <- function(model = NULL,
       step1$SLOPES <- out$SLOPES # res.slopes of y on x
     }
 
+    # bias_correction: "none" (default) or "plugin" (analytic plug-in
+    # correction of the small-sample attenuation of the latent
+    # correlations; see lav_sam_plugin_apply())
+    local_options[["bias_correction"]] <-
+      tolower(local_options[["bias_correction"]])
+    if (!local_options[["bias_correction"]] %in% c("none", "plugin")) {
+      lav_msg_stop(gettext(
+        "local option bias_correction should be \"none\" or \"plugin\"."))
+    }
+    plugin_flag <- (local_options[["bias_correction"]] == "plugin")
+
     # compute EETA/VETA
     step1 <- lav_sam_step1_local(
       step1 = step1, fit = fit,
       sam_method = sam_method,
       local_options = local_options,
-      return_cov_iveta2 = (se %in% c("local", "local.nt", "twostep.robust"))
+      return_cov_iveta2 = (se %in% c("local", "local.nt", "twostep.robust") ||
+                           plugin_flag)
     )
+
+    # a plug-in correction was applied: the classic two-step standard errors
+    # (joint-information based) do not see the correction factor; the
+    # structural-space sandwich (se = "local") conditions on it (the step-1
+    # jacobian is rescaled by the factor), so switch
+    if (plugin_flag && isTRUE(attr(step1$ATTEN, "corrected")) &&
+        se %in% c("standard", "twostep", "twostep.robust",
+                  "twostep.huber.white")) {
+      lav_msg_note(gettextf(
+        "se = \"%s\" is replaced by se = \"local\": the latent
+         correlations were corrected for their small-sample attenuation
+         (local option bias_correction = \"plugin\"), and only the local
+         standard errors account for the correction.", se))
+      se <- "local"
+      fit@Options$se <- se
+      lavoptions$se <- se
+    }
   }
 
   ##################################################
@@ -662,6 +769,13 @@ sam <- function(model = NULL,
     }, error = function(e) e)
     if (inherits(ge_try, "error")) {
       step1$Gamma.eta.rows <- NULL
+      if (gamma_eta_required && se_default_flag && !lv_interaction_flag) {
+        # default se: fall back to the two-step standard errors
+        gamma_eta_required <- FALSE
+        se <- lav_sam_step0_se(fit = fit, se = "twostep",
+                               sam_method = sam_method)
+        fit@Options$se <- se
+      }
       if (gamma_eta_required) {
         # the local / local.nt SEs cannot be computed without Gamma.eta
         lav_msg_stop(gettextf(
@@ -901,6 +1015,9 @@ sam <- function(model = NULL,
       local_options = local_options,
       global_options = global_options
     )
+    # was the se= argument the default? (if so, it is resolved again if
+    # sam() is called with this object, and no se= argument)
+    sam_1$sam_se_default <- se_default_flag
   }
 
   ##############################################
@@ -919,7 +1036,7 @@ sam <- function(model = NULL,
       sam_object = sam_object, bootstrap = bootstrap
     )
     joint@boot$coef <- boot_out$boot.coef
-    joint@Options$bootstrap <- list(R = boot_out$R)
+    joint@Options$bootstrap <- as.integer(boot_out$R)
     vcov_1 <- list(se = "bootstrap", VCOV = boot_out$VCOV)
 
     if (lav_verbose()) {

@@ -177,6 +177,7 @@ lav_fit_measures_names <- function() {
     "crmr", "crmr_nomean",
     "srmr_mplus", "srmr_mplus_nomean",
     "srmr_within", "srmr_between",
+    "srmr_within_mplus", "srmr_between_mplus",
     # various
     "cn_05", "cn_01", "mfi", "ecvi", "wrmr"
   )
@@ -372,7 +373,7 @@ lav_fit <- function(object, fit_measures = "all",
   if (!is.character(fm_args$cat_nonpd) ||
       !fm_args$cat_nonpd %in% c("na", "refit", "smooth")) {
     lav_msg_warn(gettextf(
-      "invalid cat.nonpd value [%s] set to default \"na\".",
+      "invalid cat_nonpd value [%s] set to default \"na\".",
       fm_args$cat_nonpd
     ))
     fm_args$cat_nonpd <- "na"
@@ -407,13 +408,25 @@ lav_fit <- function(object, fit_measures = "all",
       "fit measures not available if model did not converge"))
   }
 
-  # random slopes (rv() modifier): no test statistics (and no
-  # comparable h1 loglikelihood) exist, but the loglikelihood-based
-  # measures -- and the H0 scaling correction factor -- are available
-  if (length(object@Model@rv.ov) > 0L ||
-      length(object@Model@rv.lv) > 0L) {
-    return(lav_fit_rv(object, fit_measures = fit_measures,
-                      output = output))
+  # casewise model classes: no test statistics (and no comparable h1
+  # loglikelihood) exist, but the loglikelihood-based measures are
+  # available -- for random slopes (rv() modifier; plus the H0 scaling
+  # correction factor), and for data-defined (:~) parameters once a
+  # backend has supplied the casewise loglikelihood
+  if (lav_model_dv_flag(object@Model)) {
+    if (is.null(object@loglik$loglik)) {
+      lav_msg_stop(gettext(
+        "fit measures not available for models with data-defined (:~)
+         parameters: no loglikelihood (the model has not been estimated
+         by an external backend; see lavBackendRegister() and
+         lavImportResults())."))
+    }
+    return(lav_fit_loglik_only(object, fit_measures = fit_measures,
+                               output = output, model_class = "dv"))
+  }
+  if (lav_model_rs_flag(object@Model)) {
+    return(lav_fit_loglik_only(object, fit_measures = fit_measures,
+                               output = output, model_class = "rv"))
   }
 
   # do we have a test statistic?
@@ -447,12 +460,7 @@ lav_fit <- function(object, fit_measures = "all",
   }
 
   # do we have a scaled test statistic? if so, which one?
-  scaled_test_names <- c(
-    "satorra.bentler",
-    "yuan.bentler", "yuan.bentler.mplus", "yuan.chan",
-    "mean.var.adjusted", "scaled.shifted",
-    "mean.var.adjusted.corrected", "scaled.shifted.corrected"
-  )
+  scaled_test_names <- lav_test_scaled_names
   scaled_flag <- FALSE
   if (!fmg_standard_test &&
       scaled_test != "none" &&
@@ -675,7 +683,8 @@ lav_fit <- function(object, fit_measures = "all",
   } else {
     if (object@Data@nlevels > 1L) {
       fit_srmr <- c("srmr", "srmr_within", "srmr_between")
-      fit_srmr2 <- c("srmr", "srmr_within", "srmr_between")
+      fit_srmr2 <- c("srmr", "srmr_within", "srmr_between",
+                     "srmr_within_mplus", "srmr_between_mplus")
     } else {
       fit_srmr <- c("srmr")
       fit_srmr2 <- c(
@@ -772,6 +781,13 @@ lav_fit <- function(object, fit_measures = "all",
     return(list())
   }
 
+  # categorical data: warn (once) if the robust fit measures are not
+  # available for this model (eg restricted thresholds)
+  if (categorical_flag && fm_args$robust &&
+      any(grepl("\\.robust$", fit_measures))) {
+    lav_fit_catml_warn(object)
+  }
+
   # main container
   indices <- list()
   indices["npar"] <- npar
@@ -842,7 +858,7 @@ lav_fit <- function(object, fit_measures = "all",
       rmsea_ci_level <- fm_args$rmsea_ci_level
       if (rmsea_ci_level < 0 || rmsea_ci_level > 1.0) {
         lav_msg_warn(gettextf(
-          "invalid rmsea.ci.level value [%s] set to default 0.90.",
+          "invalid rmsea_ci_level value [%s] set to default 0.90.",
           rmsea_ci_level))
         rmsea_ci_level <- 0.90
       }
@@ -873,7 +889,8 @@ lav_fit <- function(object, fit_measures = "all",
         notclose_h0 = rmsea_notclose_h0,
         robust = fm_args$robust,
         cat_nonpd = fm_args$cat_nonpd,
-        n_override = rmsea_n
+        n_override = rmsea_n,
+        h1_model = h1_model
       )
     )
   }
@@ -900,7 +917,7 @@ lav_fit <- function(object, fit_measures = "all",
       gfi_ci_level <- fm_args$gfi_ci_level
       if (gfi_ci_level < 0 || gfi_ci_level > 1.0) {
         lav_msg_warn(gettextf(
-          "invalid gfi.ci.level value [%s] set to default 0.90.",
+          "invalid gfi_ci_level value [%s] set to default 0.90.",
           gfi_ci_level))
         gfi_ci_level <- 0.90
       }
@@ -914,7 +931,8 @@ lav_fit <- function(object, fit_measures = "all",
         scaled_test = scaled_test,
         ci_level = gfi_ci_level,
         robust = fm_args$robust,
-        cat_nonpd = fm_args$cat_nonpd
+        cat_nonpd = fm_args$cat_nonpd,
+        h1_model = h1_model
       )
     )
     # return the value under the old (requested) name
@@ -1010,10 +1028,13 @@ lav_fit <- function(object, fit_measures = "all",
 # factor (cfr. the Mplus MLR output) -- the latter is included in
 # the default set only when se = "robust.huber.white", but can
 # always be requested explicitly
-lav_fit_rv <- function(object, fit_measures = "all",
-                       output = "vector") {
+# loglikelihood-based fit measures only (casewise model classes):
+# model_class = "rv" (random slopes) or "dv" (data-defined parameters)
+lav_fit_loglik_only <- function(object, fit_measures = "all",
+                                output = "vector", model_class = "rv") {
   loglik <- object@loglik
-  robust_flag <- object@Options$se == "robust.huber.white"
+  robust_flag <- model_class == "rv" &&
+    object@Options$se == "robust.huber.white"
 
   indices <- list()
   indices["npar"] <- loglik$npar
@@ -1023,7 +1044,10 @@ lav_fit_rv <- function(object, fit_measures = "all",
   indices["bic"] <- loglik$BIC
   indices["bic2"] <- loglik$BIC2
 
-  available <- c(names(indices), "scaling.factor.h0")
+  available <- names(indices)
+  if (model_class == "rv") {
+    available <- c(available, "scaling.factor.h0")
+  }
 
   fit_measures <- lav_fit_measures_canonical(fit_measures)
 
@@ -1036,6 +1060,11 @@ lav_fit_rv <- function(object, fit_measures = "all",
   } else {
     bad <- fit_measures[!fit_measures %in% available]
     if (length(bad) > 0L) {
+      if (model_class == "dv") {
+        lav_msg_stop(gettextf(
+          "fit measure(s) not available for models with data-defined (:~)
+           parameters: %s.", paste(bad, collapse = " ")))
+      }
       lav_msg_stop(gettextf(
         "fit measure(s) not available for models with random slopes:
          %s.", paste(bad, collapse = " ")))
@@ -1080,6 +1109,11 @@ lav_fit_rv <- function(object, fit_measures = "all",
   }
 
   out
+}
+
+lav_fit_rv <- function(object, fit_measures = "all", output = "vector") {
+  lav_fit_loglik_only(object, fit_measures = fit_measures, output = output,
+                      model_class = "rv")
 }
 
 # print a nice summary of the fit measures

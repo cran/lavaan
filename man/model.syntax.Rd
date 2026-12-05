@@ -1,5 +1,7 @@
 \name{model.syntax}
 \alias{model.syntax}
+\alias{model_syntax}
+\alias{syntax}
 \alias{lavaanify}
 \alias{lavParTable}
 \alias{parseModelString}
@@ -17,12 +19,12 @@ lavaanify(model = NULL, meanstructure = FALSE, int_ov_free = FALSE,
     correlation = FALSE, correlation_delta_free = FALSE,
     composites = TRUE, composites_cov_free = FALSE,
     effect_coding = "", conditional_x = FALSE,
-    fixed_x = FALSE, parameterization = "delta", constraints = NULL,
+    fixed_x = FALSE, parameterization = "Delta", constraints = NULL,
     ceq_simple = FALSE, auto = FALSE, model_type = "sem",
     auto_fix_first = FALSE, marker = NULL,
     auto_fix_single = FALSE, auto_var = FALSE,
     auto_cov_lv_x = FALSE, auto_cov_x = FALSE, auto_cov_y = FALSE,
-    auto_th = FALSE, auto_delta = FALSE, auto_efa = FALSE,
+    auto_cov_rv = FALSE, auto_th = FALSE, auto_delta = FALSE, auto_efa = FALSE,
     var_table = NULL, ngroups = 1L, nthresholds = NULL,
     group_equal = NULL, group_partial = NULL, group_w_free = FALSE,
     debug = FALSE, warn = TRUE, as_data_frame = TRUE, ...)
@@ -34,12 +36,12 @@ lavParTable(model = NULL, meanstructure = FALSE, int_ov_free = FALSE,
     correlation = FALSE, correlation_delta_free = FALSE,
     composites = TRUE, composites_cov_free = FALSE,
     effect_coding = "", conditional_x = FALSE,
-    fixed_x = FALSE, parameterization = "delta", constraints = NULL,
+    fixed_x = FALSE, parameterization = "Delta", constraints = NULL,
     ceq_simple = FALSE, auto = FALSE, model_type = "sem",
     auto_fix_first = FALSE, marker = NULL,
     auto_fix_single = FALSE, auto_var = FALSE,
     auto_cov_lv_x = FALSE, auto_cov_x = FALSE, auto_cov_y = FALSE,
-    auto_th = FALSE, auto_delta = FALSE, auto_efa = FALSE,
+    auto_cov_rv = FALSE, auto_th = FALSE, auto_delta = FALSE, auto_efa = FALSE,
     var_table = NULL, ngroups = 1L, nthresholds = NULL,
     group_equal = NULL, group_partial = NULL, group_w_free = FALSE,
     debug = FALSE, warn = TRUE, as_data_frame = TRUE, ...)
@@ -122,8 +124,8 @@ the model for both observed and latent variables.}
     are fixed to their sample values. If \code{FALSE}, they are considered
     random, and the means, variances and covariances are free parameters.}
 \item{parameterization}{Currently only used if data is categorical. If
-    \code{"delta"}, the delta parameterization is used. If \code{"theta"},
-    the theta parameterization is used.}
+    \code{"Delta"}, the Delta parameterization is used. If \code{"Theta"},
+    the Theta parameterization is used. (The value is case-insensitive.)}
 \item{constraints}{Additional (in)equality constraints. See details for
     more information.}
 \item{ceq_simple}{If \code{TRUE}, and no other general constraints are
@@ -157,6 +159,10 @@ the model for both observed and latent variables.}
     (with a warning) if \code{conditional_x = TRUE}.}
 \item{auto_cov_y}{If \code{TRUE}, the covariances of dependent variables
     (both observed and latent) are included in the model and set free.}
+\item{auto_cov_rv}{If \code{TRUE}, the covariances between the random
+    slopes (the \code{rv()} modifier) and the other random effects of the
+    between level are included in the model and set free. See the section
+    `Random slopes (two-level models)' below.}
 \item{auto_th}{If \code{TRUE}, thresholds for limited dependent variables
     are included in the model and set free.}
 \item{auto_delta}{If \code{TRUE}, response scaling parameters for limited
@@ -252,6 +258,20 @@ be split over multiple lines. Both the sharp (#) and the exclamation (!)
 characters can be used to start a comment. Multiple formulas can be placed
 on a single line if they are separated by a semicolon (;).
 
+A formula continues on the next line when a line ends with an operator
+(\code{+}, \code{-}, \code{*}, \code{/}, \code{^}, \code{++}, a comma, an
+opening parenthesis, or any of the lavaan operators such as \code{=~} or
+\code{:=}), or when the next line starts with \code{+}, \code{++}, \code{*},
+a closing parenthesis, or a lavaan operator. A semicolon always ends a
+formula. Variable names that contain spaces (or other special characters)
+must be quoted, with single or double quotes (\code{"my var" =~ x1 + 'x 2'});
+two names separated only by spaces are an error. In constraints, \code{>=}
+and \code{<=} may be used as synonyms of \code{>} and \code{<}. Characters
+that look like an operator but are different characters (full-width forms,
+the small tilde, the minus sign and the en dash, `smart' quotes, no-break
+spaces), as produced by word processors or web pages, are read as the
+corresponding ASCII character; inside quoted names they are left as they are.
+
 There can be seven types of formula-like expressions in the model syntax:
 \enumerate{
 
@@ -299,7 +319,7 @@ There can be seven types of formula-like expressions in the model syntax:
       parameterization, in a multiple group analysis when factor indicators
       are categorical. Note that the interpretation of a scale factor
       depends on the setting: for a categorical variable (under
-      \code{parameterization = "theta"}), it equals the reciprocal
+      \code{parameterization = "Theta"}), it equals the reciprocal
       (\code{1/sd}) of the standard deviation of the latent response
       variable (scaling its covariance matrix down to a correlation
       matrix); for a continuous variable under \code{correlation = TRUE}
@@ -467,6 +487,173 @@ also label that parameter, you can use something like:
 \preformatted{ f1 =~ x1 + x2 + 4*x3 + x3.loading*x3}
 }
 
+\section{Variable series (the ++ operator)}{
+Long lists of variable names that only differ by a number or a letter can be
+abbreviated with the \code{"++"} operator. The expression \code{"x1 ++ x5"}
+is equivalent to \code{"x1 + x2 + x3 + x4 + x5"}. The series runs from the
+first name to the last name, and may be descending as well: \code{"x5 ++ x1"}
+is equivalent to \code{"x5 + x4 + x3 + x2 + x1"}. The two endpoints must have
+the same structure: the parts that differ must be either numbers (possibly
+with leading zeros, as in \code{"x01 ++ x10"}) or single letters (as in
+\code{"xa ++ xd"}), and the parts that are the same must match exactly. If
+several parts differ, they must all change by the same amount, so that
+\code{"x1y1 ++ x3y3"} expands to \code{"x1y1 + x2y2 + x3y3"}. A series can
+appear anywhere a list of names separated by \code{"+"} is allowed, on the
+right-hand side as well as on the left-hand side of an operator, and it can
+be combined with ordinary terms or with other series:
+\preformatted{ f1 =~ x1 ++ x5 + x8
+ f2 =~ y01 ++ y10
+ f3 =~ z9 ++ z1
+ f1 ++ f3 ~ w1 ++ w4}
+Modifiers may be attached to the endpoints of a series. A numeric constant
+or a label that is identical for both endpoints is applied to every element;
+a label that itself forms a series is expanded along with the variable
+names:
+\preformatted{ f1 =~ a*x1 ++ a*x5       # all loadings equal (labeled a)
+ f2 =~ b1*y1 ++ b5*y5     # labels b1, b2, b3, b4, b5
+ f3 =~ 1*z1 ++ 1*z5       # all loadings fixed to 1}
+}
+
+\section{Indexed names (repeated measures)}{
+Models for repeated measures in wide format (one column per variable and
+per wave, as in \code{x1}, \code{x2}, \code{x3}, \code{x4}) contain many
+statements that only differ by the wave. An \emph{index} in square brackets
+writes such a family of statements once. The index is \emph{bound} to a
+range of integers in one place of a statement (\code{x[t in 1:4]}), and can
+be \emph{referred} to elsewhere in the same statement, possibly with an
+integer offset (\code{x[t]}, \code{x[t-1]}, \code{x[t+1]}). The statement
+then stands for one copy per value of the index, in which each indexed name
+is written with the value after it. For example,
+\preformatted{ wx[t in 2:4] ~ wx[t-1] + wy[t-1]}
+is equivalent to
+\preformatted{ wx2 ~ wx1 + wy1
+ wx3 ~ wx2 + wy2
+ wx4 ~ wx3 + wy3}
+A random-intercept cross-lagged panel model for two variables measured at
+four waves can thus be written as:
+\preformatted{ RIx =~ 1*x[t in 1:4]
+ RIy =~ 1*y[t in 1:4]
+ wx[t in 1:4] =~ 1*x[t]
+ wy[t in 1:4] =~ 1*y[t]
+ x[t in 1:4] ~~ 0*x[t]
+ y[t in 1:4] ~~ 0*y[t]
+ wx[t in 2:4] ~ wx[t-1] + wy[t-1]
+ wy[t in 2:4] ~ wx[t-1] + wy[t-1]
+ wx[t in 1:4] ~~ wx[t] + wy[t]
+ wy[t in 1:4] ~~ wy[t]
+ RIx ~~ RIx + RIy
+ RIy ~~ RIy
+ RIx + RIy ~~ 0*wx1 + 0*wy1}
+The last line fixes the covariances between the random intercepts and the
+within-person components of the first wave to zero. Without it, \code{sem()}
+would free these four covariances among exogenous latent variables.
+Labels are names, and can carry an index as well. A label without an index
+is repeated in every copy, which implies an equality constraint across the
+waves; a label with an index gives one label per wave:
+\preformatted{ wx[t in 2:4] ~ a*wx[t-1]       # labels a, a, a: equal effects
+ wx[t in 2:4] ~ a[t]*wx[t-1]    # labels a2, a3, a4: free effects
+ a[t in 2:3] == a[t+1]          # equality written as constraints
+ d[t in 2:3] := a[t+1] - a[t]   # one defined parameter per wave}
+Inside a modifier (or in a constraint or a definition), a bound index used
+as a number stands for its value. This gives, for example, the fixed time
+scores of a growth model: \code{s =~ (t-1)*y[t in 1:5]} fixes the loadings
+to 0, 1, 2, 3, 4. A bare index as the whole modifier (\code{t*y[t]}) would
+read as a label, and is not allowed; write \code{fixed(t)*y[t]} instead.
+
+The rules are as follows. (1) An index is bound once per statement, on any
+name of the statement; several indices may be bound, and the copies then
+run over all combinations of their values. (2) A range \code{lo:hi} is
+ascending. A bound may also be an index bound earlier in the same
+statement, alone or with an integer offset in parentheses, as in
+\code{x1_[s in 1:2] ~~ x1_[t in (s+1):3]} (which gives each pair once); such
+a dependent range that comes out empty generates nothing. (3) The value is
+written directly after the name in front of the bracket: \code{x1_[t]}
+gives \code{x1_3}; there is no space between a name and its index, and no
+text after the index. If the lower bound of a range is written with a
+leading zero, all names use that width: \code{y[t in 03:10] ~ y[t-1]} gives
+\code{y03 ~ y02}, \ldots, \code{y10 ~ y09}. (4) Nothing is dropped
+silently: a range that is too wide generates names that do not exist (such
+as \code{wx0}), and lavaan reports them as such. (5) An endpoint of the
+\code{++} operator can not be an indexed name, and a quoted name is never
+expanded. Indexed names are only available in the default parser
+(\code{parser = "open"}). For data in long format (one row per person and
+occasion), the \code{panel=} argument of \code{\link{lavaan}} reshapes the
+data to this wide format, so that the same syntax can be used.
+
+\emph{Lagged variables in long data (two-level models).} With
+\code{panel = c(id = "pid", time = "day")} and a two-level model (with
+\code{level: 1} and \code{level: 2} blocks), the data are not reshaped:
+each row is an occasion, and the id variable is the cluster variable. An
+index that is \emph{not} bound then refers to the time variable of the
+data: \code{y[t-1]} is the value of \code{y} at the previous occasion of the
+same person, \code{y[t-2]} the value two occasions earlier (and
+\code{y[t+1]} the next one). For example, a bivariate first-order
+(vector) autoregressive model with random intercepts:
+\preformatted{ level: 1
+   y ~ y[t-1] + x[t-1]
+   x ~ x[t-1] + y[t-1]
+   y ~~ x
+ level: 2
+   y ~~ y + x
+   x ~~ x}
+The lagged variables are created in the data, with the names
+\code{y.lag1}, \code{x.lag1} (or \code{y.lead1} for \code{y[t+1]}), under
+which they appear in the output; the \code{lag} column of the parameter
+table contains 1 for \code{y ~ y.lag1}. The lags follow the values of the
+time variable (which must contain integers): if an occasion is missing, the
+lagged value at the next occasion is missing too. Occasions without the
+values of the lagged predictors (the first occasion of each person, and the
+first occasion after a gap) are not used. A name without index is the
+value at the current occasion. A random autoregressive effect is written
+with the \code{rv()} modifier, as in \code{y ~ rv("phi")*y[t-1]} (see
+Random slopes above).
+
+These lagged variables are observed variables at the within level: they
+are not centered, and the likelihood is \emph{conditional} on them (and on
+all other observed within-only covariates), as in \code{lme4::lmer()} with
+a lagged predictor, or in Mplus with lagged variables computed by hand and
+declared as \code{WITHIN} variables (\code{ESTIMATOR = ML}). The first
+occasion of each person is conditioned upon, but the random intercept is
+assumed to be independent of it, although in an autoregressive process it
+is not (the 'initial condition' problem, which matters mostly for short
+series); a common remedy is to add the first observed value of \code{y} of
+each person as a between-level covariate. This differs from the dynamic
+structural equation models (DSEM) of Mplus, which decompose the lagged
+variables into latent within and between parts (latent centering) and use
+Bayesian estimation. Lagged variables in long data require estimator
+\code{"ML"} or \code{"MLR"} and continuous data (\code{missing = "ml"} is
+supported); as for random slopes, no chi-square test statistic is computed,
+but the loglikelihood and information criteria are available.
+
+For each element of the parameter table that is generated from a statement
+in which the left- and the right-hand side carry the same index, the
+column \code{lag} of the parameter table contains the difference between
+the index values of the two sides: 1 for \code{wx2 ~ wx1}, 0 for
+\code{wx2 ~~ wy2}, and \code{NA} for all other elements. The column is only
+present if the syntax contains indexed names.
+}
+
+\section{Two-level models}{
+In a two-level model (with a \code{cluster=} argument), the model syntax
+contains a separate block for each level. A block starts with the
+\code{level:} block identifier, followed by a number or a label:
+\preformatted{ level: 1
+   fw =~ y1 + y2 + y3
+ level: 2
+   fb =~ y1 + y2 + y3
+}
+In general, the first block describes the within level, and the second
+block describes the between level. The blocks may be given in any order
+if the labels reveal which level is which: if both labels are numbers, the
+smallest number refers to the within level; the labels \code{within} and
+\code{between} (in lower or upper case) are recognized, and so is a label
+that equals the name of the cluster variable (the between level). In all
+other cases (for example \code{level: student} and \code{level: school},
+if the cluster variable has a different name), the order of appearance is
+used. In a multiple group model, the level blocks are nested within the
+\code{group:} blocks.
+}
+
 \section{Random slopes (two-level models)}{
 In a two-level model (with a \code{cluster=} argument), the \code{rv()}
 modifier can be used in the level-1 (within) part of the model to turn a
@@ -489,6 +676,45 @@ Here, the within-level regression coefficients of \code{fw} on the
 observed covariates \code{x1} and \code{x2} vary across clusters; the
 random slopes \code{s1} and \code{s2} are regressed on the between-level
 covariate \code{w}.
+
+By default (in the \code{sem()}, \code{cfa()} and \code{growth()}
+functions, or if \code{auto_cov_rv = TRUE}), a random slope is allowed
+to covary with every other random effect of the between level:
+\itemize{
+  \item the other random slopes;
+  \item the random intercepts: the between-level part of every observed
+    variable that is also modeled at the within level (but not the
+    exogenous covariates);
+  \item if such a variable is an indicator of a between-level factor,
+    the factor takes the place of the random intercept: the random slope
+    covaries with the factor, and not with the residual of the indicator.
+}
+No covariance is added if one of the two variables is regressed
+(directly or indirectly) on the other, or if the variance of one of them
+is fixed to zero. If one of them (or both) is a dependent variable, the
+covariance is a residual covariance. In the example above, the
+(residual) covariances between \code{s1}, \code{s2} and \code{fb} are
+therefore free parameters. As usual, a covariance can be fixed to zero
+in the model syntax (\code{s1 ~~ 0*s2}), and all of them are removed by
+setting \code{auto_cov_rv = FALSE} (or \code{orthogonal = TRUE}).
+
+Why are they free by default? A model where the covariance between a
+random intercept and a random slope is fixed to zero is not invariant to
+the location of the covariate: if a constant is added to the covariate
+(for example, if it is centered), this covariance changes, and a
+different model is fitted (with a different loglikelihood, and a
+different variance for the random slope). The results should not depend
+on an arbitrary choice of origin, unless this is what the user asks for.
+In addition, the random slopes are exogenous latent variables at the
+between level, and exogenous latent variables are correlated by default
+in the \code{sem()} and \code{cfa()} functions. Many (but not all)
+programs for mixed models also estimate these covariances by default.
+Mplus does not: the random effects are uncorrelated unless the
+covariances are added explicitly, and this is also what lavaan does if
+\code{mimic = "Mplus"}. Note that the number of covariances increases
+quickly with the number of random slopes, and that solutions on the
+boundary (a singular covariance matrix of the random effects) are more
+likely; if this happens, consider fixing some covariances to zero.
 
 The covariate that carries a random slope may also be a \emph{latent}
 (within-level) variable, as in
@@ -544,7 +770,24 @@ covariates. Between-only \emph{endogenous} observed variables
 (level-2 outcomes, e.g., indicators of a between-level factor) are
 supported; they must be pure indicators (not involved in
 regressions), with a free (or fixed to a nonzero value) residual
-variance, and without missing values. No
+variance. They may contain missing values (\code{missing = "ml"}):
+the clusters with missing values are retained. To use a level-2
+variable with missing values as a predictor (or as an outcome in a
+regression), define a between-level latent variable with this variable
+as its single indicator, and fix the residual variance of the
+indicator to a small value:
+\preformatted{  level: 2
+    zb =~ 1*z
+    z ~~ 0.001*z
+    zb ~ w
+    s1 ~ zb
+}
+Similarly, a level-1 covariate with missing values can carry a random
+slope if it is brought into the model as the single indicator of a
+within-level latent variable (\code{xw =~ 1*x; x ~~ 0*x}), so that the
+latent-covariate route described above is taken (the cases with a
+missing value on this covariate are then retained, as in Mplus when
+the variance of the covariate is mentioned in the model). No
 chi-square test statistic (or fit indices) are available for models
 with random slopes; \code{fitMeasures()} provides the
 loglikelihood-based measures only (\code{npar}, \code{ntotal},
@@ -678,6 +921,21 @@ model <- ' f1 ~~ psi_21*f2
            f2 ~~ psi_22*f2
            psi_21 :~ tanh(zr_0 + zr_1 * data(z)) * sqrt(psi_11*psi_22) '
 }
+A definition may also depend on the data only indirectly, through
+another \code{":~"} definition (\sQuote{chained} definitions). For
+example, if the slope \code{b1} is moderated by \code{z}, a second slope
+can be defined as a function of \code{b1}:
+\preformatted{
+model <- ' y1 ~ b1*x
+           y2 ~ b2*x
+           b1 :~ a0 + a1 * data(z)
+           b2 :~ 0.5 * b1 + c0 '
+}
+A definition that involves neither a \code{data()} reference nor another
+\code{":~"} definition is refused: a parameter that is a function of
+other parameters only is defined using \code{":="} (or an equality
+constraint).
+
 While the \code{":="} operator defines a new parameter as a function of
 other parameters only, a \code{":~"} definition involves the data, and
 therefore changes the model itself: estimation requires a casewise
@@ -686,7 +944,42 @@ likelihood. lavaan itself can not (yet) estimate such models; calling
 \code{do_fit = FALSE} returns an (unfitted) object holding the complete
 model specification (parameter table, starting values, and the
 \code{dv.function} in the \code{@Model} slot) that external packages can
-use to estimate the model with a suitable backend.
+use to estimate the model with a suitable backend; alternatively, a
+registered backend (see \code{\link{lavBackendRegister}}) can be named
+in the \code{backend} argument, in which case lavaan calls it and
+returns a fitted object (see \code{\link{lavImportResults}}). Because a
+casewise
+likelihood always involves the means, models with \code{":~"}
+definitions always have a mean structure (\code{meanstructure = TRUE}
+is forced). Cases with a missing value for a definition variable can
+not contribute to the likelihood, and are always removed (whatever the
+value of the \code{missing} argument); a warning is given unless
+\code{missing = "listwise"}. A definition variable that is also an
+endogenous (dependent) variable in the model triggers a warning: the
+definition conditions on its observed values, while the model also
+describes it. The parameter table of the \sQuote{unmoderated} model (the
+model without the \code{":~"} definitions, with the moderated parameters
+free again) is returned by \code{lavInspect(fit, "list_unmoderated")};
+backends can use it, for example, to obtain warm starts or a reference
+model.
+
+Because the model-implied moments vary across observations, everything
+that is derived from a single moment structure is refused for these
+models, rather than being evaluated at the representative starting values
+of the moderated cells: \code{fitted()}, \code{residuals()},
+\code{modindices()}, \code{lavTestScore()},
+\code{standardizedSolution()}, \code{lavPredict()}, bootstrapping, and
+the corresponding \code{lavInspect()} keywords; the \code{test} option
+is set to \code{"none"} and no baseline model is fitted. Once a backend
+has supplied the casewise log-likelihood, \code{logLik()}, \code{AIC()},
+\code{BIC()}, the log-likelihood based \code{fitMeasures()} (\code{logl},
+\code{aic}, \code{bic}, \code{bic2}, \code{npar}, \code{ntotal}) and
+\code{lavTestLRT()} between nested models of this class are available,
+and \code{se = "bootstrap"} (or \code{lavBootstrap()}) re-estimates
+every resampled data set through the backend; without it, \code{logLik()}
+returns \code{NA} with a warning. The
+parameter estimates, standard errors, and \code{coef()}/\code{vcov()}
+are always available.
 
 Note the difference with random slopes (the \code{rv()} modifier): a
 random slope varies across clusters as a latent variable, while a

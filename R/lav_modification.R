@@ -8,6 +8,7 @@ modindices <- function(object,
                        # power statistics?
                        power = FALSE,
                        delta = 0.1,
+                       delta_std = FALSE,
                        alpha = 0.05,
                        high_power = 0.75,
                        # customize output
@@ -25,6 +26,7 @@ modindices <- function(object,
 
   # check object
   object <- lav_object_check_version(object)
+  lav_object_casewise_check(object, gettext("modification indices"))
 
   # sam objects (issue #517)
   if (!is.null(object@internal$sam.method)) {
@@ -195,10 +197,30 @@ modindices <- function(object,
   #    LIST$mi[ eq.idx ] <- OUT$uni$X2
   # }
 
-  # scaled?
-  # if(length(object@test) > 1L) {
-  #    LIST$mi.scaled <- LIST$mi / object@test[[2]]$scaling.factor
-  # }
+  # scaled (robust) modification indices (new in 0.7-4): the standard
+  # index is chi-square(1) only when the estimator is asymptotically
+  # efficient (and the distributional assumptions hold); whenever the
+  # object provides a sandwich meat B (robust standard errors or a scaled
+  # test statistic, as in lavTestScore()), the scaled version of Satorra
+  # (2000) is added, which for a single parameter equals the generalized
+  # ('robust') statistic: n * g_k^2 / (c' B c), with c = (-I22^{-1} I21[, k],
+  # e_k) the k-th column of the Schur complement map; all candidates share
+  # one information matrix, one meat matrix and one inverse
+  b_meat <- lav_test_meat(fit)
+  if (!is.null(b_meat)) {
+    ncand <- length(extra_idx)
+    c_mat <- matrix(0, nrow = nrow(information_1), ncol = ncand)
+    c_mat[model_idx, ] <- -i22_inv %*% i21
+    c_mat[cbind(extra_idx, seq_len(ncand))] <- 1
+    denom <- colSums(c_mat * (b_meat %*% c_mat))
+    denom[denom < .Machine$double.eps^(1 / 3)] <- as.numeric(NA)
+    mi_scaled <- rep(as.numeric(NA), length(score))
+    mi_scaled[extra_idx] <- n * (score[extra_idx] * score[extra_idx]) / denom
+    # the (standard) index of a parameter that was not identified is NA
+    mi_scaled[extra_idx][is.na(v_diag)] <- as.numeric(NA)
+    list_1$mi.scaled <- rep(as.numeric(NA), length(list_1$lhs))
+    list_1$mi.scaled[list_1$free > 0] <- mi_scaled
+  }
 
   # EPC
   d <- (-1 * n) * score
@@ -261,24 +283,71 @@ modindices <- function(object,
 
   # power?
   if (power) {
+    if (!is.numeric(delta) || length(delta) != 1L || !is.finite(delta) ||
+        delta <= 0) {
+      lav_msg_stop(gettext("delta must be a single positive number."))
+    }
+    delta_std <- lav_modindices_delta_std(delta_std)
     list_1$delta <- delta
-    # FIXME: this is using epc in unstandardized metric
-    #        this would be much more useful in standardized metric
-    #        we need a lav_standardize_all.reverse function...
-    list_1$ncp <- (list_1$mi / (list_1$epc * list_1$epc)) * (delta * delta)
+    # the ncp uses the EPC in the unstandardized metric; if delta is given
+    # in a standardized metric (delta_std), convert it to the unstandardized
+    # metric of each parameter: the standardized value is linear in the
+    # parameter (given the model-implied (residual) variances), so the
+    # per-parameter factor is the standardized value of a unit parameter
+    if (delta_std == "none") {
+      delta_raw <- rep(delta, length(list_1$lhs))
+    } else {
+      est_one <- rep(1, length(list_1$lhs))
+      if (cov_std) {
+        # the (residual) covariances are standardized using the (residual)
+        # variances, which must then hold their estimated values
+        var_idx <- which(list_1$op == "~~" & list_1$lhs == list_1$rhs &
+          list_1$exo == 0L)
+        est_one[var_idx] <- list_1$est[var_idx]
+      }
+      fac <- switch(delta_std,
+        std.lv = lav_standardize_lv(object, partable = list_1,
+          est = est_one, cov_std = cov_std),
+        std.all = lav_standardize_all(object, partable = list_1,
+          est = est_one, cov_std = cov_std),
+        std.nox = lav_standardize_all_nox(object, partable = list_1,
+          est = est_one, cov_std = cov_std)
+      ) / est_one
+      fac[!is.finite(fac) | abs(fac) < sqrt(.Machine$double.eps)] <-
+        as.numeric(NA)
+      delta_raw <- delta / fac
+    }
+    list_1$ncp <- (list_1$mi / (list_1$epc * list_1$epc)) *
+      (delta_raw * delta_raw)
     list_1$power <- 1 - pchisq(qchisq((1.0 - alpha), df = 1),
       df = 1, ncp = list_1$ncp
     )
     list_1$decision <- character(length(list_1$power))
 
     # five possibilities (Table 6 in Saris, Satorra, van der Veld, 2009)
-    mi_significant <- ifelse(1 - pchisq(list_1$mi, df = 1) < alpha,
+    # the significance of the index is judged by the scaled (robust)
+    # version when it is available; otherwise by the standard index, which
+    # is only chi-square(1) for an asymptotically efficient estimator
+    if (!is.null(list_1$mi.scaled)) {
+      mi_test <- list_1$mi.scaled
+    } else {
+      mi_test <- list_1$mi
+      if (object@Model@estimator %in% c("DWLS", "ULS")) {
+        lav_msg_warn(gettextf(
+          "the significance of the modification indices (and the decision
+           column) assumes a chi-square(1) distribution, which does not
+           hold for estimator = %s; request robust standard errors (or a
+           scaled test statistic) to obtain the scaled version.",
+          dQuote(object@Model@estimator)))
+      }
+    }
+    mi_significant <- ifelse(1 - pchisq(mi_test, df = 1) < alpha,
       TRUE, FALSE
     )
     high_power <- list_1$power > high_power
-    # FIXME: sepc.all or epc??
-    # epc.high <- abs(LIST$sepc.all) > LIST$delta
-    epc_high <- abs(list_1$epc) > list_1$delta
+    # |epc| > delta in the metric of delta (unstandardized, or the
+    # standardized metric selected by delta_std)
+    epc_high <- abs(list_1$epc) > delta_raw
 
     list_1$decision[which(!mi_significant & !high_power)] <- "(i)"
     list_1$decision[which(mi_significant & !high_power)] <- "**(m)**"
@@ -307,7 +376,15 @@ modindices <- function(object,
   list_1$upper <- list_1$lower <- NULL
 
   if (power) {
-    list_1$sepc.lv <- list_1$sepc.nox <- NULL
+    # keep only the standardized epc column in the metric of delta
+    # (sepc.all per default)
+    if (delta_std == "std.lv") {
+      list_1$sepc.all <- list_1$sepc.nox <- NULL
+    } else if (delta_std == "std.nox") {
+      list_1$sepc.lv <- list_1$sepc.all <- NULL
+    } else {
+      list_1$sepc.lv <- list_1$sepc.nox <- NULL
+    }
   }
 
   # create data.frame
@@ -338,7 +415,8 @@ modindices <- function(object,
     list_1$level <- NULL
   }
 
-  # sort?
+  # sort? (by the standard index, as before; the scaled index may be NA
+  # for some rows)
   if (sort) {
     list_1 <- list_1[order(list_1$mi, decreasing = TRUE), ]
   }
@@ -374,3 +452,28 @@ modindices <- function(object,
 # aliases
 modificationIndices <- lav_alias("modindices") # nolint
 modificationindices <- lav_alias("modindices") # nolint
+
+# canonical form of the delta_std argument of modindices():
+# FALSE/"none" (delta in the unstandardized metric), TRUE/"std.all",
+# "std.lv" or "std.nox" (delta in that standardized metric)
+lav_modindices_delta_std <- function(delta_std = FALSE) {
+  if (is.logical(delta_std) && length(delta_std) == 1L &&
+      !is.na(delta_std)) {
+    return(if (delta_std) "std.all" else "none")
+  }
+  if (is.character(delta_std) && length(delta_std) == 1L) {
+    out <- lav_keyword_canonical(tolower(delta_std))
+    if (out %in% c("none", "false", "raw", "unstandardized")) {
+      return("none")
+    } else if (out %in% c("std.all", "all", "true", "standardized")) {
+      return("std.all")
+    } else if (out %in% c("std.lv", "lv")) {
+      return("std.lv")
+    } else if (out %in% c("std.nox", "nox")) {
+      return("std.nox")
+    }
+  }
+  lav_msg_stop(gettextf(
+    "delta_std must be TRUE, FALSE or one of %s.",
+    lav_msg_view(c("std.lv", "std.all", "std.nox"), "or")))
+}

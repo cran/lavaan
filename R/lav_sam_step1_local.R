@@ -6,7 +6,7 @@ lav_sam_step1_local <- function(step1 = NULL, fit = NULL, y = NULL,
                                   m_method = "ML",
                                   lambda_correction = TRUE,
                                   lambda1_floor = "debias",
-                                  lambda2_floor = "default",
+                                  lambda2_floor = "classic",
                                   alpha_correction = 0L,
                                   twolevel_method = "h1"
                                 ),
@@ -20,42 +20,68 @@ lav_sam_step1_local <- function(step1 = NULL, fit = NULL, y = NULL,
   }
 
   # local.lambda2.floor: truncation floor for the second-order (interaction)
-  # lambda correction; "default" = historical p2/(n-1) rule, "debias" =
+  # lambda correction; "classic" = historical p2/(n-1) rule, "debias" =
   # gated bootstrap-debiased margin, or a single nonnegative number
+  # ("default" was the name of "classic" before 0.7-4; still accepted, eg
+  # for the stored local.options of older objects)
   local_lambda2_floor <- local_options[["lambda2_floor"]]
   if (is.null(local_lambda2_floor)) { # eg stored local.options of old objects
     local_lambda2_floor <- "debias"
   }
+  if (identical(local_lambda2_floor, "default")) {
+    local_lambda2_floor <- "classic"
+  }
   if (!((is.character(local_lambda2_floor) &&
          length(local_lambda2_floor) == 1L &&
-         local_lambda2_floor %in% c("default", "debias")) ||
+         local_lambda2_floor %in% c("classic", "debias")) ||
         (is.numeric(local_lambda2_floor) &&
          length(local_lambda2_floor) == 1L &&
          is.finite(local_lambda2_floor) && local_lambda2_floor >= 0))) {
     lav_msg_stop(gettext(
-      "local option lambda2_floor should be \"default\", \"debias\", or a
+      "local option lambda2_floor should be \"debias\", \"classic\", or a
        single nonnegative number."))
   }
 
   # local.lambda1.floor: truncation floor for the FIRST-order lambda
   # correction; "debias" (default) = gated bootstrap-debiased margin (a
   # strict no-op whenever the sample margin is comfortably positive; see
-  # lav_sam_veta1_floor_debias()), "default" = historical 1/(n-1) rule,
+  # lav_sam_veta1_floor_debias()), "classic" = historical 1/(n-1) rule,
   # or a single nonnegative number
   local_lambda1_floor <- local_options[["lambda1_floor"]]
   if (is.null(local_lambda1_floor)) { # eg stored local.options of old objects
     local_lambda1_floor <- "debias"
   }
+  if (identical(local_lambda1_floor, "default")) { # the old name
+    local_lambda1_floor <- "classic"
+  }
   if (!((is.character(local_lambda1_floor) &&
          length(local_lambda1_floor) == 1L &&
-         local_lambda1_floor %in% c("default", "debias")) ||
+         local_lambda1_floor %in% c("classic", "debias")) ||
         (is.numeric(local_lambda1_floor) &&
          length(local_lambda1_floor) == 1L &&
          is.finite(local_lambda1_floor) && local_lambda1_floor >= 0))) {
     lav_msg_stop(gettext(
-      "local option lambda1_floor should be \"debias\", \"default\", or a
+      "local option lambda1_floor should be \"debias\", \"classic\", or a
        single nonnegative number."))
   }
+  # local.bias.correction: "none" (default) or "plugin" (analytic plug-in
+  # correction of the small-sample attenuation of the latent correlations;
+  # see lav_sam_plugin_apply())
+  local_bias_correction <- local_options[["bias_correction"]]
+  if (is.null(local_bias_correction)) { # eg stored local.options of old objects
+    local_bias_correction <- "none"
+  }
+  if (!(is.character(local_bias_correction) &&
+        length(local_bias_correction) == 1L)) {
+    lav_msg_stop(gettext(
+      "local option bias_correction should be \"none\" or \"plugin\"."))
+  }
+  local_bias_correction <- tolower(local_bias_correction)
+  if (!local_bias_correction %in% c("none", "plugin")) {
+    lav_msg_stop(gettext(
+      "local option bias_correction should be \"none\" or \"plugin\"."))
+  }
+
   # internal (SE machinery only, see lav_sam_local_options_frozen()):
   # per-block frozen first-order truncation state, so that the perturbed
   # re-runs of the numeric jacobian channels do not re-estimate the
@@ -78,6 +104,18 @@ lav_sam_step1_local <- function(step1 = NULL, fit = NULL, y = NULL,
   }
   if (length(unlist(lavpta$vnames$lv.ind)) > 0L) {
     lv_higherorder_flag <- TRUE
+  }
+  # composites (<~): see lav_sam_comp_mm()
+  lv_composite_flag <- length(unlist(lavpta$vnames$lv.composite)) > 0L
+  if (lv_composite_flag && lv_interaction_flag) {
+    lav_msg_stop(gettext(
+      "SAM + lv interactions do not work (yet) if the model contains
+       composites (defined by the <~ operator)."))
+  }
+  if (lv_composite_flag && !sam_method %in% c("local", "fsr")) {
+    lav_msg_stop(gettextf(
+      "sam_method = \"%s\" is not available (yet) if the model contains
+       composites (defined by the <~ operator).", sam_method))
   }
 
   if (lav_verbose()) {
@@ -143,7 +181,27 @@ lav_sam_step1_local <- function(step1 = NULL, fit = NULL, y = NULL,
   # handle dummy's + higher-order + rank-deficient
   lsam_analytic_flag <- rep(TRUE, nblocks)
   l_veta <- vector("list", length = nblocks)
+  comp_list <- vector("list", length = nblocks)
   for (b in seq_len(nblocks)) {
+    # composites: a composite is an exact (error-free) function of its
+    # indicators; replace the (empty) columns of LAMBDA by the implied
+    # loadings, and set the THETA (and NU) elements of the indicators of
+    # the composites to zero (as for the observed variables that are
+    # involved in the structural part)
+    if (lv_composite_flag) {
+      comp_list[[b]] <- lav_sam_comp_mm(
+        lavmodel = lavmodel_tmp, lavpta = lavpta, b = b,
+        mm_lambda = mm_lambda[[b]], mm_theta = mm_theta[[b]]
+      )
+      if (!is.null(comp_list[[b]])) {
+        mm_lambda[[b]] <- comp_list[[b]]$lambda
+        mm_theta[[b]] <- comp_list[[b]]$theta
+        if (fit@Model@meanstructure) {
+          mm_nu[[b]][comp_list[[b]]$ov_idx, 1] <- 0
+        }
+      }
+    }
+
     # new in 0.6-10: check if any indicators are also involved
     # in the structural part; if so, set THETA row/col to zero
     # and make sure LAMBDA element is correctly set
@@ -210,7 +268,7 @@ lav_sam_step1_local <- function(step1 = NULL, fit = NULL, y = NULL,
         # eg cfsr or lv interactions: no idea what to do here (yet)
         print(this_lambda)
         lav_msg_stop(gettext(
-          "LAMBDA has no full column rank. Please use sam.method = global"))
+          "LAMBDA has no full column rank. Please use sam_method = global"))
       }
     }
 
@@ -277,6 +335,7 @@ lav_sam_step1_local <- function(step1 = NULL, fit = NULL, y = NULL,
   m <- vector("list", nblocks)
   lv_names_1 <- vector("list", nblocks)
   d_std_all <- vector("list", nblocks)
+  std_flag_all <- vector("list", nblocks)
 
   # compute VETA/EETA per block
   for (b in seq_len(nblocks)) {
@@ -336,7 +395,21 @@ lav_sam_step1_local <- function(step1 = NULL, fit = NULL, y = NULL,
     if (length(lavpta$vidx$lv.interaction[[b]]) > 0L) {
       this_lambda <- this_lambda[, -lavpta$vidx$lv.interaction[[b]]]
     }
-    if (lsam_analytic_flag[b]) {
+    if (lsam_analytic_flag[b] && !is.null(comp_list[[b]])) {
+      # composites: the rows of the mapping matrix are the weights; the
+      # rows of the other variables only involve their own indicators
+      cmp <- comp_list[[b]]
+      mb <- matrix(0, ncol(this_lambda), nrow(this_lambda))
+      if (length(cmp$lv_idx) < ncol(this_lambda)) {
+        mb[-cmp$lv_idx, -cmp$ov_idx] <- lav_sam_mapping_mat(
+          mm_lambda = this_lambda[-cmp$ov_idx, -cmp$lv_idx, drop = FALSE],
+          mm_theta = mm_theta[[b]][-cmp$ov_idx, -cmp$ov_idx, drop = FALSE],
+          s = cov_1[-cmp$ov_idx, -cmp$ov_idx, drop = FALSE],
+          method = local_m_method
+        )
+      }
+      mb[cmp$lv_idx, ] <- t(cmp$wmat)
+    } else if (lsam_analytic_flag[b]) {
       mb <- lav_sam_mapping_mat(
         mm_lambda = this_lambda,
         mm_theta = mm_theta[[b]],
@@ -370,6 +443,16 @@ lav_sam_step1_local <- function(step1 = NULL, fit = NULL, y = NULL,
     if (length(dummy_ov_idx)) {
       mb[dummy_lv_idx, ] <- 0
       mb[cbind(dummy_lv_idx, dummy_ov_idx)] <- 1
+    }
+
+    # from here on, the composites are treated as the observed variables
+    # of the structural part (no measurement error, never rescaled)
+    if (!is.null(comp_list[[b]])) {
+      comp_lv_idx <- comp_list[[b]]$lv_idx
+      if (lv_higherorder_flag) {
+        comp_lv_idx <- match(lv_names_b[comp_lv_idx], lv_names1)
+      }
+      dummy_lv_idx <- c(dummy_lv_idx, comp_lv_idx)
     }
 
     # here, we remove the lv.interaction row(s) from Mb
@@ -523,6 +606,15 @@ lav_sam_step1_local <- function(step1 = NULL, fit = NULL, y = NULL,
         veta[[b]] <- t(veta[[b]] / d_std) / d_std
       }
     }
+    # which variables were rescaled? (d_std may be (numerically) one)
+    std_flag <- rep(FALSE, length(d_std))
+    if (fit@Options$std.lv) {
+      std_flag[] <- TRUE
+      if (length(dummy_lv_idx1) > 0L) {
+        std_flag[dummy_lv_idx1] <- FALSE
+      }
+    }
+    std_flag_all[[b]] <- std_flag
     d_std_all[[b]] <- d_std
     colnames(veta[[b]]) <- rownames(veta[[b]]) <- lv_names1
 
@@ -758,9 +850,11 @@ lav_sam_step1_local <- function(step1 = NULL, fit = NULL, y = NULL,
     attr(veta, "res.slopes") <- res_slopes
     attr(veta, "cov.x") <- cov_x
     attr(veta, "mean.x") <- mean_x
-    # needed by the (analytic) conditional.x JACb in the Gamma.eta machinery
-    step1$D.STD <- d_std_all
   }
+  # the rescaling factors of std.lv = TRUE (1 = not rescaled): needed by the
+  # (analytic) JACb in the Gamma.eta machinery
+  step1$D.STD <- d_std_all
+  step1$STD.FLAG <- std_flag_all
 
   # store EETA/VETA/M/alpha/lambda
   step1$VETA     <- veta
@@ -796,6 +890,17 @@ lav_sam_step1_local <- function(step1 = NULL, fit = NULL, y = NULL,
   # store also sam.method and local.options
   step1$sam.method <- sam_method
   step1$local.options <- local_options
+  # predicted small-sample attenuation of the latent correlations (blockwise
+  # step 1 with one factor per measurement block; NULL outside its scope);
+  # reported by summary() and lavInspect(, "sam.attenuation")
+  step1$ATTEN <- lav_sam_attenuation(step1 = step1, fit = fit,
+                                     local_m_method = local_m_method,
+                                     sam_method = sam_method)
+  # optional plug-in correction of the attenuation (VETA <- VETA * F); the
+  # numeric-jacobian re-runs skip this (see lav_sam_local_options_frozen())
+  if (local_bias_correction == "plugin") {
+    step1 <- lav_sam_plugin_apply(step1 = step1, fit = fit)
+  }
 
   if (lav_verbose()) {
     cat("done.\n")
@@ -804,6 +909,60 @@ lav_sam_step1_local <- function(step1 = NULL, fit = NULL, y = NULL,
   step1
 }
 
+
+# composites (<~) in the local SAM approach. A composite is an exact
+# function of its indicators (C = w'x), so that
+#  - its row in the mapping matrix M contains the weights (w'),
+#  - there is no measurement error to remove: the THETA elements of its
+#    indicators are set to zero (in the lavaan representation, they hold the
+#    (co)variances of the indicators of the composite: the T matrix),
+#  - the loadings that are implied for its indicators are T w (w'Tw)^-1
+#    (so that M %*% LAMBDA = I).
+# Returns NULL if block b has no composites; otherwise a list with the
+# indices of the composites (lv_idx, the columns of LAMBDA) and of their
+# indicators (ov_idx), the weights (wmat, a column per composite), and the
+# adapted LAMBDA and THETA matrices
+lav_sam_comp_mm <- function(lavmodel = NULL, lavpta = NULL, b = 1L,
+                            mm_lambda = NULL, mm_theta = NULL) {
+  lv_idx <- lavpta$vidx$lv.composite[[b]]
+  if (length(lv_idx) == 0L) {
+    return(NULL)
+  }
+  mm_in_block <- seq_len(lavmodel@nmat[b]) + cumsum(c(0, lavmodel@nmat))[b]
+  wmat_idx <- mm_in_block[names(lavmodel@GLIST)[mm_in_block] == "wmat"]
+  wmat <- lavmodel@GLIST[[wmat_idx]][, lv_idx, drop = FALSE]
+  ov_idx <- which(rowSums(wmat != 0) > 0L)
+  tmat <- mm_theta[ov_idx, ov_idx, drop = FALSE]
+  w_c <- wmat[ov_idx, , drop = FALSE]
+  wtw <- t(w_c) %*% tmat %*% w_c
+  lambda_c <- try(tmat %*% w_c %*% solve(wtw), silent = TRUE)
+  if (inherits(lambda_c, "try-error")) {
+    lambda_c <- tmat %*% w_c %*% MASS::ginv(wtw)
+  }
+  mm_lambda[ov_idx, lv_idx] <- lambda_c
+  mm_theta[ov_idx, ] <- 0
+  mm_theta[, ov_idx] <- 0
+  list(lv_idx = lv_idx, ov_idx = ov_idx, wmat = wmat,
+       lambda = mm_lambda, theta = mm_theta)
+}
+
+# the noniterative estimators (for the measurement blocks, see mm_args) with
+# an influence function of their own: the jacobian of the complete
+# estimation map over the sample moments (see lav_noniter_influence()); the
+# information-based influence of the iterative estimators does not apply
+lav_sam_noniter_estimators <- c("MGM", "IV", "JS", "JSA")
+
+# is the estimator= value (as given by the user, in mm_args or as a common
+# option) one of these noniterative estimators? (mgm_only: MGM only)
+lav_sam_noniter_flag <- function(estimator = NULL, mgm_only = FALSE) {
+  if (!is.character(estimator) || length(estimator) != 1L) {
+    return(FALSE)
+  }
+  mgm <- c("mgm", "guttman", "gutman", "gutmann", "guttman1952")
+  other <- c("iv", "miiv", "miiv.2sls", "js", "jsa", "james.stein",
+             "james.stein.aggregated")
+  tolower(estimator) %in% (if (mgm_only) mgm else c(mgm, other))
+}
 
 # Memory-lean Gamma.eta for group g: JAC %*% Gamma %*% t(JAC) without ever
 # forming the p* x p* observed Gamma. Returns NULL when the (continuous, simple)
@@ -930,7 +1089,8 @@ lav_sam_meas_keep_idx <- function(pt_1, ov_names, lavmodel, lv_ind,
     dedup_key <- pt_1$free
   }
   dup <- duplicated(dedup_key)
-  lambda_idx <- which(pt_1$op == "=~" & pt_1$free > 0L & !dup)
+  # (including the weights of the composites)
+  lambda_idx <- which(pt_1$op %in% c("=~", "<~") & pt_1$free > 0L & !dup)
   theta_idx  <- which(pt_1$op == "~~" & pt_1$free > 0L & !dup &
                       pt_1$lhs %in% ov_names & pt_1$rhs %in% ov_names)
   nu_idx <- integer(0L)
@@ -1025,6 +1185,12 @@ lav_sam_local_options_frozen <- function(step1) {
                step1$lambda1_star_used, "lambda1")
   freeze_order(step1$lambda2_kappa, step1$lambda2_floor_used,
                step1$lambda2_star_used, "lambda2")
+  # the plug-in correction factor is conditioned on: the re-runs return the
+  # uncorrected latent moments, and the jacobian rows are rescaled by the
+  # (frozen) factor afterwards (lav_sam_plugin_jac_scale())
+  if (!is.null(lo[["bias_correction"]])) {
+    lo[["bias_correction"]] <- "none"
+  }
   lo
 }
 
@@ -1171,6 +1337,65 @@ lav_sam_jacb_cont_g <- function(mb, meanstructure) {
     jb <- lav_mat_bdiag(mb, jb)
   }
   jb
+}
+
+# std.lv = TRUE: the latent moments of group g are standardized,
+#   r_ij = v_ij / (d_i d_j),   m*_i = m_i / d_i,   d_i = sqrt(v_ii)
+# (d_i = 1 for the variables that are not rescaled: the observed variables
+# and the composites of the structural part), so that
+#   d r_ij = d v_ij / (d_i d_j) - (r_ij / 2) (d v_ii / v_ii + d v_jj / v_jj)
+#   d m*_i = d m_i / d_i - (m*_i / 2) (d v_ii / v_ii)
+# and the rows of the variances of the standardized variables are zero (a
+# unit variance is a constant). The numeric channels (JACc, and the JACb of
+# the categorical and latent interaction settings) re-run
+# lav_sam_step1_local(), and include this chain already; the analytic
+# (continuous) JACb is the jacobian of the unstandardized moments, and needs
+# it explicitly. (Before 0.7-4, this chain was missing: with std.lv = TRUE,
+# Gamma.eta mixed the two metrics, and the local standard errors and the
+# structural test were affected.)
+lav_sam_jacb_std_g <- function(jacb, step1, g, meanstructure) {
+  d_std <- step1$D.STD[[g]]
+  std_flag <- step1$STD.FLAG[[g]]
+  if (is.null(d_std) || is.null(std_flag) || !any(std_flag)) {
+    return(jacb)
+  }
+  nfac <- length(d_std)
+  pstar <- nfac * (nfac + 1L) / 2L
+  if (nrow(jacb) != pstar + (if (meanstructure) nfac else 0L)) {
+    return(jacb) # should not happen
+  }
+  std_flag <- as.numeric(std_flag)
+  # vech positions (row/col index of every element, and of the diagonal)
+  idx <- lav_mat_vech_rev(seq_len(pstar))
+  r_idx <- row(idx)[lower.tri(idx, diag = TRUE)]
+  c_idx <- col(idx)[lower.tri(idx, diag = TRUE)]
+  d_pos <- diag(idx)
+  off <- if (meanstructure) nfac else 0L
+
+  jc <- jacb[off + seq_len(pstar), , drop = FALSE] / (d_std[r_idx] * d_std[c_idx])
+  jv <- jc[d_pos, , drop = FALSE] # d v_ii / v_ii
+  r_vech <- lav_mat_vech(step1$VETA[[g]])
+  # plug-in bias correction: step1$VETA holds the corrected correlations
+  # (VETA * F), but the standardization chain needs the uncorrected ones
+  # (the rows of the jacobian are multiplied by F afterwards, see
+  # lav_sam_plugin_jac_scale())
+  atten <- step1$ATTEN
+  if (!is.null(atten) && isTRUE(attr(atten, "corrected")) &&
+      g <= length(atten) && !is.null(atten[[g]]) &&
+      isTRUE(atten[[g]]$corrected) && !is.null(atten[[g]]$factor)) {
+    f_vech <- lav_mat_vech(atten[[g]]$factor)
+    if (length(f_vech) == length(r_vech) && all(f_vech > 0)) {
+      r_vech <- r_vech / f_vech
+    }
+  }
+  out <- jc - (r_vech / 2) * (std_flag[r_idx] * jv[r_idx, , drop = FALSE] +
+                              std_flag[c_idx] * jv[c_idx, , drop = FALSE])
+  if (meanstructure) {
+    jm <- jacb[seq_len(nfac), , drop = FALSE] / d_std
+    jm <- jm - (drop(step1$EETA[[g]]) / 2) * (std_flag * jv)
+    out <- rbind(jm, out)
+  }
+  out
 }
 
 # Continuous JACb for one group g under conditional.x. Rows follow the
@@ -1383,10 +1608,11 @@ lav_sam_step1_local_jac <- function(step1 = NULL, fit = NULL, p_only = FALSE,
         # DWLS/ULS: WLS.V holds the diagonal of the weight matrix
         mm_jac <- mm_e_inv %*% t(mm_wls_v * mm_delta_1)
       }
-    } else if (fit_mm_block@Options$estimator == "MGM") {
-      # influence of the (noniterative) MGM estimator: the (analytic)
+    } else if (fit_mm_block@Options$estimator %in%
+               lav_sam_noniter_estimators) {
+      # influence of the noniterative estimators (MGM, IV, JS, JSA): the
       # jacobian of the complete estimation map over the block moments
-      # (numeric fallback inside), rows already in the unconstrained
+      # (analytic if available, numeric otherwise), rows already in the unconstrained
       # order. There is no expected/observed information choice here: the
       # realized jacobian IS the influence, for both se = "twostep.robust"
       # (p_only) and se = "local"
@@ -1409,7 +1635,11 @@ lav_sam_step1_local_jac <- function(step1 = NULL, fit = NULL, p_only = FALSE,
       #     observed/ADF Gamma it is later sandwiched with in Gamma.eta =
       #     JAC . Gamma . JAC'. So local MUST use observed (do not "unify" this
       #     with the twostep.robust choice).
-      if (p_only && fit@Options$information[1] == "expected") {
+      # (a block with composites: always OBSERVED; the covariances of the
+      # indicators of the composites are fixed to their sample values, and
+      # the expected information does not give the influence of the weights)
+      if (p_only && fit@Options$information[1] == "expected" &&
+          !any(fit_mm_block@ParTable$op == "<~")) {
         mm_inv_observed <- lavTech(lav_sam_block_unbound(fit_mm_block),
                                    "inverted.information.expected")
       } else {
@@ -1574,6 +1804,7 @@ lav_sam_step1_local_jac <- function(step1 = NULL, fit = NULL, p_only = FALSE,
   } else { # no latent interactions
     jacb <- lav_sam_jacb_cont_g(step1$M[[g]], lavmodel@meanstructure)
     jacb <- lav_sam_jacb_lambda1_g(jacb, step1, g)
+    jacb <- lav_sam_jacb_std_g(jacb, step1, g, lavmodel@meanstructure)
   }
 
   # JACc: jacobian of vech(VETA) = f(theta.mm), keeping vech(S) fixed
@@ -1605,6 +1836,9 @@ lav_sam_step1_local_jac <- function(step1 = NULL, fit = NULL, p_only = FALSE,
                                    lavmodel@meanstructure)
     jac <- jac + (jacpsi %*% jaca_psi)
   }
+
+  # plug-in bias correction: the latent moments are VETA * F
+  jac <- lav_sam_plugin_jac_scale(jac, step1, g)
 
   if (return_jac) {
     attr(jac, "JACa") <- jaca
@@ -2104,8 +2338,9 @@ lav_sam_step1_local_jac_mg <- function(step1 = NULL, fit = NULL,
       mm_e_inv  <- attr(tmp, "E.inv")
       mm_delta  <- attr(tmp, "Delta")
       mm_wls_v  <- attr(tmp, "WLS.V")
-    } else if (fit_mm_block@Options$estimator == "MGM") {
-      # influence of the (noniterative) MGM estimator: ONE stacked jacobian
+    } else if (fit_mm_block@Options$estimator %in%
+               lav_sam_noniter_estimators) {
+      # influence of the noniterative estimators: ONE stacked jacobian
       # of the complete estimation map over the statistics of all groups
       # (rows already in the unconstrained order; across-group equality
       # constraints show up as nonzero columns in the other groups' blocks),
@@ -2128,7 +2363,11 @@ lav_sam_step1_local_jac_mg <- function(step1 = NULL, fit = NULL,
       # (p_only; Yuan & Chan asymptotic sandwich, honoring the information
       # option), OBSERVED for se = "local"/"ij" (infinitesimal jackknife =
       # empirical sandwich, coherent with the observed/ADF Gamma).
-      if (p_only && fit@Options$information[1] == "expected") {
+      # (a block with composites: always OBSERVED; the covariances of the
+      # indicators of the composites are fixed to their sample values, and
+      # the expected information does not give the influence of the weights)
+      if (p_only && fit@Options$information[1] == "expected" &&
+          !any(fit_mm_block@ParTable$op == "<~")) {
         mm_inv_observed <- lavTech(lav_sam_block_unbound(fit_mm_block),
                                    "inverted.information.expected")
       } else {
@@ -2194,7 +2433,8 @@ lav_sam_step1_local_jac_mg <- function(step1 = NULL, fit = NULL,
           # DWLS/ULS: WLS.V holds the diagonal of the weight matrix
           mm_jac <- w_g * (mm_e_inv %*% t(wv * mm_delta[[g]]))
         }
-      } else if (fit_mm_block@Options$estimator == "MGM") {
+      } else if (fit_mm_block@Options$estimator %in%
+               lav_sam_noniter_estimators) {
         # slice group g's columns out of the stacked MGM influence
         mm_jac <- mm_jac_mgm[,
           (mm_stat_offset[g] + 1L):mm_stat_offset[g + 1L], drop = FALSE]
@@ -2299,6 +2539,8 @@ lav_sam_step1_local_jac_mg <- function(step1 = NULL, fit = NULL,
     for (g in seq_len(ngroups)) {
       jacb_list[[g]] <- lav_sam_jacb_lambda1_g(
         lav_sam_jacb_cont_g(step1$M[[g]], meanstructure), step1, g)
+      jacb_list[[g]] <- lav_sam_jacb_std_g(jacb_list[[g]], step1, g,
+                                           meanstructure)
     }
   }
   jacb <- lav_mat_bdiag(jacb_list)
@@ -2344,6 +2586,9 @@ lav_sam_step1_local_jac_mg <- function(step1 = NULL, fit = NULL,
   for (g in seq_len(ngroups)) {
     r_idx <- (veta_offset[g] + 1L):veta_offset[g + 1L]
     c_idx <- (stat_offset[g] + 1L):stat_offset[g + 1L]
+    # plug-in bias correction: the latent moments of group g are VETA_g * F_g
+    jac_full[r_idx, ] <- lav_sam_plugin_jac_scale(
+      jac_full[r_idx, , drop = FALSE], step1, g)
     jac[[g]] <- jac_full[r_idx, c_idx, drop = FALSE]
 
     other_c <- if (stat_tot > length(c_idx)) {

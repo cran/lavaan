@@ -36,13 +36,22 @@ lav_step00_parameters <- function(matchcall = NULL,
       auto.var        = TRUE,
       auto.cov.lv.x   = TRUE,
       auto.cov.y      = TRUE,
+      # random slopes are correlated with the other random effects of the
+      # between level, unless we mimic Mplus (see lav_pt_flat_cov_rv())
+      auto.cov.rv     = !(is.character(ddd$mimic) &&
+                          tolower(ddd$mimic[1]) == "mplus"),
       auto.th         = TRUE,
       auto.delta      = TRUE,
       auto.efa        = TRUE
     )
+    # the user may have used the snake_case spelling (auto_cov_y = FALSE);
+    # compare the canonical (dotted) option names, otherwise the default
+    # below silently overrides the user's choice
+    mc_names <- lav_option_names(names(mc))
     for (dflt_i in seq_along(defaults)) {
       argname <- names(defaults)[dflt_i]
-      if (is.null(mc[[argname]])) {
+      user_idx <- which(mc_names == argname)
+      if (length(user_idx) == 0L || is.null(mc[[user_idx[1L]]])) {
         mc[[argname]] <- defaults[[dflt_i]]
         ddd[[argname]] <- defaults[[dflt_i]]
       }

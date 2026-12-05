@@ -790,36 +790,32 @@ lav_sem_miiv_kclass_solve <- function(s_xx = NULL, s_xy = NULL,
   list(amat = amat, bvec = bvec, beta = beta, cxx_z = cxx_z, cxy_z = cxy_z)
 }
 
-# per-equation overidentification statistic T_2NT (Maydeu-Olivares,
-# Fisher, Bollen & Rosseel, eq. 25-27), valid for any k-class estimator;
-# for 2SLS the adjustment term vanishes (first-order conditions) and the
-# statistic reduces to Sargan's J. With Omega = psi * S_zz the statistic
-# simplifies to
-#     T = (N/psi) * ( g' S_zz^{-1} g - h' amat1^{-1} h )
-# with g = s_zy - S_zx beta, h = S_xz S_zz^{-1} g, and amat1 the 2SLS
-# information S_xz S_zz^{-1} S_zx; psi is the ML (divisor N) residual
-# variance (paper eq. 15). df = nz - nx.
-lav_sem_miiv_t2nt <- function(s_zz = NULL, s_zx = NULL, s_xz = NULL,
-                              g = NULL, psi = NULL, nobs = NULL) {
+# per-equation overidentification test for the k-class (LIML/FULLER)
+# estimators: the Anderson & Rubin (1949) likelihood-ratio statistic
+#     LR = N log(lambda)
+# with lambda the smallest generalized eigenvalue of the LIML problem
+# (the minimized variance ratio). It is the ML chi-square statistic of
+# the single-equation instrumental-variables regression model (y ~ x,
+# x ~ z, y ~~ x) fitted with the normal likelihood, and it applies to
+# Fuller as well (Fuller only shifts k, not lambda). df = nz - nx.
+#
+# NOTE: the normal-theory 'adjusted Sargan' form T = (N/psi_k) *
+# (g' S_zz^{-1} g - h' amat1^{-1} h) evaluated at the k-class solution
+# is NOT a LIML statistic: the bracket is the minimized 2SLS criterion
+# (the correction is a Newton step of a quadratic), so T equals the 2SLS
+# Sargan numerator divided by the k-class residual variance, which is
+# (markedly) conservative with many instruments.
+lav_sem_miiv_kclass_lr <- function(lambda = NULL, nz = NULL, nx = NULL,
+                                   nobs = NULL) {
   out <- rep(as.numeric(NA), 3L)
   names(out) <- c("stat", "df", "pvalue")
-  nz <- nrow(s_zx)
-  nx <- ncol(s_zx)
   df <- nz - nx
   out["df"] <- df
-  if (df < 1L) {
+  if (df < 1L || is.na(lambda)) {
     return(out)
   }
-  u <- lav_mat_sym_solve_spd(s_zz, g)
-  h <- s_xz %*% u
-  amat1 <- s_xz %*% lav_mat_sym_solve_spd(s_zz, s_zx)
-  stat <- (nobs / psi) *
-    (sum(g * u) - drop(crossprod(h, solve(amat1, h))))
-  # the adjustment is a projection: the statistic is nonnegative in exact
-  # arithmetic; clamp numerical noise
-  if (stat < 0) {
-    stat <- 0
-  }
+  # lambda >= 1 (clamped at estimation time); stat is nonnegative
+  stat <- nobs * log(lambda)
   out["stat"] <- stat
   out["pvalue"] <- pchisq(stat, df, lower.tail = FALSE)
   out
@@ -981,19 +977,48 @@ lav_sem_miiv_utils_jack_eqs <- function(eqs = NULL, # one block only
 #   nobs-weighted averages of ybar - xbar' beta(pooled), and their rows
 #   chain through d theta.
 #
+# - categorical data: the chain is computed over the complete vech(S) of
+#   each block (diagonal included), and then mapped to the moment layout
+#   [thresholds, variances of the numeric variables, off-diagonal
+#   elements]: the unit variance of an ordered variable is not a sample
+#   statistic and its column is dropped; the intercepts are not
+#   first-stage parameters (their rows are zero).
+# - categorical data with free scaling factors ('sc', the output of
+#   lav_sem_miiv_scale(); 'lavh1' must then hold the RESCALED statistics
+#   S* = D^{-1} S D^{-1} used by the first stage): the chain rule over
+#   the rescaling. An off-diagonal element s*_ij = s_ij / (d_i d_j)
+#   depends on s_ij and on the scaling factors; the diagonal element of an
+#   ordered variable, 1 / d_i^2, only on its scaling factor; and the
+#   scaling factors depend on the thresholds (sc$jac). Use force_pool =
+#   TRUE: the per-equation Jacobians have no column for the diagonal
+#   element of an ordered variable.
+#
 # Returns ntheta1 x sum(md), or NULL when the configuration is not
-# covered (pooling + categorical data); external instruments and the
-# raw-data engine (no eq$k_mat) must be excluded by the caller.
+# covered; external instruments and the raw-data engine (no eq$k_mat)
+# must be excluded by the caller.
 lav_sem_miiv_jack_analytic <- function(eqs = NULL, lavmodel = NULL,
                                        lavpartable = NULL, lavdata = NULL,
                                        lavh1 = NULL,
                                        free_directed_idx = integer(0L),
                                        con = NULL, x = NULL,
-                                       md = NULL, moff = NULL) {
+                                       md = NULL, moff = NULL,
+                                       force_pool = FALSE, sc = NULL) {
   nblocks <- lavmodel@nblocks
   ntheta1 <- length(free_directed_idx)
   ntot <- sum(md)
-  meanstructure <- lavmodel@meanstructure
+  categorical <- lavmodel@categorical
+  # categorical data: no intercept rows, and the chain is first computed
+  # over the complete vech(S) of each block
+  meanstructure <- lavmodel@meanstructure && !categorical
+  ntot_out <- ntot
+  moff_out <- moff
+  if (categorical) {
+    pstar_all <- vapply(seq_len(nblocks), function(b) {
+      as.integer(lavmodel@nvar[b] * (lavmodel@nvar[b] + 1L) / 2L)
+    }, integer(1L))
+    moff <- cumsum(c(0L, pstar_all))
+    ntot <- sum(pstar_all)
+  }
 
   # pooling active? (mirror lav_sem_miiv_apply_directed_pool)
   all_gcol <- integer(0L)
@@ -1013,23 +1038,21 @@ lav_sem_miiv_jack_analytic <- function(eqs = NULL, lavmodel = NULL,
     }
   }
   pool_active <- anyDuplicated(all_gcol) > 0L || !is.null(con) ||
-    anyDuplicated(all_int) > 0L
+    (!categorical && anyDuplicated(all_int) > 0L) || force_pool
 
   if (!pool_active) {
     # block-diagonal assembly of the per-equation Jacobians
-    jac <- matrix(0, nrow = ntheta1, ncol = ntot)
+    jac <- matrix(0, nrow = ntheta1, ncol = ntot_out)
     for (b in seq_len(nblocks)) {
-      jac[, moff[b] + seq_len(md[b])] <- lav_sem_miiv_utils_jack_eqs(
+      jac[, moff_out[b] + seq_len(md[b])] <- lav_sem_miiv_utils_jack_eqs(
         eqs = eqs, block = b, lavmodel = lavmodel,
         lavpartable = lavpartable, free_directed_idx = free_directed_idx
       )
     }
     return(jac)
   }
-
-  # pooled chain: continuous moments engine only
-  if (lavmodel@categorical) {
-    return(NULL)
+  if (length(all_gcol) == 0L) {
+    return(matrix(0, nrow = ntheta1, ncol = ntot_out))
   }
 
   # 1. the pooled system D (same accumulation as
@@ -1214,7 +1237,41 @@ lav_sem_miiv_jack_analytic <- function(eqs = NULL, lavmodel = NULL,
     }
   }
 
-  jac
+  if (!categorical) {
+    return(jac)
+  }
+
+  # 6. categorical data: from vech(S) to the moment layout, including the
+  #    chain rule over the rescaling (free scaling factors)
+  out <- matrix(0, nrow = ntheta1, ncol = ntot_out)
+  for (b in seq_len(nblocks)) {
+    nvar_b <- lavmodel@nvar[b]
+    lay <- lav_sem_miiv_cat_layout(nvar = nvar_b,
+                                   th_idx = lavmodel@th.idx[[b]])
+    diag_idx <- lav_mat_diagh_idx(nvar_b)
+    jac_b <- jac[, moff[b] + seq_len(pstar_all[b]), drop = FALSE]
+    d_b <- if (is.null(sc)) rep(1, nvar_b) else sc$d_list[[b]]
+    a_off <- lav_mat_vech(tcrossprod(1 / d_b), diagonal = FALSE)
+    out[, moff_out[b] + lay$off_pos] <-
+      jac_b[, -diag_idx, drop = FALSE] * rep(a_off, each = ntheta1)
+    if (lay$nnum > 0L) {
+      out[, moff_out[b] + lay$var_pos] <-
+        jac_b[, diag_idx[lay$num_idx], drop = FALSE]
+    }
+    if (!is.null(sc)) {
+      cov_b <- lavh1$implied$cov[[b]] # rescaled
+      for (i in which(sc$block == b)) {
+        v <- sc$var[i]
+        e_mat <- matrix(0, nvar_b, nvar_b)
+        e_mat[v, ] <- 1
+        e_mat[, v] <- 1
+        e_mat[v, v] <- 2
+        ds_dd <- -lav_mat_vech(e_mat * cov_b) / sc$est[i]
+        out <- out + tcrossprod(jac_b %*% ds_dd, sc$jac[i, ])
+      }
+    }
+  }
+  out
 }
 
 
@@ -1277,7 +1334,11 @@ lav_sem_miiv_browne_test <- function(y_idx = integer(0L), x_idx = integer(0L),
   p_x <- nth + as.vector(moment_idx_mat[cbind(rep(i_idx, times = p),
                                               rep(x_idx, each = q))])
   p_all <- c(p_y, p_x)
-  gam_p <- nacov[p_all, p_all, drop = FALSE]
+  # NA: not a sample moment (the unit variance of an ordinal variable that
+  # is both a regressor and an instrument): no sampling variability
+  ok <- !is.na(p_all)
+  gam_p <- matrix(0, length(p_all), length(p_all))
+  gam_p[ok, ok] <- nacov[p_all[ok], p_all[ok], drop = FALSE]
 
   # delta-method Jacobian of g w.r.t. those moments
   jmat <- matrix(0, q, length(p_all))

@@ -109,7 +109,9 @@ lav_sam_step1 <- function(cmd = "sem", mm_list = NULL, mm_args = list(),
   }
 
   # do we have at least 1 'regular' (measured) latent variable?
-  lv_names <- unique(unlist(fit@pta$vnames$lv.regular))
+  # (or composites, see lav_sam_get_mmlist())
+  lv_names <- unique(unlist(c(fit@pta$vnames$lv.regular,
+                              fit@pta$vnames$lv.composite)))
   if (length(lv_names) == 0L) {
     lav_msg_warn(gettext("structural model does not contain any (measured)
                           latent variables; consider using sem() instead"))
@@ -269,6 +271,15 @@ lav_sam_step1 <- function(cmd = "sem", mm_list = NULL, mm_args = list(),
     ptm$se <- NULL
     block_mm_idx[[mm]] <- mm_idx
 
+    # composites (<~): not supported by the noniterative estimators
+    if (any(ptm$op == "<~") &&
+        toupper(slot_options_mm$estimator) %in% lav_sam_noniter_estimators) {
+      lav_msg_stop(gettextf(
+        "estimator %s (in mm_args) is not available for a measurement block
+         with composites (defined by the <~ operator).",
+        toupper(slot_options_mm$estimator)))
+    }
+
     # check for categorical in PTM in this mm-block
     # (a fully continuous block is also fitted with conditional.x = TRUE
     # when the joint model is categorical + conditional.x: its statistics
@@ -400,7 +411,7 @@ lav_sam_step1 <- function(cmd = "sem", mm_list = NULL, mm_args = list(),
          approach estimates each measurement block in isolation, so every
          block must be identified by itself, even if the full model is
          identified. Consider simplifying the measurement block (eg
-         removing residual covariances), combining blocks via mm.list, or
+         removing residual covariances), combining blocks via mm_list, or
          using sem() instead.",
         lav_msg_view(mm_list[[mm]], "none"), blk_df))
     }
@@ -462,7 +473,7 @@ lav_sam_step1 <- function(cmd = "sem", mm_list = NULL, mm_args = list(),
            computed (its information matrix could not be inverted); the
            block may not be identified on its own (empirically). Consider
            simplifying the measurement block, combining blocks via
-           mm.list, or using sem() instead.",
+           mm_list, or using sem() instead.",
           lav_msg_view(mm_list[[mm]], "none")))
       }
       keep_idx <- ptm_free[ptm_idx]

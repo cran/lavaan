@@ -44,6 +44,12 @@ lav_data_update <- function(lavdata = NULL,
       if (!is.null(lavdata@weights[[g]])) {
         newdata@weights[[g]] <- lavdata@weights[[g]][boot_idx_g]
       }
+
+      # auxiliary columns (definition variables of ":~" definitions,
+      # external instruments, aux= variables): rows must stay aligned
+      if (length(lavdata@aux) >= g && !is.null(lavdata@aux[[g]])) {
+        newdata@aux[[g]] <- lavdata@aux[[g]][boot_idx_g, , drop = FALSE]
+      }
     }
 
     # Mp + nobs
@@ -96,6 +102,58 @@ lav_data_update <- function(lavdata = NULL,
         ov_names_x = lavdata@ov.names.x[[g]],
         ov_names_l = lavdata@ov.names.l[[g]]
       )
+
+      # clustered data + missing values: the missing patterns also contain
+      # the cluster structure (j.idx, j1.idx, j.freq, and the patterns of
+      # the between-level variables Zp), as in lav_data_full(); without
+      # this, every bootstrap run of a two-level model with missing = "ml"
+      # failed
+      if (lavoptions$missing != "listwise") {
+        newdata@Mp[[g]] <- lav_data_mi_patterns(new_x[[g]],
+          sort_freq = FALSE, coverage = TRUE,
+          lp = newdata@Lp[[g]]
+        )
+      }
+
+      # cluster (level-2) sampling weights: they follow the clusters
+      old_lp <- lavdata@Lp[[g]]
+      if (!is.null(old_lp$cluster_weights)) {
+        new_lp <- newdata@Lp[[g]]
+        # weight of each (new) observation
+        if (!is.null(boot_idx)) {
+          wt_obs <- old_lp$cluster_weights[
+            old_lp$cluster.idx[[2]][boot_idx[[g]]]]
+        } else {
+          wt_obs <- old_lp$cluster_weights[old_lp$cluster.idx[[2]]]
+        }
+        # one weight per (new) cluster
+        first_idx <- match(seq_len(new_lp$nclusters[[2]]),
+                           new_lp$cluster.idx[[2]])
+        newdata@Lp[[g]]$cluster_weights <- wt_obs[first_idx]
+        newdata@Lp[[g]]$cluster_weights_name <- old_lp$cluster_weights_name
+      }
+
+      # level-1 sampling weights (two-level): they follow the observations
+      # (they are already scaled; whole clusters are resampled)
+      if (!is.null(old_lp$unit_weights)) {
+        new_lp <- newdata@Lp[[g]]
+        if (!is.null(boot_idx)) {
+          unit_wt <- old_lp$unit_weights[boot_idx[[g]]]
+        } else {
+          unit_wt <- old_lp$unit_weights
+        }
+        newdata@Lp[[g]]$unit_weights <- unit_wt
+        if (old_lp$unit_weights_scaling == "cluster") {
+          newdata@Lp[[g]]$cluster_size_eff <-
+            as.numeric(new_lp$cluster.size[[2]])
+        } else {
+          newdata@Lp[[g]]$cluster_size_eff <- as.numeric(tapply(unit_wt,
+            factor(new_lp$cluster.idx[[2]],
+                   levels = seq_len(new_lp$nclusters[[2]])), sum))
+        }
+        newdata@Lp[[g]]$unit_weights_scaling <- old_lp$unit_weights_scaling
+        newdata@Lp[[g]]$unit_weights_name <- old_lp$unit_weights_name
+      }
     }
   } # g
 
@@ -197,6 +255,19 @@ lav_data_update_subset <- function(lavdata = NULL, ov_names = NULL) {
         ov_names_x = newdata@ov.names.x[[g]],
         ov_names_l = newdata@ov.names.l[[g]]
       )
+      # cluster (level-2) sampling weights (same clusters, same order)
+      if (!is.null(lavdata@Lp[[g]]$cluster_weights)) {
+        newdata@Lp[[g]]$cluster_weights <- lavdata@Lp[[g]]$cluster_weights
+        newdata@Lp[[g]]$cluster_weights_name <-
+          lavdata@Lp[[g]]$cluster_weights_name
+      }
+      # level-1 sampling weights (two-level)
+      if (!is.null(lavdata@Lp[[g]]$unit_weights)) {
+        for (el in c("unit_weights", "cluster_size_eff",
+                     "unit_weights_scaling", "unit_weights_name")) {
+          newdata@Lp[[g]][[el]] <- lavdata@Lp[[g]][[el]]
+        }
+      }
     }
   } # g
 

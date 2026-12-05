@@ -1,3 +1,19 @@
+# column indices of the bootstrap draws with a high ratio of sd() to mad()
+# (see github issue 347)
+#
+# columns that are (numerically) constant across the bootstrap draws -- eg, a
+# defined parameter that is pinned by an equality constraint -- are never
+# flagged: their ratio is either NaN (0/0), or Inf (rounding noise/0)
+lav_model_vcov_boot_outlier_idx <- function(boot_draws, crit_ratio = 5) {
+  col_sd  <- apply(boot_draws, 2L,  sd, na.rm = TRUE)
+  col_mad <- apply(boot_draws, 2L, mad, na.rm = TRUE)
+  col_scale <- pmax(1, abs(colMeans(boot_draws, na.rm = TRUE)))
+  constant_flag <- col_sd < sqrt(.Machine$double.eps) * col_scale
+  sd_mad_ratio <- col_sd / col_mad
+  # which() silently drops the NA/NaN ratios
+  which(sd_mad_ratio > crit_ratio & !constant_flag)
+}
+
 # bootstrap based NVCOV
 lav_model_nvcov_bootstrap <- function(lavmodel = NULL,
                                       lavsamplestats = NULL,
@@ -8,9 +24,8 @@ lav_model_nvcov_bootstrap <- function(lavmodel = NULL,
                                       lavcache = NULL,
                                       lavpartable = NULL) {
   # number of bootstrap draws
-  if (!is.null(lavoptions$bootstrap) &&
-      !is.null(lavoptions$bootstrap$R)) {
-    r <- as.integer(lavoptions$bootstrap$R)
+  if (!is.null(lavoptions$bootstrap)) {
+    r <- as.integer(lavoptions$bootstrap)
     stopifnot(r > 0L)
   } else {
     r <- 1000L
@@ -22,20 +37,38 @@ lav_model_nvcov_bootstrap <- function(lavmodel = NULL,
   }
 
   test <- NULL
-  coef_1 <- lav_bootstrap_internal(
-    object = NULL,
-    lavmodel = lavmodel,
-    lavsamplestats = lavsamplestats,
-    lavpartable = lavpartable,
-    lavoptions = lavoptions,
-    lavdata = lavdata,
-    r = r,
-    check_post = lavoptions$check.post,
-    type = boot_type,
-    fun = ifelse(boot_type == "bollen.stine",
-      "coeftest", "coef"
+  boot_method <- lav_bootstrap_method(lavoptions)
+  if (boot_method == "refit") {
+    coef_1 <- lav_bootstrap_internal(
+      object = NULL,
+      lavmodel = lavmodel,
+      lavsamplestats = lavsamplestats,
+      lavpartable = lavpartable,
+      lavoptions = lavoptions,
+      lavdata = lavdata,
+      r = r,
+      check_post = lavoptions$check.post,
+      type = boot_type,
+      fun = ifelse(boot_type == "bollen.stine",
+        "coeftest", "coef"
+      )
     )
-  )
+  } else {
+    # approximate the bootstrap draws, without refitting the model
+    coef_1 <- lav_bootstrap_ij(
+      lavmodel = lavmodel,
+      lavsamplestats = lavsamplestats,
+      lavdata = lavdata,
+      lavoptions = lavoptions,
+      lavpartable = lavpartable,
+      lavimplied = lavimplied,
+      lavh1 = lavh1,
+      lavcache = lavcache,
+      r = r,
+      method = boot_method,
+      check_post = lavoptions$check.post
+    )
+  }
   # warn            = -1L)
   coef_orig <- coef_1
 
@@ -75,13 +108,10 @@ lav_model_nvcov_bootstrap <- function(lavmodel = NULL,
 
   # new in 0.6-20: check for outliers, ie big difference between sd() and mad()
   # see github issue 347
-  sd_mad_ratio <- (apply(coef_1, 2,  sd, na.rm = TRUE) /
-                   apply(coef_1, 2, mad, na.rm = TRUE))
-  crit_ratio <- 5
-  if (any(sd_mad_ratio > crit_ratio)) {
+  outlier_idx <- lav_model_vcov_boot_outlier_idx(coef_1)
+  if (length(outlier_idx) > 0L) {
     names_1 <- lav_pt_labels(lavpartable, type = "free")
-    params_w_outliers <- paste(names_1[sd_mad_ratio > crit_ratio],
-                               collapse = " ")
+    params_w_outliers <- paste(names_1[outlier_idx], collapse = " ")
     lav_msg_warn(gettextf(
       "The following bootstrapped free parameters have a high (>5)
       ratio of standard deviation to median absolute deviation: %s.
@@ -231,47 +261,12 @@ lav_model_nvcov_robust_sem <- function(lavmodel = NULL,
   wls_v <- attr(e_inv, "WLS.V")
   attr(e_inv, "Delta") <- NULL
   attr(e_inv, "WLS.V") <- NULL
-  # gamma
-  gamma <- lavsamplestats@NACOV
-  if (lavmodel@estimator == "ML" &&
-    lavoptions$gamma.vcov.mplus && !lavsamplestats@NACOV.user) {
-    # 'fix' G11 part of gamma (NOTE: this is NOT needed for SB test
-    # statistic
-    for (g in 1:lavsamplestats@ngroups) {
-      gg1 <- (lavsamplestats@nobs[[g]] - 1) / lavsamplestats@nobs[[g]]
-      if (lavmodel@conditional.x) {
-        nvar <- NCOL(lavsamplestats@res.cov[[g]])
-      } else {
-        nvar <- NCOL(lavsamplestats@cov[[g]])
-      }
-      g11 <- gamma[[g]][1:nvar, 1:nvar, drop = FALSE]
-      gamma[[g]][1:nvar, 1:nvar] <- g11 * gg1
-    } # g
-  }
 
-
-  t_dvgvd <- matrix(0, ncol = ncol(e_inv), nrow = nrow(e_inv))
-  for (g in 1:lavsamplestats@ngroups) {
-    fg <- lavsamplestats@nobs[[g]] / lavsamplestats@ntotal
-    if (lavoptions$gamma.vcov.mplus) {
-      fg1 <- (lavsamplestats@nobs[[g]] - 1) / lavsamplestats@ntotal
-    } else {
-      # from 0.6 onwards, we use fg1 == fg, to be more consistent with
-      # lav_test()
-      fg1 <- fg
-    }
-    # fg twice for WLS.V, 1/fg1 once for GaMMA
-    # if fg==fg1, there would be only one fg, as in Satorra 1999 p.8
-    # t(Delta) * WLS.V %*% gamma %*% WLS.V %*% Delta
-    if (lavmodel@estimator == "DWLS" || lavmodel@estimator == "ULS") {
-      # diagonal weight matrix
-      wd <- wls_v[[g]] * delta[[g]]
-    } else {
-      # full weight matrix
-      wd <- wls_v[[g]] %*% delta[[g]]
-    }
-    t_dvgvd <- t_dvgvd + fg * fg / fg1 * crossprod(wd, gamma[[g]] %*% wd)
-  } # g
+  # the meat: sum_g f_g Delta_g' V_g Gamma_g V_g Delta_g
+  t_dvgvd <- lav_model_meat_robust_sem(
+    lavmodel = lavmodel, lavsamplestats = lavsamplestats,
+    lavoptions = lavoptions, delta = delta, wls_v = wls_v
+  )
   nvar_cov <- (e_inv %*% t_dvgvd %*% e_inv)
 
   # information.meat.hc = "HC2"/"HC3": leverage-adjust the casewise part
@@ -321,6 +316,62 @@ lav_model_nvcov_robust_sem <- function(lavmodel = NULL,
   }
 
   nvar_cov
+}
+
+# the meat of the robust `sem' sandwich: sum_g f_g Delta_g' V_g Gamma_g V_g
+# Delta_g (unit scale), from the model Jacobians (delta) and the weight
+# matrices (wls_v) per group, as returned by lav_model_info(extra = TRUE);
+# this does not need the (inverse of the) information matrix, so it is also
+# available for models that are not identified (the extended model of
+# modindices())
+lav_model_meat_robust_sem <- function(lavmodel = NULL,
+                                      lavsamplestats = NULL,
+                                      lavoptions = NULL,
+                                      delta = NULL,
+                                      wls_v = NULL) {
+  # gamma
+  gamma <- lavsamplestats@NACOV
+  if (lavmodel@estimator == "ML" &&
+    lavoptions$gamma.vcov.mplus && !lavsamplestats@NACOV.user) {
+    # 'fix' G11 part of gamma (NOTE: this is NOT needed for SB test
+    # statistic
+    for (g in 1:lavsamplestats@ngroups) {
+      gg1 <- (lavsamplestats@nobs[[g]] - 1) / lavsamplestats@nobs[[g]]
+      if (lavmodel@conditional.x) {
+        nvar <- NCOL(lavsamplestats@res.cov[[g]])
+      } else {
+        nvar <- NCOL(lavsamplestats@cov[[g]])
+      }
+      g11 <- gamma[[g]][1:nvar, 1:nvar, drop = FALSE]
+      gamma[[g]][1:nvar, 1:nvar] <- g11 * gg1
+    } # g
+  }
+
+  npar <- ncol(delta[[1]])
+  t_dvgvd <- matrix(0, ncol = npar, nrow = npar)
+  for (g in 1:lavsamplestats@ngroups) {
+    fg <- lavsamplestats@nobs[[g]] / lavsamplestats@ntotal
+    if (lavoptions$gamma.vcov.mplus) {
+      fg1 <- (lavsamplestats@nobs[[g]] - 1) / lavsamplestats@ntotal
+    } else {
+      # from 0.6 onwards, we use fg1 == fg, to be more consistent with
+      # lav_test()
+      fg1 <- fg
+    }
+    # fg twice for WLS.V, 1/fg1 once for GaMMA
+    # if fg==fg1, there would be only one fg, as in Satorra 1999 p.8
+    # t(Delta) * WLS.V %*% gamma %*% WLS.V %*% Delta
+    if (lavmodel@estimator == "DWLS" || lavmodel@estimator == "ULS") {
+      # diagonal weight matrix
+      wd <- wls_v[[g]] * delta[[g]]
+    } else {
+      # full weight matrix
+      wd <- wls_v[[g]] %*% delta[[g]]
+    }
+    t_dvgvd <- t_dvgvd + fg * fg / fg1 * crossprod(wd, gamma[[g]] %*% wd)
+  } # g
+
+  t_dvgvd
 }
 
 lav_model_nvcov_robust_sandwich <- function(lavmodel = NULL,    # nolint
@@ -834,6 +885,14 @@ lav_model_vcov <- function(lavmodel = NULL,
         use_ginv = use_ginv
       )
   } else if (se == "bootstrap") {
+    # approximate bootstrap draws (no refitting): check (outside the try())
+    # if the requested method is available for this model
+    if (lav_bootstrap_method(lavoptions) != "refit") {
+      lav_bootstrap_ij_check(
+        lavmodel = lavmodel, lavdata = lavdata, lavoptions = lavoptions,
+        method = lav_bootstrap_method(lavoptions)
+      )
+    }
     nvar_cov <- try(
       lav_model_nvcov_bootstrap(
         lavmodel = lavmodel,
@@ -1123,13 +1182,10 @@ lav_model_vcov_se <- function(lavmodel, lavpartable, vcov = NULL,
       }
       # new in 0.6-20: check for outliers, big difference between sd() and mad()
       # see github issue 347
-      sd_mad_ratio <- (apply(boot_def, 2,  sd, na.rm = TRUE) /
-                       apply(boot_def, 2, mad, na.rm = TRUE))
-      crit_ratio <- 5
-      if (any(sd_mad_ratio > crit_ratio)) {
+      outlier_idx <- lav_model_vcov_boot_outlier_idx(boot_def)
+      if (length(outlier_idx) > 0L) {
         names_1 <- colnames(boot_def)
-        def_w_outliers <- paste(names_1[sd_mad_ratio > crit_ratio],
-                                collapse = " ")
+        def_w_outliers <- paste(names_1[outlier_idx], collapse = " ")
         lav_msg_warn(gettextf(
           "The following bootstrapped defined parameters have a high (>5)
           ratio of standard deviation to median absolute deviation: %s.

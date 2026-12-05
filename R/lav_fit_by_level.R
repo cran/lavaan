@@ -218,6 +218,22 @@ lav_pt_partial_saturation <- function(lavobject, level_keep = 1L,
     }
   }
 
+  # bounds: the parameters of the target level keep their (user-specified
+  # or automatic) bounds, so that the partially saturated model imposes
+  # the same restrictions on this level as the fitted model; the saturated
+  # (and independence) rows are not bounded
+  if (!is.null(pt_user$lower) || !is.null(pt_user$upper)) {
+    if (independent || is.null(pt_keep$lower)) {
+      pt_keep$lower <- rep(-Inf, nrow(pt_keep))
+    }
+    if (independent || is.null(pt_keep$upper)) {
+      pt_keep$upper <- rep(+Inf, nrow(pt_keep))
+    }
+    pt_sat$lower <- rep(-Inf, nrow(pt_sat))
+    pt_sat$upper <- rep(+Inf, nrow(pt_sat))
+    core <- c(core, "lower", "upper")
+  }
+
   # the user parameter table may use labels in the group and level
   # columns (e.g., "g1", "within"), while the generated saturated and
   # independence partables use integer indices; map the indices to the
@@ -243,9 +259,21 @@ lav_pt_partial_saturation <- function(lavobject, level_keep = 1L,
   # other level(s); if they mix both, level-specific fit is not defined
   con_rows <- NULL
   if (!independent) {
+    mod_flag <- !pt_user$op %in% con_ops
+    keep_flag <- mod_flag & pt_user$level %in% level_keep_val
+    drop_flag <- mod_flag & !pt_user$level %in% level_keep_val
+
+    # under ceq.simple = TRUE, simple equality constraints are stored as
+    # shared positive free ids without '==' rows; reject if a free
+    # parameter is shared across levels
+    keep_free <- pt_user$free[keep_flag & pt_user$free > 0L]
+    drop_free <- pt_user$free[drop_flag & pt_user$free > 0L]
+    if (any(keep_free %in% drop_free)) {
+      return(NULL)
+    }
+
     con_idx <- which(pt_user$op %in% con_ops)
     if (length(con_idx) > 0L) {
-      mod_flag <- !pt_user$op %in% con_ops
       lab_all <- character(0L)
       if (!is.null(pt_user$plabel)) {
         lab_all <- pt_user$plabel
@@ -256,8 +284,6 @@ lav_pt_partial_saturation <- function(lavobject, level_keep = 1L,
       if (is.null(lab_user)) {
         lab_user <- rep("", nrow(pt_user))
       }
-      keep_flag <- mod_flag & pt_user$level %in% level_keep_val
-      drop_flag <- mod_flag & !pt_user$level %in% level_keep_val
       keep_syms <- c(lab_all[keep_flag], lab_user[keep_flag])
       drop_syms <- c(lab_all[drop_flag], lab_user[drop_flag])
       keep_syms <- keep_syms[nchar(keep_syms) > 0L]
@@ -308,6 +334,12 @@ lav_pt_partial_saturation <- function(lavobject, level_keep = 1L,
     }
   }
 
+  # give saturated rows distinct temporary free ids so they cannot
+  # collide with keep_rows (which may share ids under ceq.simple = TRUE)
+  sat_free_idx <- which(sat_rows$free > 0L)
+  free_offset <- max(0L, keep_rows$free, na.rm = TRUE)
+  sat_rows$free[sat_free_idx] <- free_offset + seq_along(sat_free_idx)
+
   # combine, per block; constraint rows at the end
   pt_new <- rbind(keep_rows, sat_rows)
   pt_new <- pt_new[order(pt_new$block), , drop = FALSE]
@@ -315,10 +347,12 @@ lav_pt_partial_saturation <- function(lavobject, level_keep = 1L,
     pt_new <- rbind(pt_new, con_rows)
   }
 
-  # renumber the free parameters
+  # renumber the free parameters, preserving shared ids (simple equality
+  # constraints under ceq.simple = TRUE)
   idx_free <- which(pt_new$free > 0L)
+  free_old <- pt_new$free[idx_free]
   pt_new$free <- 0L
-  pt_new$free[idx_free] <- seq_along(idx_free)
+  pt_new$free[idx_free] <- match(free_old, unique(free_old))
   pt_new$id <- seq_len(nrow(pt_new))
   rownames(pt_new) <- NULL
 
@@ -387,6 +421,58 @@ lav_object_fit_by_level <- function(object) {
 
   level_names <- c("within", "between")
 
+  # fit an auxiliary model: first with nlminb (fast if all goes well);
+  # if that fails, and the EM optimizer can handle this model, try again
+  # with EM. This matters for the saturated level in particular: its
+  # (residual) covariance matrix is often close to singular at the
+  # solution (certainly for the baseline models), and the quasi-Newton
+  # steps of nlminb then keep ending up in the inadmissible region (where
+  # the objective function is not finite), resulting in false
+  # convergence; the EM iterations never leave the admissible region.
+  # For the baseline models, we do not need a very precise solution (the
+  # baseline test statistic is typically huge), so we use a loose
+  # stopping rule, and no nlminb hand-off
+  em_ok <- (lavoptions$optim.method == "nlminb" &&
+            lavdata@ngroups == 1L && lavdata@nlevels == 2L &&
+            object@Model@estimator == "ML")
+  fit_aux <- function(pt, baseline = FALSE) {
+    em_ok_pt <- em_ok && !any(pt$op %in% c("==", "<", ">"))
+    lavoptions_1 <- lavoptions
+    if (em_ok_pt && baseline) {
+      # no need to try (much) harder: we have a fallback
+      lavoptions_1$optim.attempts <- 1L
+    }
+    fit <- try(
+      suppressWarnings(lavaan(pt,
+        slot_options      = lavoptions_1,
+        slot_sample_stats = object@SampleStats,
+        slot_data         = lavdata,
+        slot_cache        = object@Cache,
+        sloth1            = object@h1
+      )),
+      silent = TRUE
+    )
+    if (em_ok_pt && (inherits(fit, "try-error") || !fit@optim$converged)) {
+      lavoptions_2 <- lavoptions
+      lavoptions_2$optim.method <- "em"
+      if (baseline) {
+        lavoptions_2$em.args$fx_tol <- 1e-02
+        lavoptions_2$em.args$nlminb_handoff <- FALSE
+      }
+      fit <- try(
+        suppressWarnings(lavaan(pt,
+          slot_options      = lavoptions_2,
+          slot_sample_stats = object@SampleStats,
+          slot_data         = lavdata,
+          slot_cache        = object@Cache,
+          sloth1            = object@h1
+        )),
+        silent = TRUE
+      )
+    }
+    fit
+  }
+
   for (l in seq_len(lavdata@nlevels)) {
     # partially saturated model for this level
     pt_ps <- lav_pt_partial_saturation(object,
@@ -394,22 +480,12 @@ lav_object_fit_by_level <- function(object) {
       independent = FALSE
     )
     if (is.null(pt_ps)) {
-      lav_msg_warn(gettext(
-        "level-specific fit measures are not available: the model contains
-         (equality) constraints involving parameters from different
-         levels."))
-      return(list())
+      # no message here (constraints across levels are very common); the
+      # reason is reported if level-specific fit measures are explicitly
+      # requested, see lav_fit_by_level_get()
+      return(structure(list(), reason = "constraints_across_levels"))
     }
-    fit_ps <- try(
-      lavaan(pt_ps,
-        slot_options      = lavoptions,
-        slot_sample_stats = object@SampleStats,
-        slot_data         = lavdata,
-        slot_cache        = object@Cache,
-        sloth1            = object@h1
-      ),
-      silent = TRUE
-    )
+    fit_ps <- fit_aux(pt_ps, baseline = FALSE)
     if (inherits(fit_ps, "try-error") || !fit_ps@optim$converged) {
       lav_msg_warn(gettextf(
         "estimation of the partially saturated model for the %s level
@@ -422,16 +498,7 @@ lav_object_fit_by_level <- function(object) {
       level_keep = l,
       independent = TRUE
     )
-    fit_bl <- try(
-      lavaan(pt_bl,
-        slot_options      = lavoptions,
-        slot_sample_stats = object@SampleStats,
-        slot_data         = lavdata,
-        slot_cache        = object@Cache,
-        sloth1            = object@h1
-      ),
-      silent = TRUE
-    )
+    fit_bl <- fit_aux(pt_bl, baseline = TRUE)
     if (inherits(fit_bl, "try-error") || !fit_bl@optim$converged) {
       lav_msg_warn(gettextf(
         "estimation of the level-specific baseline model for the %s level
@@ -535,6 +602,12 @@ lav_fit_by_level_get <- function(object, level = NULL) {
     fit_l <- fbl[[target]]
   }
   if (is.null(fit_l)) {
+    if (identical(attr(fbl, "reason"), "constraints_across_levels")) {
+      lav_msg_stop(gettext(
+        "level-specific fit measures are not available: the model contains
+         (equality) constraints involving parameters from different
+         levels."))
+    }
     lav_msg_stop(gettextf(
       "no partially saturated model is available for the %s level.",
       target))

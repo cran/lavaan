@@ -17,8 +17,8 @@ lavPredict(object, newdata = NULL, type = "lv", method = "EBM",
            parallel = c("auto", "no", "multicore", "snow"),
            ncpus = NULL, cl = NULL,
            drop_list_single_group = TRUE,
-           mdist_draws = 2000L,
-           ...)
+           mdist_draws = 2000L, eap_args = list(),
+           local_independence = FALSE, ...)
 }
 \arguments{
 \item{object}{An object of class \code{\linkS4class{lavaan}}.}
@@ -33,14 +33,30 @@ variables in the model are computed. If \code{"ov"}, model predicted values for
 the indicators of the latent variables in the model are computed. If
 \code{"yhat"}, the estimated values for the observed indicators are computed,
 given the user-specified values for the latent variables provided by the
-\code{eta} argument.  If \code{"fy"}, densities (or probabilities) are computed
-for each observed indicator, given the user-specified values for the latent
-variables provided by the \code{eta} argument.}
+\code{eta} argument. If \code{"resid"}, the casewise residuals (the observed
+values minus the predicted values of the indicators) are computed. If
+\code{"fy"}, densities (or probabilities) are computed for each observed
+indicator, given the user-specified values for the latent variables provided
+by the \code{eta} argument.}
 \item{method}{A character string. In the linear case (when the indicators are
 continuous), the possible options are \code{"regression"} or \code{"Bartlett"}.
-In the categorical case, the two options are \code{"EBM"} for
-the Empirical Bayes Modal approach, and \code{"ML"} for the maximum
-likelihood approach. For higher-order factors (which have no observed
+In the categorical case, the options are \code{"EBM"} for
+the Empirical Bayes Modal approach (the posterior mode, also known as MAP),
+\code{"EAP"} for the Expected A Posteriori approach (the posterior mean,
+obtained by numerical integration; see \code{eap_args}), and \code{"ML"}
+for the maximum likelihood approach. The posterior mean is the Bayes
+estimator under squared loss, so the EAP scores have the smallest mean
+squared error with respect to the true scores; the EBM scores are cheaper
+and coincide with the EAP scores when the posterior is symmetric. The pairs
+are synonyms: with continuous indicators,
+the default \code{"EBM"} (and \code{"EAP"}, since the posterior is then
+normal) gives the regression scores and \code{"ML"} gives
+the Bartlett scores, and with categorical indicators \code{"regression"} and
+\code{"Bartlett"} select the EBM and ML approach respectively. If the model contains residual covariances, the
+indicators that are connected by them are treated jointly: their
+contribution to the likelihood is a (bivariate or multivariate) normal
+probability, computed by a deterministic GHK simulator for blocks of three
+or more ordered indicators. For higher-order factors (which have no observed
 indicators of their own), the \code{"Bartlett"} scores are computed from the
 collapsed measurement model (regressing the observed indicators of the
 lower-order factors on the higher-order factors), as in \code{\link{sam}}.}
@@ -68,28 +84,53 @@ expression for their variance-covariance matrix exists; the transformation is
 therefore based on the empirical variance-covariance matrix of the factor
 scores, and as a result, the sample variance-covariance matrix of the
 transformed factor scores matches the model-implied variance-covariance
-matrix exactly.
-Note: standard errors (\code{se}) and \code{acov} are not available (yet) if
-\code{transform = TRUE}; if requested, they are ignored with a warning. The
-resulting factor scores are often called correlation-preserving factor
-scores.}
+matrix exactly. For factors without observed indicators (higher-order
+factors, phantom factors), the factor scores (both the regression and the
+Bartlett scores) are an exact linear function of the factor scores of the
+factors with observed indicators, and no transformation can give them the
+model-implied variance. The transformation is then applied to the factors
+with observed indicators only, and the factor scores of the other factors
+are the model-implied conditional means given these (transformed) factor
+scores: their covariances with the other factors are restored, but their
+variance is smaller than the model-implied one (a warning is issued).
+Standard errors (\code{se}) and \code{acov} are available for the transformed
+factor scores (see \code{se}), and \code{fsm} returns the factor score matrix
+that includes the transformation. The resulting factor scores are often called
+correlation-preserving factor scores.}
 \item{se}{Character. If \code{"none"}, no standard errors are computed.
 If \code{"standard"}, standard errors are computed (assuming the
 parameters of the measurement model are known). The standard errors are
-returned as an attribute. For continuous data, the (naive) standard errors are
-the same for every observation. For categorical data, where the factor scores
+returned as an attribute. For continuous data, the standard errors are the
+square roots of the diagonal of the prediction-error covariance matrix
+\eqn{Var(\hat\eta - \eta) = C \Sigma C' - C \Lambda \Psi - \Psi \Lambda' C' +
+\Psi}, where \eqn{C} is the factor score coefficient matrix of the scores
+that are returned (see \code{fsm}). For regression scores this is the
+conditional variance of the factors given the data, for Bartlett scores the
+usual \eqn{(\Lambda' \Theta^{-1} \Lambda)^{-1}}; for transformed scores
+(\code{transform = TRUE}), \eqn{C} includes the transformation, and the
+standard errors are those of the transformed scores. These (naive) standard
+errors are the same for every observation with the same missing-data pattern
+(and so for every observation when the data are complete). For categorical
+data, where the factor scores
 are obtained by numerical optimization (\code{method = "EBM"} or
 \code{method = "ML"}), the standard errors are based on the curvature of the
 objective at the optimum (the inverse of its Hessian, a Laplace/observed
 -information approximation) and therefore differ from one response pattern to
-the next; the result is an (nobs x nfactor) matrix per group.}
+the next; for \code{method = "EAP"}, they are the posterior standard
+deviations of the latent scores (and \code{acov} returns the posterior
+covariance matrix), obtained from the same numerical integration as the
+scores; with \code{transform = TRUE}, the sampling covariance matrix of the
+transformed scores is obtained by the delta method (the transformation is
+linear in the scores). The result is an (nobs x nfactor) matrix per group.}
 \item{acov}{Similar to the \code{"se"} argument, but optionally returns the full
 sampling covariance matrix of the factor scores as an attribute. For
 continuous data this is a single matrix per group; for categorical data it is
 a list with one (nfactor x nfactor) matrix per observation.}
 \item{label}{Logical. If TRUE, the columns in the output are labeled.}
-\item{fsm}{Logical. If TRUE, return the factor score matrix as an attribute.
-           Only for numeric data.}
+\item{fsm}{Logical. If TRUE, return the factor score matrix (the coefficient
+           matrix \eqn{C} that maps the centered indicators onto the factor
+           scores; including the transformation if \code{transform = TRUE})
+           as an attribute. Only for numeric data.}
 \item{mdist}{Logical. If TRUE, the (squared)
 Mahalanobis distances of the factor scores (if \code{type = "lv"}) or
 the casewise residuals (if \code{type = "resid"}) are returned as an
@@ -129,7 +170,10 @@ If \code{"nlminb"} (the default in 0.5), the \code{"nlminb()"} function is used
 for the optimization. If \code{"bfgs"} or \code{"BFGS"} (the default in 0.6),
 the \code{"optim()"} function is used with the BFGS method.}
 \item{eta}{An optional matrix or list, containing latent variable values
-  for each observation. Used for computations when \code{type = "ov"}.}
+  for each observation. Used for computations when \code{type = "ov"},
+  \code{"yhat"}, \code{"resid"} or \code{"fy"}; if not provided, the factor
+  scores are computed first. Ignored (with a warning) if
+  \code{type = "lv"}.}
 \item{parallel}{Character. Only used in the categorical case, where factor
   scores are computed by a per-observation numerical optimization. The options
   are \code{"no"} (serial), \code{"multicore"} (fork-based, not available on
@@ -154,6 +198,26 @@ the \code{"optim()"} function is used with the BFGS method.}
     the data is ordered categorical: the number of Monte Carlo draws per
     distinct response pattern used to approximate the expected Mahalanobis
     distances.}
+\item{eap_args}{List. Settings for the numerical integration of
+    \code{method = "EAP"} (categorical data only). For every response
+    pattern, the posterior of the latent scores is integrated by an
+    adaptive product Gauss-Hermite rule, centred at the posterior mode and
+    scaled by its Laplace covariance matrix, with \code{nodes} nodes per
+    latent dimension (by default 21, 11 or 7 for models with one, two, or
+    more latent variables). When the product grid would exceed
+    \code{max_grid} (default 5000) nodes, importance sampling from the
+    same normal approximation is used instead, with \code{draws} (default
+    2000) draws and a fixed seed (the random number generator of the
+    session is left untouched). With the defaults, models with up to four
+    latent variables use the quadrature rule.}
+\item{local_independence}{Logical. Only used if (some of) the indicators
+    are ordered categorical, and the model contains residual covariances.
+    If \code{FALSE} (the default), the indicators that are connected by
+    residual covariances are treated jointly when computing the factor
+    scores (see \code{method}). If \code{TRUE}, the residual covariances
+    are ignored, and the indicators are assumed to be independent given the
+    latent variables (local independence); this was the behavior of
+    lavaan versions before this option was introduced.}
 \item{...}{To support old argument names.}
 }
 \details{
@@ -189,6 +253,12 @@ methods, see:
 Skrondal, A., & Rabe-Hesketh, S. (2004). \emph{Generalized latent variable
 modeling: Multilevel, longitudinal, and structural equation models.} Boca
 Raton, FL: Chapman & Hall/CRC.
+
+For the (categorical) Expected A Posteriori (EAP) method, see:
+
+Bock, R. D., & Mislevy, R. J. (1982). Adaptive EAP estimation of ability
+in a microcomputer environment. \emph{Applied Psychological Measurement,
+6}(4), 431-444. \doi{10.1177/014662168200600405}
 
 For the Mahalanobis distances with ordered categorical data
 (\code{mdist = TRUE}), see:
@@ -231,6 +301,12 @@ head(lavPredict(fit, type = "ov"))
 ## for continuous indicators, the (naive) standard errors are the same
 ## for every observation
 fscores <- lavPredict(fit, se = "standard")
+attr(fscores, "se")[[1]]
+
+## correlation-preserving (transformed) factor scores: their sample
+## variance-covariance matrix matches the model-implied one, and their
+## standard errors are those of the transformed scores
+fscores <- lavPredict(fit, transform = TRUE, se = "standard")
 attr(fscores, "se")[[1]]
 
 ## for categorical indicators, the factor scores are obtained by numerical

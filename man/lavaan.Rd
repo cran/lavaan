@@ -8,8 +8,9 @@ lavaan(model = NULL, data = NULL, ordered = NULL, aux = NULL,
        sampling_weights   = NULL,
        sample_cov = NULL, sample_mean = NULL, sample_th = NULL,
        sample_nobs = NULL,
-       group = NULL, cluster = NULL, constraints = "", 
+       group = NULL, cluster = NULL, panel = NULL, constraints = "", 
        wls_v = NULL, nacov = NULL, ov_order = "model",
+       sampling_weights_cluster = NULL,
        slot_options = NULL, slot_par_table = NULL, slot_sample_stats = NULL,
        slot_data = NULL, slot_model = NULL, slot_cache = NULL,
        sloth1 = NULL,
@@ -57,10 +58,16 @@ lavaan(model = NULL, data = NULL, ordered = NULL, aux = NULL,
     model-only covariance). Binary or ordered/categorical auxiliary variables
     are not supported and are removed (with a warning).}
 \item{sampling_weights}{A variable name in the data frame containing
-    sampling weight information. Currently only available for non-clustered
-    data. Depending on the \code{sampling_weights.normalization} option, these
+    sampling weight information. Depending on the
+    \code{sampling_weights_normalization} option, these
     weights may be rescaled (or not) so that their sum equals the number of
-    observations (total or per group).}
+    observations (total or per group). In a two-level model, these are the
+    weights of the level-1 units within their cluster (see also the
+    \code{sampling_weights_cluster} argument for the weights of the
+    clusters); they must be strictly positive, and they are rescaled within
+    each cluster as determined by the \code{sampling_weights_scaling} option
+    (the \code{sampling_weights_normalization} option is then not used for
+    these weights).}
 \item{sample_cov}{Numeric matrix. A sample variance-covariance matrix.
     The rownames and/or colnames must contain the observed variable names.
     For a multiple group analysis, a list with a variance-covariance matrix
@@ -83,6 +90,31 @@ lavaan(model = NULL, data = NULL, ordered = NULL, aux = NULL,
 \item{group}{Character. A variable name in the data frame defining the groups
 in a multiple group analysis.}
 \item{cluster}{Character. A (single) variable name in the data frame defining the clusters in a two-level dataset.}
+\item{panel}{Character. If the data are long panel data (one row per
+    person and occasion), the names of the id and the time variable, as in
+    \code{panel = c(id = "pid", time = "wave")}. The data are then reshaped
+    to wide data (one row per id) before the analysis: the variable
+    \code{x} at time 3 becomes \code{x3}, so the model is written for the
+    wide variables, by name (\code{x1}, \code{x2}, \ldots) or with indexed
+    names (\code{x[t in 1:4]}, see \code{\link{model.syntax}}). An optional
+    element \code{sep} is put between the name and the time
+    (\code{sep = "_"} gives \code{x_3}). The time variable must contain
+    non-negative integers, and every id can have at most one row per
+    time; occasions without a row become missing values (use
+    \code{missing = "ml"}). Only the wide variables that the model uses
+    are created (a name may also be zero-padded, as in \code{x03}).
+    Variables that are constant within each id (time-invariant covariates,
+    and the \code{group}, \code{cluster} and \code{sampling_weights}
+    variables) are kept as a single variable; a variable that changes
+    over time must be referred to at a given time. In \code{ordered} and
+    \code{aux}, the name of a time-varying variable stands for all its
+    wide variables. The rows of the wide data are the ids, in the order of
+    their first appearance in the data. In a two-level model (with
+    \code{level:} blocks in the syntax), the data are not reshaped: every
+    row is an occasion, the id variable is the cluster variable, and the
+    model can use lagged variables (\code{y ~ y[t-1]}: the value of
+    \code{y} at the previous occasion); see the section on indexed names
+    in \code{\link{model.syntax}}.}
 \item{constraints}{Additional (in)equality constraints not yet included in the
     model syntax. See \code{\link{model.syntax}} for more information.}
 \item{wls_v}{A user provided weight matrix to be used by estimator \code{"WLS"};
@@ -109,6 +141,27 @@ in a multiple group analysis.}
     data.frame or the sample (co)variance matrix). If the \code{wls_v} 
     and/or \code{nacov} matrices are provided, this argument is currently 
     set to \code{"data"}.}
+\item{sampling_weights_cluster}{A variable name in the data frame containing
+    the sampling weights of the clusters (level-2 units). Only used for
+    two-level models (see the \code{cluster} argument). The variable must be
+    constant within each cluster, and all values must be strictly positive.
+    The cluster weights are used to weight the contribution of each cluster
+    to the (pseudo) loglikelihood; the standard errors (default
+    \code{se = "robust.huber.white"}) and the test statistic (default
+    \code{test = "yuan.bentler.mplus"}) are based on the cluster-wise
+    (weighted) scores. Depending on the \code{sampling_weights_normalization}
+    option, the cluster weights may be rescaled (or not) so that the implied
+    weights of the level-1 units (the cluster weight times the (scaled)
+    level-1 weight, if the \code{sampling_weights} argument is used; the
+    cluster weight otherwise) sum to the number of observations (total or
+    per group). In a two-level model, sampling weights (at either level) are
+    currently only available for estimator \code{"ML"} (or \code{"MLR"})
+    and the least-squares estimators (\code{"WLS"}, \code{"DWLS"},
+    \code{"ULS"} and their robust variants, but not \code{"GLS"}),
+    continuous data, and without \code{conditional_x = TRUE} or
+    random slopes. Missing data (\code{missing = "ml"}) can be combined
+    with sampling weights (at either level) for estimator \code{"ML"} (or
+    \code{"MLR"}) only.}
 \item{slot_options}{Options slot from a fitted lavaan object. If provided,
     no new Options slot will be created by this call.}
 \item{slot_par_table}{ParTable slot from a fitted lavaan object. If provided,

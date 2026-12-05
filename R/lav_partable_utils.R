@@ -198,7 +198,8 @@ lav_pt_ndat <- function(partable) {
     # composites?
     if (composites) {
       ov_cind <- lav_pt_vnames(partable, "ov.cind", block = b)
-      covar_idx <- which(partable$op == "~~" &
+      covar_idx <- which(partable$block == b &
+                         partable$op == "~~" &
                          partable$lhs %in% ov_cind &
                          partable$rhs %in% ov_cind &
                          partable$free == 0L)
@@ -281,6 +282,17 @@ lav_pt_ndat <- function(partable) {
         cor_delta <- cor_delta & !(partable$lhs %in% ov_names_x)
       }
       ndat[b] <- ndat[b] - sum(cor_delta)
+    }
+
+    # variances that are fixed to unity, where the corresponding sample
+    # statistic is one by construction (the 'unit_var' column; used by
+    # sam() for the standardized exogenous latent variables of the
+    # structural part, see lav_pt_subset_sm()): they remove a sample
+    # statistic
+    if (!is.null(partable$unit_var)) {
+      ndat[b] <- ndat[b] - sum(partable$block == b &
+        partable$op == "~~" & partable$lhs == partable$rhs &
+        partable$free == 0L & partable$unit_var == 1L)
     }
 
     # correction for conditional.x not categorical
@@ -385,7 +397,10 @@ lav_pt_add <- function(partable = NULL, add = list()) {
 
   # add copy of last row
   for (c in seq_along(partable)) {
-    if (is.integer(partable[[c]][[1]])) {
+    if (names(partable)[c] == "lag") {
+      # indexed names: no lag unless given
+      partable[[c]][nel + 1] <- NA_integer_
+    } else if (is.integer(partable[[c]][[1]])) {
       if (partable[[c]][nel] == 0L) {
         partable[[c]][nel + 1] <- 0L
       } else if (partable[[c]][nel] == 1L) {

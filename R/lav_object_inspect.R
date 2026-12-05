@@ -63,6 +63,26 @@ lav_lavaan_lavinspect <- function(object,
   # ("cov_lv" == "cov.lv"); the internal matching uses the dotted spelling
   what <- lav_keyword_canonical(what)
 
+  # casewise model classes: refuse what is derived from the (single) moment
+  # structure or the summary-statistics likelihood
+  if (lav_model_dv_flag(object@Model)) {
+    if (what %in% c("loglik.casewise", "lik.casewise") &&
+        !is.null(object@external$backend$loglik_casewise)) {
+      # supplied by the external backend
+      ll_case <- object@external$backend$loglik_casewise
+      return(if (what == "loglik.casewise") ll_case else exp(ll_case))
+    }
+    if (what %in% lav_inspect_casewise_refused(rv = FALSE)) {
+      lav_object_casewise_check(object, gettextf("lavInspect(what = %s)",
+                                                 dQuote(what, q = FALSE)))
+    }
+  } else if (lav_model_rs_flag(object@Model)) {
+    if (what %in% lav_inspect_casewise_refused(rv = TRUE)) {
+      lav_object_casewise_check(object, gettextf("lavInspect(what = %s)",
+                                                 dQuote(what, q = FALSE)))
+    }
+  }
+
   #### model matrices, with different contents ####
   if (what == "free") {
     lav_inspect_modelmatrices(object, what = "free",
@@ -146,6 +166,8 @@ lav_lavaan_lavinspect <- function(object,
     #### parameter table ####
   } else if (what == "list") {
     parTable(object)
+  } else if (what %in% c("list.unmoderated", "partable.unmoderated")) {
+    lav_pt_dv_unmoderated(parTable(object))
 
     #### bootstrap coef ####
   } else if (what %in% c("boot", "bootstrap", "boot.coef", "coef.boot")) {
@@ -518,6 +540,34 @@ lav_lavaan_lavinspect <- function(object,
       drop_list_single_group = drop_list_single_group)
 
 
+    #### rotation (efa blocks) ####
+  } else if (what == "rotation" || what == "rotation.info") {
+    lav_inspect_rotation(object, what = "rotation",
+      add_labels = add_labels,
+      drop_list_single_group = drop_list_single_group)
+  } else if (what == "rotation.matrix" || what == "rot") {
+    lav_inspect_rotation(object, what = "rotation.matrix",
+      add_labels = add_labels,
+      drop_list_single_group = drop_list_single_group)
+  } else if (what == "lv.order" || what == "rotation.order") {
+    lav_inspect_rotation(object, what = "lv.order",
+      add_labels = add_labels,
+      drop_list_single_group = drop_list_single_group)
+  } else if (what == "rotation.criterion" || what == "rotation.value") {
+    lav_inspect_rotation(object, what = "rotation.criterion",
+      add_labels = add_labels,
+      drop_list_single_group = drop_list_single_group)
+  } else if (what == "rotation.converged") {
+    lav_inspect_rotation(object, what = "rotation.converged",
+      add_labels = add_labels,
+      drop_list_single_group = drop_list_single_group)
+  } else if (what == "rotation.starts" || what == "rotation.rstarts" ||
+    what == "rotation.random.starts") {
+    lav_inspect_rotation(object, what = "rotation.starts",
+      add_labels = add_labels,
+      drop_list_single_group = drop_list_single_group)
+
+
     #### constraints ####
   } else if (what == "constraints" || what == "con") {
     lav_inspect_con(object,
@@ -750,6 +800,25 @@ lav_lavaan_lavinspect <- function(object,
          used, or this sam object was created by an older version of lavaan."))
     }
     fit_pa
+
+    # sam: predicted small-sample attenuation of the latent correlations
+    # (local sam.method, blockwise step 1; see lav_sam_attenuation())
+  } else if (what %in% c("sam.attenuation", "sam.atten")) {
+    if (is.null(object@internal$sam.method)) {
+      lav_msg_stop(gettext("this model was not fitted with sam()."))
+    }
+    out <- object@internal$sam_attenuation
+    if (is.null(out)) {
+      lav_msg_stop(gettext(
+        "no predicted attenuation available: it requires sam_method =
+         \"local\" with the ML mapping, single-level continuous complete
+         data, and at least two factors measured by congeneric blocks of
+         three or more indicators (one factor per measurement block)."))
+    }
+    if (length(out) == 1L && drop_list_single_group) {
+      out <- out[[1]]
+    }
+    out
 
     # post-checking
   } else if (what == "post.check" || what == "post") {
@@ -1475,6 +1544,79 @@ lav_inspect_case_idx <- function(object,
 # }
 #
 
+# rotation information (efa blocks): per block (group x level), and -- for
+# everything except the rotation matrix H and the factor order -- per efa
+# set. The per-set information is collected during the rotation (step 16)
+# and stored in object@internal$rotation (see lav_model_efa_rotation_info())
+lav_inspect_rotation <- function(object, what = "rotation",
+                                 add_labels = TRUE,
+                                 drop_list_single_group = FALSE) {
+  lavmodel <- object@Model
+  aligned <- !is.null(object@Options$alignment) &&
+    object@Options$alignment != "none"
+  if (!aligned && (lavmodel@nefa == 0L || is.null(object@Options$rotation) ||
+      object@Options$rotation == "none")) {
+    lav_msg_stop(gettext(
+      "no rotation was applied: the model contains no efa blocks, or
+       rotation = \"none\"."))
+  }
+  nblocks <- lavmodel@nblocks
+
+  if (what == "rotation.matrix" || what == "lv.order") {
+    # from the lavModel slots (available since 0.6-4)
+    if (what == "rotation.matrix") {
+      out <- lavmodel@H
+    } else {
+      out <- lavmodel@lv.order
+    }
+    if (length(out) != nblocks) {
+      lav_msg_stop(gettext("rotation information is not available for this
+                            object."))
+    }
+    if (add_labels) {
+      for (g in seq_len(nblocks)) {
+        mm_in_group <- (seq_len(lavmodel@nmat[g]) +
+                        cumsum(c(0, lavmodel@nmat))[g])
+        lambda_mm <- mm_in_group[which(names(lavmodel@GLIST[mm_in_group]) ==
+                                       "lambda")[1L]]
+        lv_names <- lavmodel@dimNames[[lambda_mm]][[2L]]
+        if (what == "rotation.matrix" &&
+            length(lv_names) == ncol(out[[g]])) {
+          dimnames(out[[g]]) <- list(lv_names, lv_names)
+        } else if (what == "lv.order" &&
+                   length(lv_names) == length(out[[g]])) {
+          names(out[[g]]) <- lv_names
+        }
+      }
+    }
+  } else {
+    info <- object@internal$rotation
+    if (is.null(info) || length(info) != nblocks) {
+      lav_msg_stop(gettext("rotation information is not available for this
+                            object (fitted with an older version of
+                            lavaan?)."))
+    }
+    out <- lapply(info, function(block) {
+      if (what == "rotation") {
+        block
+      } else if (what == "rotation.criterion") {
+        vapply(block, function(x) as.numeric(x$criterion), numeric(1L))
+      } else if (what == "rotation.converged") {
+        vapply(block, function(x) isTRUE(x$converged), logical(1L))
+      } else if (what == "rotation.starts") {
+        lapply(block, function(x) x$starts)
+      }
+    })
+  }
+
+  if (nblocks == 1L && drop_list_single_group) {
+    out <- out[[1L]]
+  } else if (length(object@Data@block.label) == nblocks) {
+    names(out) <- object@Data@block.label
+  }
+  out
+}
+
 # cluster info
 lav_inspect_cl_info <- function(
     object,
@@ -1622,6 +1764,7 @@ lav_inspect_rsquare <- function(object, est_std_all = NULL,
 lav_inspect_implied <- function(object,
     add_labels = FALSE, add_class = FALSE, drop_list_single_group = FALSE) {
 
+  lav_object_casewise_check(object, gettext("model-implied moments"))
   nblocks <- object@Model@nblocks
   ov_names <- object@pta$vnames$ov
   ov_names_res <- object@pta$vnames$ov.nox
@@ -2284,7 +2427,7 @@ lav_inspect_wls_est <- function(object,
 lav_inspect_wls_obs <- function(object,
     add_labels = FALSE, add_class = FALSE, drop_list_single_group = FALSE) {
 
-  return_value <- object@SampleStats@WLS.obs ### FIXME: should be in @h1??
+  return_value <- object@SampleStats@WLS.obs
 
   # two-level models (e.g., estimator = "ML"): the WLS.obs slot may not
   # be filled in; construct the observed statistic vector from the h1
@@ -2293,6 +2436,13 @@ lav_inspect_wls_obs <- function(object,
     if (length(object@h1) == 0L) {
       lav_msg_stop(gettext("h1 slot is not available; refit with h1 = TRUE"))
     }
+    return_value <- lav_model_wls_est(lavmodel = object@Model,
+      lavimplied = object@h1$implied)
+  } else if (object@Options$missing %in% c("ml", "ml.x") &&
+             length(object@h1) > 0L) {
+    # FIML: the WLS.obs slot holds the available-case statistics, but the
+    # model is fitted to (and a saturated model reproduces) the h1 (EM)
+    # statistics -- the ones lavInspect(, "sampstat") reports; use those
     return_value <- lav_model_wls_est(lavmodel = object@Model,
       lavimplied = object@h1$implied)
   }
@@ -2449,8 +2599,11 @@ lav_inspect_grad <- function(object,
     logl <- FALSE
   }
 
+  # (two-level models: no group weights, as in lav_model_est(); the
+  #  objective function is the plain sum of the group contributions)
   if (lavsamplestats@missing.flag ||
-    object@Options$estimator == "PML") {
+    object@Options$estimator == "PML" ||
+    lavdata@nlevels > 1L) {
     group_weight <- FALSE
   } else {
     group_weight <- TRUE
@@ -2473,24 +2626,23 @@ lav_inspect_grad <- function(object,
         # currently, this is just a sign switch
         dx <- -1 * dx
       } else {
-        lavpartable <- object@ParTable
-        # gradient.log = gradient.obj * (2 * tmp.n) / nclusters
-
-        if (lavdata@ngroups == 1L) {
-          tmp_n <- lavdata@Lp[[1]]$nclusters[[1]]
-          nclusters <- lavdata@Lp[[1]]$nclusters[[2]]
-          dx <- dx * (2 * tmp_n) / nclusters
-        } else {
-          group_values <- lav_pt_group_values(lavpartable)
-          for (g in seq_len(lavdata@ngroups)) {
-            tmp_n <- lavdata@Lp[[g]]$nclusters[[1]]
-            nclusters <- lavdata@Lp[[g]]$nclusters[[2]]
-            g_idx <-
-              which((lavpartable$group ==
-                group_values[g])[lavpartable$free > 0L])
-            dx[g_idx] <- dx[g_idx] * (2 * tmp_n) / nclusters
-          }
+        # gradient.logl = gradient.obj * (2 * ntotal) / nclusters
+        #
+        # the objective function is -logl / ntotal (summed over the
+        # groups), and the unit of the information matrix is the cluster
+        # (total information / total number of clusters); the scaling
+        # factor must therefore use the TOTAL number of observations and
+        # the TOTAL number of clusters, for all parameters (before 0.7-4,
+        # the group-specific counts were used for the parameters of each
+        # group, which is only correct if all groups have the same
+        # average cluster size)
+        tmp_n <- 0
+        nclusters <- 0
+        for (g in seq_len(lavdata@ngroups)) {
+          tmp_n <- tmp_n + lavdata@Lp[[g]]$nclusters[[1]]
+          nclusters <- nclusters + lavdata@Lp[[g]]$nclusters[[2]]
         }
+        dx <- dx * (2 * tmp_n) / nclusters
       }
     } else {
       # FIXME:
@@ -2502,14 +2654,23 @@ lav_inspect_grad <- function(object,
 
   # optim?
   if (optim) {
-    # 1. scale (note: divide, not multiply!)
-    if (!is.null(object@optim$parscale)) {
+    # parameter scaling: since 0.7-2, the optimizer works with the
+    # packed parameters times optim$parscale_packed; older objects
+    # scaled the free parameters (optim$parscale) before packing
+    scale_packed <- object@optim$parscale_packed
+    if (is.null(scale_packed) && !is.null(object@optim$parscale)) {
+      # 1. scale (note: divide, not multiply!)
       dx <- dx / object@optim$parscale
     }
 
     # 2. pack
     if (lavmodel@eq.constraints) {
       dx <- as.numeric(dx %*% lavmodel@eq.constraints.K)
+    }
+
+    # 3. scale (note: divide, not multiply!)
+    if (!is.null(scale_packed) && length(scale_packed) == length(dx)) {
+      dx <- dx / scale_packed
     }
     # only for PML: divide by tmp.n (to speed up convergence)
     if (lavmodel@estimator == "PML") {
@@ -3863,14 +4024,14 @@ lav_inspect_sargan <- function(object, drop_list_single_group = FALSE) {
   }
 
   # k-class estimators (LIML/FULLER): the classic Sargan statistic is
-  # replaced by the T_2NT statistic (which reduces to Sargan under 2SLS);
+  # replaced by the Anderson-Rubin likelihood-ratio statistic N log(lambda);
   # label the columns accordingly
   iv_method <- object@Options$estimator.args[["iv_method"]]
   if (is.null(iv_method)) {
     iv_method <- "2SLS"
   }
   classic_lab <- if (toupper(iv_method) %in% c("LIML", "FULLER")) {
-    "t2nt"
+    "lr"
   } else {
     "sargan"
   }

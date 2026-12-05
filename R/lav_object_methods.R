@@ -254,6 +254,7 @@ standardizedSolution <- function(object,                     # nolint
     lav_adapt_func(environment(), dotdotdot, NULL)
     # check object
     object <- lav_object_check_version(object)
+    lav_object_casewise_check(object, gettext("standardized solution"))
 
     # check type: either one of the std.* keywords, or a vector of (observed)
     # variable names, in which case only the parameters involving these
@@ -493,12 +494,12 @@ standardizedSolution <- function(object,                     # nolint
         # is a derived quantity, so the CI is computed uniformly for all rows.
         t0 <- tmp_list$est.std
         if (boot_ci_type == "bca") {
-          design <- lav_bootstrap_bca_design(object, boot_error_idx)
-          stopifnot(nrow(design) == nrow(boot_std))
-          # keep the empirical-influence design matrix, so users can retrieve
-          # it via attr(., "design") (it is computed anyway for BCa)
-          boot_bca_design <- design
-          acc <- lav_bootstrap_acceleration(boot_std, design)
+          bca <- lav_bootstrap_bca_setup(object, boot_error_idx)
+          # keep the empirical-influence design matrix (if any), so users can
+          # retrieve it via attr(., "design") (it is computed anyway for BCa)
+          boot_bca_design <- bca$design
+          acc <- lav_bootstrap_bca_acc(bca, boot_t = boot_std,
+                                       boot_coef = tmp_boot_free)
           ci <- lav_bootstrap_ci(boot_t = boot_std, t0 = t0,
             boot_ci_type = "bca", level = level, acc = acc)
         } else {
@@ -941,11 +942,10 @@ lavParameterEstimates <- function(object,                      # nolint
           # we assume that the 'ordinary' (nonparametric) bootstrap was used.
           # The empirical-influence design matrix and the acceleration/CI
           # computations are shared with lavEffects() (see lav_bootstrap.R).
-          design <- lav_bootstrap_bca_design(object, error_idx)
-          stopifnot(nrow(design) == nrow(tmp_boot))
-          # keep the design matrix, so users can retrieve it via
+          bca <- lav_bootstrap_bca_setup(object, error_idx)
+          # keep the design matrix (if any), so users can retrieve it via
           # attr(., "design") (it is computed anyway for BCa)
-          boot_bca_design <- design
+          boot_bca_design <- bca$design
 
           ci <- cbind(tmp_list$est, tmp_list$est)
 
@@ -953,7 +953,8 @@ lavParameterEstimates <- function(object,                      # nolint
           free_idx <- which(object@ParTable$free &
             !duplicated(object@ParTable$free))
           stopifnot(length(free_idx) == ncol(tmp_boot))
-          acc <- lav_bootstrap_acceleration(tmp_boot, design)
+          acc <- lav_bootstrap_bca_acc(bca, boot_t = tmp_boot,
+                                       boot_coef = tmp_boot)
           ci[free_idx, ] <- lav_bootstrap_ci(
             boot_t = tmp_boot, t0 = tmp_list$est[free_idx],
             boot_ci_type = "bca", level = level, acc = acc
@@ -968,7 +969,8 @@ lavParameterEstimates <- function(object,                      # nolint
             } else {
               boot_def <- t(boot_def)
             }
-            acc <- lav_bootstrap_acceleration(boot_def, design)
+            acc <- lav_bootstrap_bca_acc(bca, boot_t = boot_def,
+                                         boot_coef = tmp_boot)
             ci[def_idx, ] <- lav_bootstrap_ci(
               boot_t = boot_def, t0 = tmp_list$est[def_idx],
               boot_ci_type = "bca", level = level, acc = acc
@@ -997,6 +999,15 @@ lavParameterEstimates <- function(object,                      # nolint
       tmp_list$ci.upper <- ci[, 2]
     }
 
+    # casewise model classes: no standardized solution
+    if (lav_object_casewise_flag(object) &&
+        !(is.logical(standardized) && !standardized)) {
+      lav_msg_warn(gettext(
+        "standardized estimates are not available for casewise-likelihood
+         models (data-defined parameters, random slopes); ignoring the
+         standardized= argument."))
+      standardized <- FALSE
+    }
     # standardized estimates?
     # 28 March 2024: TDJ adds option to select specific types
     # observed variables to standardize when standardized= is a vector of
@@ -1373,8 +1384,15 @@ lavParameterEstimates <- function(object,                      # nolint
         attr(tmp_list, "se") <- object@Options$se
         attr(tmp_list, "group.label") <- object@Data@group.label
         attr(tmp_list, "level.label") <- object@Data@level.label
+        # only the number of (requested) bootstrap draws
         attr(tmp_list, "bootstrap") <- object@Options$bootstrap
         attr(tmp_list, "bootstrap.successful") <- bootstrap_successful
+        attr(tmp_list, "bootstrap.method") <-
+          lav_bootstrap_method(object@Options)
+        tmp_guard <- attr(object@boot$coef, "guard")
+        if (!is.null(tmp_guard)) {
+          attr(tmp_list, "bootstrap.refitted") <- length(tmp_guard$refit.idx)
+        }
         attr(tmp_list, "missing") <- object@Options$missing
         attr(tmp_list, "observed.information") <-
           object@Options$observed.information[1]
@@ -1387,6 +1405,10 @@ lavParameterEstimates <- function(object,                      # nolint
         # (sandwich) expression over the sample moments; the header rows
         # (assembled in lav_noniter_se_rows) replace the information block
         se_rows <- lav_noniter_se_rows(object)
+        if (is.null(se_rows)) {
+          # results imported from an external backend
+          se_rows <- lav_backend_se_rows(object)
+        }
         if (!is.null(se_rows)) {
           attr(tmp_list, "se_rows") <- se_rows
         }
@@ -1596,6 +1618,17 @@ setMethod(
       lav_msg_warn(gettext("model did not converge"))
     }
 
+    # data-defined (:~) parameters: the summary-statistics loglikelihood
+    # is not computed (it would be evaluated at representative values of
+    # the moderated cells); nothing is available until an external
+    # backend supplies the casewise loglikelihood
+    if (lav_model_dv_flag(object@Model) && is.null(object@loglik$loglik)) {
+      lav_msg_warn(gettext(
+        "no loglikelihood available: models with data-defined (:~)
+         parameters require a casewise likelihood, which lavaan can not
+         (yet) compute."))
+    }
+
     # new in 0.6-1: we use the @loglik slot (instead of fitMeasures)
     tmp_logl <- object@loglik
     if (is.null(tmp_logl$loglik)) {
@@ -1765,7 +1798,23 @@ setMethod(
     }
     tmp_names <- sapply(as.list(mcall)[c(FALSE, TRUE, modp)], deparse)
 
-    lavTestLRT(object = object, ..., model_names = tmp_names)
+    # the user may have supplied model_names (or model.names) as well; this
+    # would clash with the model_names argument we pass to lavTestLRT(), so
+    # we remove it from the dots, and let it override the deparsed names
+    dot_names <- names(dots)
+    if (is.null(dot_names)) {
+      dot_names <- rep("", length(dots))
+    }
+    mn_idx <- which(lav_snake_case(dot_names) == "model_names")
+    if (length(mn_idx) > 0L) {
+      tmp_names <- dots[[mn_idx[1]]]
+      dots <- dots[-mn_idx]
+    }
+
+    # (the function name is passed as a string, so the call keeps the name
+    # lavTestLRT for the message headers)
+    do.call("lavTestLRT",
+            c(list(object = object), dots, list(model_names = tmp_names)))
   }
 )
 

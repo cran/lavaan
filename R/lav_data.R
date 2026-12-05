@@ -23,8 +23,10 @@ lav_lavdata <- function(data = NULL, # data.frame
                     ov_names_x = character(0), # exo variables
                     ov_names_l = list(), # names per level
                     ov_names_aux = character(0), # auxiliary variables
+                    ov_names_dv = character(0), # definition variables (:~)
                     ordered = NULL, # ordered variables
                     sampling_weights = NULL, # sampling weights
+                    sampling_weights_cluster = NULL, # cluster weights
                     sample_cov = NULL, # sample covariance(s)
                     sample_mean = NULL, # sample mean vector(s)
                     sample_th = NULL, # sample thresholds
@@ -174,13 +176,22 @@ lav_lavdata <- function(data = NULL, # data.frame
       ov_names = ov_names,
       ordered = ordered,
       sampling_weights = sampling_weights,
+      sampling_weights_cluster = sampling_weights_cluster,
       sampling_weights_normalization =
         lavoptions$sampling.weights.normalization,
+      sampling_weights_scaling = if (is.null(
+        lavoptions$sampling.weights.scaling)) {
+        "cluster"
+      } else {
+        lavoptions$sampling.weights.scaling
+      },
       ov_names_x = ov_names_x,
       ov_names_l = ov_names_l,
       ov_names_aux = ov_names_aux,
+      ov_names_dv = ov_names_dv,
       std_ov = std_ov,
       std_ov_x_only = std_ov_x_only,
+      std_ov_x_rescale = isTRUE(lavoptions$sample.cov.rescale),
       correlation_ov = correlation_ov,
       missing = missing,
       allow_single_case = allow_single_case,
@@ -216,14 +227,14 @@ lav_lavdata <- function(data = NULL, # data.frame
           (!is.list(sample_mean) ||
            length(sample_mean) != length(sample_cov))) {
         lav_msg_stop(gettextf(
-          "sample.cov is a list of %s matrices; sample.mean should be a
+          "sample_cov is a list of %s matrices; sample_mean should be a
           list of the same length.", length(sample_cov)))
       }
       if (!is.null(sample_th) &&
           (!is.list(sample_th) ||
            length(sample_th) != length(sample_cov))) {
         lav_msg_stop(gettextf(
-          "sample.cov is a list of %s matrices; sample.th should be a
+          "sample_cov is a list of %s matrices; sample_th should be a
           list of the same length.", length(sample_cov)))
       }
       # multiple groups, multiple cov matrices
@@ -277,7 +288,7 @@ lav_lavdata <- function(data = NULL, # data.frame
     } else {
       if (length(ov_names) != ngroups) {
         lav_msg_stop(gettextf(
-          "ov.names assumes %1$s groups; data contains %2$s groups",
+          "ov_names assumes %1$s groups; data contains %2$s groups",
           length(ov_names), ngroups))
       }
       # nothing to do
@@ -291,7 +302,7 @@ lav_lavdata <- function(data = NULL, # data.frame
     } else {
       if (length(ov_names_x) != ngroups) {
         lav_msg_stop(gettextf(
-          "ov.names.x assumes %1$s groups; data contains %2$s groups",
+          "ov_names_x assumes %1$s groups; data contains %2$s groups",
           length(ov_names_x), ngroups))
       }
     }
@@ -428,7 +439,7 @@ lav_lavdata <- function(data = NULL, # data.frame
 
     # ngroups: ov.names (when group: is used), or sample_nobs
     if (is.null(ov_names)) {
-      lav_msg_warn(gettext("ov.names is NULL"))
+      lav_msg_warn(gettext("ov_names is NULL"))
       ov_names <- character(0L)
       if (is.null(sample_nobs)) {
         ngroups <- 1L
@@ -647,12 +658,16 @@ lav_data_full <- function(data = NULL, # data.frame
                           # in model
                           ordered = NULL, # ordered variables
                           sampling_weights = NULL, # sampling weights
+                          sampling_weights_cluster = NULL, # cluster weights
                           sampling_weights_normalization = "none",
+                          sampling_weights_scaling = "cluster", # two-level
                           ov_names_x = character(0L), # exo variables
                           ov_names_l = list(), # var per level
                           ov_names_aux = character(0L), # auxiliary variables
+                          ov_names_dv = character(0L), # definition variables
                           std_ov = FALSE, # standardize ov's?
                           std_ov_x_only = FALSE, # only the exo x (D-aug ML)
+                          std_ov_x_rescale = TRUE, # n (TRUE) or n-1 denominator
                           correlation_ov = character(0L), # std only these
                           missing = "listwise", # remove missings?
                           allow_single_case = FALSE, # allow single case?
@@ -688,7 +703,7 @@ lav_data_full <- function(data = NULL, # data.frame
       idx <- match(group_label, label)
       if (any(is.na(idx))) {
         lav_msg_warn(gettextf(
-          "some group.labels do not appear in the grouping variable: %s",
+          "some group_label values do not appear in the grouping variable: %s",
           lav_msg_view(group_label[which(is.na(idx))], log_sep = "none"))
         )
       }
@@ -729,7 +744,7 @@ lav_data_full <- function(data = NULL, # data.frame
       # check for missing values in sampling weight variable
       if (any(is.na(data[[sampling_weights]]))) {
         lav_msg_stop(
-          gettextf("sampling.weights variable %s contains missing values",
+          gettextf("sampling_weights variable %s contains missing values",
           sQuote(sampling_weights)))
       }
     } else {
@@ -795,12 +810,37 @@ lav_data_full <- function(data = NULL, # data.frame
     cluster <- character(0L)
   }
 
+  # cluster (level-2) sampling weights: two-level models only
+  if (!is.null(sampling_weights_cluster)) {
+    if (!is.character(sampling_weights_cluster)) {
+      lav_msg_stop(gettext(
+        "sampling_weights_cluster argument should be a variable name in the
+         data.frame"))
+    }
+    if (length(sampling_weights_cluster) > 1L) {
+      lav_msg_stop(gettext(
+        "lavaan supports only a single cluster sampling weights variable."))
+    }
+    if (nlevels < 2L) {
+      lav_msg_stop(gettext(
+        "sampling_weights_cluster is only available for two-level models
+         (with a cluster= argument, and level: blocks in the model syntax)."))
+    }
+    if (!(sampling_weights_cluster %in% names(data))) {
+      lav_msg_stop(
+        gettextf("cluster sampling weights variable %1$s not found;
+                 variable names found in data frame are: %2$s",
+        sQuote(sampling_weights_cluster),
+        paste(names(data), collapse = " ")))
+    }
+  }
+
   # check ov.names vs ngroups
   if (ngroups > 1L) {
     if (is.list(ov_names)) {
       if (length(ov_names) != ngroups) {
         lav_msg_stop(gettextf(
-          "ov.names assumes %1$s groups; data contains %2$s groups",
+          "ov_names assumes %1$s groups; data contains %2$s groups",
           length(ov_names), ngroups))
       }
     } else {
@@ -811,7 +851,7 @@ lav_data_full <- function(data = NULL, # data.frame
     if (is.list(ov_names_x)) {
       if (length(ov_names_x) != ngroups) {
         lav_msg_stop(gettextf(
-          "ov.names.x assumes %1$s groups; data contains %2$s groups",
+          "ov_names_x assumes %1$s groups; data contains %2$s groups",
           length(ov_names_x), ngroups))
       }
     } else {
@@ -829,7 +869,7 @@ lav_data_full <- function(data = NULL, # data.frame
           syntax, one for each group (for now).", ngroups))
       } else {
         lav_msg_stop(gettextf(
-          "ov.names.l assumes %1$s groups; data contains %2$s groups",
+          "ov_names_l assumes %1$s groups; data contains %2$s groups",
           length(ov_names_l), ngroups))
       }
     }
@@ -1141,6 +1181,44 @@ lav_data_full <- function(data = NULL, # data.frame
       }
     }
 
+    # definition variables (":~" definitions): the model conditions on
+    # them (like the exogenous covariates under fixed.x = TRUE), so a case
+    # with a missing definition variable can not contribute to the
+    # (casewise) likelihood, whatever the missing= setting; we drop these
+    # cases here, so that case.idx (and @aux) are complete
+    if (length(ov_names_dv) > 0L) {
+      dv_col_idx <- match(ov_names_dv, names(data))
+      dv_col_idx <- dv_col_idx[!is.na(dv_col_idx)]
+      if (length(dv_col_idx) > 0L) {
+        keep_idx <- complete.cases(data[case_idx[[g]], dv_col_idx,
+                                        drop = FALSE])
+        n_drop <- sum(!keep_idx)
+        if (n_drop > 0L) {
+          case_idx[[g]] <- case_idx[[g]][keep_idx]
+          nobs[[g]] <- length(case_idx[[g]])
+          if (nobs[[g]] == 0L) {
+            lav_msg_stop(gettext(
+              "all observations were deleted due to missing values in the
+               definition variable(s) of the ':~' definitions."))
+          }
+          if (missing != "listwise") {
+            if (ngroups > 1L || length(group_label) > 0L) {
+              lav_msg_warn(gettextf(
+                "%1$s cases were deleted in group %2$s due to missing
+                 values in definition variable(s) (data() in ':~'
+                 definitions); these cases can not be used, whatever the
+                 missing= setting.", n_drop, group_label[g]))
+            } else {
+              lav_msg_warn(gettextf(
+                "%s cases were deleted due to missing values in definition
+                 variable(s) (data() in ':~' definitions); these cases can
+                 not be used, whatever the missing= setting.", n_drop))
+            }
+          }
+        }
+      }
+    }
+
     # extract data
     #X[[g]] <- datam[case.idx[[g]], ov.idx, drop = FALSE]
     x[[g]] <- data.matrix(data[case_idx[[g]], ov_idx, drop = FALSE])
@@ -1156,7 +1234,7 @@ lav_data_full <- function(data = NULL, # data.frame
       # check for missing values in sampling weight variable
       if (any(is.na(wt))) {
         lav_msg_stop(gettextf(
-          "sampling.weights variable %s contains missing values",
+          "sampling_weights variable %s contains missing values",
           sQuote(sampling_weights)))
       }
 
@@ -1240,12 +1318,26 @@ lav_data_full <- function(data = NULL, # data.frame
           # partial correlation structure: only standardize the listed
           # exogenous variables, leave the others in their original metric
           ex_std <- which(ov_names_x[[g]] %in% correlation_ov)
-          if (length(ex_std) > 0L) {
+        } else {
+          ex_std <- seq_len(ncol(exo[[g]]))
+        }
+        if (length(ex_std) > 0L) {
+          if (std_ov_x_only) {
+            # Delta-augmented ML + conditional.x: the y side stays in the
+            # metric of the sample statistics (the free ~*~ scales), so
+            # the x side must be standardized with the SAME denominator
+            # (n under sample.cov.rescale = TRUE, n - 1 otherwise): cov.x
+            # then has an exact unit diagonal, and the slopes equal those
+            # of the joint (fixed.x = TRUE) analysis; scale() would use
+            # n - 1 and leave a factor sqrt(n / (n - 1)) in the slopes
+            exo[[g]][, ex_std] <- lav_data_std_x(
+              exo[[g]][, ex_std, drop = FALSE],
+              rescale = std_ov_x_rescale
+            )
+          } else {
             exo[[g]][, ex_std] <-
               scale(exo[[g]][, ex_std, drop = FALSE])[, , drop = FALSE]
           }
-        } else {
-          exo[[g]] <- scale(exo[[g]])[, , drop = FALSE]
         }
       }
     }
@@ -1342,6 +1434,27 @@ lav_data_full <- function(data = NULL, # data.frame
             clustered data.",
             sQuote(cluster[l - 1L]), lp[[g]]$nclusters[[l]], gtxt))
         }
+      }
+
+      # two-level: the (level-1) sampling weights are the weights of the
+      # units within their cluster; they are scaled per cluster, and stored
+      # (together with the 'effective' cluster sizes) in Lp; the weights
+      # slot (used for single-level sampling weights) remains empty
+      if (multilevel && !is.null(sampling_weights)) {
+        lp[[g]] <- lav_data_cl_unit_weights(
+          wt = weights[[g]], lp = lp[[g]], name = sampling_weights,
+          scaling = sampling_weights_scaling
+        )
+        weights[g] <- list(NULL)
+      }
+
+      # cluster (level-2) sampling weights (but no normalization yet)
+      if (!is.null(sampling_weights_cluster)) {
+        lp[[g]]$cluster_weights <- lav_data_cl_weights(
+          wt = data[[sampling_weights_cluster]][case_idx[[g]]],
+          lp = lp[[g]], name = sampling_weights_cluster
+        )
+        lp[[g]]$cluster_weights_name <- sampling_weights_cluster
       }
 
       # new in 0.6-4
@@ -1486,6 +1599,9 @@ lav_data_full <- function(data = NULL, # data.frame
   # sampling weights, again
   if (is.null(sampling_weights)) {
     sampling_weights <- character(0L)
+  } else if (nlevels > 1L) {
+    # two-level: the (scaled) level-1 weights are stored in Lp
+    sampling_weights <- character(0L)
   } else {
     # check if we need normalization
     if (sampling_weights_normalization == "none") {
@@ -1507,6 +1623,38 @@ lav_data_full <- function(data = NULL, # data.frame
     } else {
       lav_msg_stop(gettext(
         "sampling_weights_normalization should be total, group or none."))
+    }
+  }
+
+  # cluster sampling weights, again: normalization; the cluster weights
+  # are scaled so that the implied weights of the level-1 units (the cluster
+  # weight times the (scaled) level-1 weight; without level-1 weights, each
+  # unit inherits the weight of its cluster) sum to the number of
+  # observations (in total, or per group); the sum of the (scaled) level-1
+  # weights of a cluster is its effective cluster size
+  #
+  # note: this is only done if cluster weights are provided; with level-1
+  # weights only, the scaling of the level-1 weights (cluster, ecluster or
+  # none) fully determines the weights (as in Mplus)
+  if (!is.null(sampling_weights_cluster)) {
+    sum_g <- vapply(seq_len(ngroups), function(g) {
+      size_g <- if (is.null(lp[[g]]$cluster_size_eff)) {
+        lp[[g]]$cluster.size[[2]]
+      } else {
+        lp[[g]]$cluster_size_eff
+      }
+      sum(lp[[g]]$cluster_weights * size_g)
+    }, numeric(1L))
+    nobs_g <- unlist(nobs)
+    if (sampling_weights_normalization == "total") {
+      fac <- rep(sum(nobs_g) / sum(sum_g), ngroups)
+    } else if (sampling_weights_normalization == "group") {
+      fac <- nobs_g / sum_g
+    } else {
+      fac <- rep(1, ngroups)
+    }
+    for (g in 1:ngroups) {
+      lp[[g]]$cluster_weights <- lp[[g]]$cluster_weights * fac[g]
     }
   }
 
@@ -1562,4 +1710,114 @@ lav_data_full <- function(data = NULL, # data.frame
     Lp = lp
   )
   lav_data
+}
+
+
+# center and scale the columns of x to unit variance, with the variance
+# computed with denominator n (rescale = TRUE, the lavaan default for the
+# sample statistics) or n - 1 (rescale = FALSE)
+lav_data_std_x <- function(x, rescale = TRUE) {
+  x <- as.matrix(x)
+  n <- nrow(x)
+  xc <- sweep(x, 2L, colMeans(x), "-")
+  denom <- if (rescale) n else n - 1L
+  sds <- sqrt(colSums(xc * xc) / denom)
+  sweep(xc, 2L, sds, "/")
+}
+
+
+# cluster (level-2) sampling weights: from a level-1 vector (one value per
+# observation, constant within each cluster) to one weight per cluster, in
+# the internal cluster order (see cluster.idx in lav_data_cl_patterns())
+lav_data_cl_weights <- function(wt = NULL, lp = NULL, name = "") {
+  cluster_idx <- lp$cluster.idx[[2]]
+
+  if (!is.numeric(wt)) {
+    lav_msg_stop(gettextf(
+      "sampling_weights_cluster variable %s is not numeric.", sQuote(name)))
+  }
+  if (anyNA(wt)) {
+    lav_msg_stop(gettextf(
+      "sampling_weights_cluster variable %s contains missing values.",
+      sQuote(name)))
+  }
+  if (any(!is.finite(wt))) {
+    lav_msg_stop(gettextf(
+      "sampling_weights_cluster variable %s contains non-finite values.",
+      sQuote(name)))
+  }
+  if (any(wt <= 0)) {
+    lav_msg_stop(gettextf(
+      "sampling_weights_cluster variable %s contains zero or negative
+       values; all cluster weights must be strictly positive.",
+      sQuote(name)))
+  }
+
+  # one weight per cluster: the value of the first observation
+  first_idx <- match(seq_len(lp$nclusters[[2]]), cluster_idx)
+  wt_cluster <- wt[first_idx]
+
+  # constant within each cluster?
+  not_constant <- which(abs(wt - wt_cluster[cluster_idx]) >
+    sqrt(.Machine$double.eps) * abs(wt_cluster[cluster_idx]))
+  if (length(not_constant) > 0L) {
+    bad_id <- unique(lp$cluster.id[[2]][cluster_idx[not_constant]])
+    lav_msg_stop(gettextf(
+      "sampling_weights_cluster variable %1$s must be constant within each
+       cluster; this is not the case for the cluster(s) with id: %2$s.",
+      sQuote(name), lav_msg_view(bad_id, "none")))
+  }
+
+  as.numeric(wt_cluster)
+}
+
+# two-level models: (level-1) sampling weights of the units within their
+# cluster; the weights are scaled per cluster:
+# - scaling = "cluster":  they sum to the cluster size
+# - scaling = "ecluster": they sum to the effective cluster size
+#                         (sum w)^2 / sum(w^2)
+# - scaling = "none":     no scaling
+# the sum of the scaled weights of a cluster is the 'effective' cluster
+# size (cluster_size_eff), which replaces the cluster size in the two-level
+# (pseudo) loglikelihood
+#
+# returns lp, with the elements unit_weights (one weight per observation),
+# cluster_size_eff, unit_weights_scaling and unit_weights_name added
+lav_data_cl_unit_weights <- function(wt = NULL, lp = NULL, name = "",
+                                     scaling = "cluster") {
+  cluster_idx <- lp$cluster.idx[[2]]
+  cluster_size <- lp$cluster.size[[2]]
+
+  if (any(wt <= 0)) {
+    lav_msg_stop(gettextf(
+      "sampling_weights variable %s contains zero (or negative) values; in a
+       two-level model, all sampling weights must be strictly positive.",
+      sQuote(name)))
+  }
+
+  sum_wt <- as.numeric(tapply(wt, factor(cluster_idx,
+    levels = seq_along(cluster_size)), sum))
+  if (scaling == "cluster") {
+    fac <- cluster_size / sum_wt
+    # exactly equal to the cluster sizes
+    size_eff <- as.numeric(cluster_size)
+  } else if (scaling == "ecluster") {
+    sum_wt2 <- as.numeric(tapply(wt * wt, factor(cluster_idx,
+      levels = seq_along(cluster_size)), sum))
+    fac <- sum_wt / sum_wt2
+    size_eff <- sum_wt * sum_wt / sum_wt2
+  } else if (scaling == "none") {
+    fac <- rep(1, length(sum_wt))
+    size_eff <- sum_wt
+  } else {
+    lav_msg_stop(gettext(
+      "sampling_weights_scaling should be cluster, ecluster or none."))
+  }
+
+  lp$unit_weights <- as.numeric(wt * fac[cluster_idx])
+  lp$cluster_size_eff <- size_eff
+  lp$unit_weights_scaling <- scaling
+  lp$unit_weights_name <- name
+
+  lp
 }

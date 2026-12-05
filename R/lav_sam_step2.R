@@ -1,56 +1,57 @@
 # SAM step 2: estimate structural part
 
+# the options for the structural part only (the struc_args list of sam())
+# are merged into the processed options of the structural fit, bypassing
+# lav_options_set(): aliases and spellings ("rls", "ml", "Observed",
+# information_bread) would reach the structural fit unprocessed. Make them
+# canonical the way lavaan() does: run the default options with struc_args
+# applied through lav_options_set(), and take back the values of the options
+# the user supplied -- only those: the settings the structural fit derives
+# from the common options are made in lav_sam_step2(), not here. Names that
+# are not lavaan options are left untouched (as before).
+lav_sam_struc_args_canonical <- function(struc_args = list()) {
+  if (!is.list(struc_args) || length(struc_args) == 0L) {
+    return(struc_args)
+  }
+  opt_default <- lav_options_default()
+  # option names: the snake_case spelling (or any case) of the option names
+  struc_args <- lav_args_canonical(struc_args, names(opt_default))
+  known <- intersect(names(struc_args), names(opt_default))
+  if (length(known) == 0L) {
+    return(struc_args)
+  }
+  opt <- modifyList(opt_default, struc_args[known])
+  # the hidden flags lav_options_set() needs; the structural part is
+  # fitted on the (continuous) latent moments
+  opt$.categorical <- FALSE
+  opt$.clustered <- FALSE
+  opt$.multilevel <- FALSE
+  opt <- lav_options_set(opt)
+  struc_args[known] <- opt[known]
+  struc_args
+}
+
 lav_sam_step2 <- function(step1 = NULL, fit = NULL,
                           sam_method = "local", struc_args = list()) {
   lavoptions <- fit@Options
   lavpta <- fit@pta
   nlevels <- lavpta$nlevels
   pt_1 <- step1$PT
+  struc_extra_idx <- integer(0L)
 
   # Gamma available?
   gamma_flag <- (sam_method %in% c("local", "fsr", "cfsr") &&
                  !is.null(step1$Gamma.eta[[1]]))
 
-  lv_names <- unique(unlist(fit@pta$vnames$lv.regular))
+  # (including the composites)
+  lv_names <- unique(unlist(c(fit@pta$vnames$lv.regular,
+                              fit@pta$vnames$lv.composite)))
 
   # adjust options
   lavoptions_pa <- lavoptions
   # "yuan.chan" is a SAM-global test for the JOINT model, computed afterwards in
   # lav_sam_global_test(); the structural fit itself uses the ordinary test
   if (any(lavoptions_pa$test == "yuan.chan")) {
-    lavoptions_pa$test <- "standard"
-  }
-  # the corrected two-step STRUCTURAL test (Satorra-Bentler, using Gamma.eta as
-  # the NACOV of vech(VETA)) is the default test for sam.method = local/fsr/cfsr
-  # whenever Gamma.eta is available -- INDEPENDENT of the requested SE. (For
-  # se = "twostep"/"naive" the FIT.PA SEs below are not the final ones: twostep
-  # SEs are recomputed in step 4, naive SEs are FIT.PA's plain vcov.)
-  # The user may ask for another member of the Satorra-Bentler family instead
-  # (test = "mean.var.adjusted", "scaled.shifted", or their ".corrected"
-  # versions, see lav_test_hayakawa.R): the same Gamma.eta then feeds that
-  # adjustment of the structural test.
-  if (gamma_flag) {
-    sb_tests <- lavoptions_pa$test[lavoptions_pa$test %in% lav_sam_sb_family]
-    if (length(sb_tests) == 0L) {
-      sb_tests <- "satorra.bentler"
-    }
-    # a non-standard base statistic (scaled.test = "browne.residual.nt.model",
-    # Hayakawa's RLS version) must stay in front, as lav_options_set() does
-    scaled_base <- lavoptions_pa$scaled.test
-    if (!is.null(scaled_base) && !scaled_base %in% c("standard", "default")) {
-      sb_tests <- unique(c(scaled_base, sb_tests))
-    }
-    lavoptions_pa$test <- sb_tests
-  } else if (sam_method %in% c("local", "fsr", "cfsr") &&
-             any(lavoptions_pa$test %in% lav_sam_sb_family)) {
-    # no Gamma.eta (eg se = "none"/"bootstrap"): the moments-only structural
-    # fit has no NACOV, so none of the scaled tests can be computed
-    lav_msg_warn(gettextf(
-      "the requested test (%s) needs Gamma.eta, which is not available
-       with se = %s; the standard structural test is reported instead.",
-      lav_msg_view(lavoptions_pa$test[lavoptions_pa$test %in%
-                                      lav_sam_sb_family]),
-      dQuote(lavoptions_pa$se, q = FALSE)))
     lavoptions_pa$test <- "standard"
   }
   if (lavoptions_pa$se == "naive") {
@@ -76,9 +77,51 @@ lav_sam_step2 <- function(step1 = NULL, fit = NULL,
   lavoptions_pa$categorical <- FALSE
   lavoptions_pa$.categorical <- FALSE
   lavoptions_pa$rotation <- "none"
+  # the options for the structural part only (already canonical, see
+  # lav_sam_struc_args_canonical()) take precedence over the common options
   lavoptions_pa <- modifyList(lavoptions_pa, struc_args)
-  if (!is.null(struc_args$test)) {
-    lavoptions_pa$test <- lav_test_rename(struc_args$test)
+
+  # the corrected two-step STRUCTURAL test (Satorra-Bentler, using Gamma.eta as
+  # the NACOV of vech(VETA)) is the default test for sam.method = local/fsr/cfsr
+  # whenever Gamma.eta is available -- INDEPENDENT of the requested SE. (For
+  # se = "twostep"/"naive" the FIT.PA SEs above are not the final ones: twostep
+  # SEs are recomputed in step 4, naive SEs are FIT.PA's plain vcov.)
+  # The user may ask for another member of the Satorra-Bentler family instead
+  # (test = "mean.var.adjusted", "scaled.shifted", or their ".corrected"
+  # versions, see lav_test_hayakawa.R): the same Gamma.eta then feeds that
+  # adjustment of the structural test. Both test = and scaled_test = may be
+  # given as common (top-level) options or in struc_args; the latter wins.
+  if (!is.null(struc_args$test) &&
+      !all(lavoptions$test %in% c("standard", "yuan.chan", struc_args$test))) {
+    lav_msg_warn(gettextf(
+      "the test(s) requested in struc_args (%1$s) replace the test(s)
+       requested with the test = argument (%2$s) for the structural part.",
+      lav_msg_view(setdiff(struc_args$test, "standard")),
+      lav_msg_view(setdiff(lavoptions$test, "standard"))))
+  }
+  if (gamma_flag) {
+    sb_tests <- lavoptions_pa$test[lavoptions_pa$test %in% lav_sam_sb_family]
+    if (length(sb_tests) == 0L) {
+      sb_tests <- "satorra.bentler"
+    }
+    # a non-standard base statistic (scaled.test = "browne.residual.nt.model",
+    # Hayakawa's RLS version) must stay in front, as lav_options_set() does
+    scaled_base <- lavoptions_pa$scaled.test
+    if (!is.null(scaled_base) && !scaled_base %in% c("standard", "default")) {
+      sb_tests <- unique(c(scaled_base, sb_tests))
+    }
+    lavoptions_pa$test <- sb_tests
+  } else if (sam_method %in% c("local", "fsr", "cfsr") &&
+             any(lavoptions_pa$test %in% lav_sam_sb_family)) {
+    # no Gamma.eta (eg se = "none"/"bootstrap"): the moments-only structural
+    # fit has no NACOV, so none of the scaled tests can be computed
+    lav_msg_warn(gettextf(
+      "the requested test (%s) needs Gamma.eta, which is not available
+       with se = %s; the standard structural test is reported instead.",
+      lav_msg_view(lavoptions_pa$test[lavoptions_pa$test %in%
+                                      lav_sam_sb_family]),
+      dQuote(lavoptions$se, q = FALSE)))
+    lavoptions_pa$test <- "standard"
   }
 
   # the corrected adjusted tests (Hayakawa 2018) need the casewise rows
@@ -161,6 +204,13 @@ lav_sam_step2 <- function(step1 = NULL, fit = NULL,
       fixed_x = lavoptions_pa$fixed.x,
       conditional_x = lavoptions_pa$conditional.x,
       free_fixed_var = TRUE,
+      # std.lv = TRUE: the unit variances of the exogenous latent variables
+      # stay fixed (not (yet) if conditional.x = TRUE, or if the model
+      # contains latent interaction terms: the variances of the
+      # standardized latent variables are not (yet) treated as constants in
+      # Gamma.eta in these settings)
+      fix_exo_unit_var = !lavoptions_pa$conditional.x &&
+        length(unlist(lavpta$vnames$lv.interaction)) == 0L,
       meanstructure = lavoptions_pa$meanstructure
     )
 
@@ -211,9 +261,10 @@ lav_sam_step2 <- function(step1 = NULL, fit = NULL,
       idx_only = TRUE
     )
 
-    # remove 'exogenous' factor variances (if any) from reg.idx
-    lv_names_x <- lv_names[lv_names %in% unlist(lavpta$vnames$eqs.x) &
-      !lv_names %in% unlist(lavpta$vnames$eqs.y)]
+    # remove 'exogenous' factor variances (if any) from reg.idx: the
+    # latent variables that are not endogenous in the structural model
+    # (including the ones that appear in no regression at all)
+    lv_names_x <- lv_names[!lv_names %in% unlist(lavpta$vnames$eqs.y)]
     if ((lavoptions_pa$fixed.x || lavoptions_pa$std.lv) &&
         length(lv_names_x) > 0L) {
       var_idx <- which(pt_1$lhs %in% lv_names_x &
@@ -221,6 +272,8 @@ lav_sam_step2 <- function(step1 = NULL, fit = NULL,
         pt_1$lhs == pt_1$rhs)
       rm_idx <- which(reg_idx %in% var_idx)
       if (length(rm_idx) > 0L) {
+        # they still belong to the structural part (for the output)
+        struc_extra_idx <- reg_idx[rm_idx]
         reg_idx <- reg_idx[-rm_idx]
       }
     }
@@ -247,9 +300,15 @@ lav_sam_step2 <- function(step1 = NULL, fit = NULL,
     pts$free[!pts$id %in% reg_idx & pts$free > 0L] <- 0L
 
     # but free up residual variances if fixed (eg std.lv = TRUE) (new in 0.6-20)
+    # (not the variances of the composites: they are a function of the
+    #  weights; and only the variances: a covariance that is fixed (eg to
+    #  zero if orthogonal = TRUE) is a restriction of the structural part)
     var_idx <- reg_idx[which(pt_1$free[reg_idx] == 0L &
                              pt_1$user[reg_idx] != 1L &
-                             pt_1$op[reg_idx] == "~~")] # FIXME: more?
+                             pt_1$op[reg_idx] == "~~" &
+                             pt_1$lhs[reg_idx] == pt_1$rhs[reg_idx] &
+                             !pt_1$lhs[reg_idx] %in%
+                               unlist(lavpta$vnames$lv.composite))] # FIXME: more?
     pts$free[var_idx] <- max(pts$free) + seq_along(var_idx)
     # reset any stale bounds (a fixed parameter has lower == its fixed
     # value whenever the partable carries bounds columns; see the same
@@ -388,6 +447,13 @@ lav_sam_step2 <- function(step1 = NULL, fit = NULL,
   # add 'step' column in PT
   pt_1$step <- rep(1L, length(pt_1$lhs))
   pt_1$step[seq_along(pt_1$lhs) %in% reg_idx] <- 2L
+  # global: the variances of the exogenous latent variables that were removed
+  # from reg_idx are part of the structural model; if they are fixed (eg
+  # std.lv = TRUE), show them in the output (as the local approach does);
+  # if they are free, they are step 1 parameters
+  if (length(struc_extra_idx) > 0L) {
+    pt_1$step[struc_extra_idx[pt_1$free[struc_extra_idx] == 0L]] <- 2L
+  }
 
   step2 <- list(
     FIT.PA = fit_pa, PT = pt_1, reg.idx = reg_idx,
@@ -458,7 +524,7 @@ lav_sam_step2_corrected_test <- function(fit_pa = NULL, step1 = NULL,
   }
 
   # @test: "standard" first, then the requested tests in their order
-  keep <- c("standard", requested_tests)
+  keep <- unique(c("standard", requested_tests))
   opts_pa <- fit_pa@Options # the (moments-only) options of the fit
   fit_pa@test <- lav_sam_test_merge(fit_pa@test, test_c, keep)
   fit_pa@Options$test <- names(fit_pa@test)

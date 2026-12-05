@@ -17,6 +17,7 @@ lav_mat_rotate <- function(a = NULL, # original matrix
                                 cf_gamma = 0,
                                 oblimin_gamma = 0,
                                 promax_kappa = 4,
+                                simplimax_k = 0L,
                                 target = matrix(0, 0, 0),
                                 target_mask = matrix(0, 0, 0)
                               ),
@@ -27,6 +28,7 @@ lav_mat_rotate <- function(a = NULL, # original matrix
                               std_ov = FALSE, # rescale ov
                               ov_var = NULL, # ov variances
                               algorithm = "gpa", # rotation algorithm
+                              pairwise_accelerate = TRUE, # sweep extrapolation
                               reflect = TRUE, # reflect sign
                               order_lv_by = "index", # how to order the lv's
                               gpa_tol = 0.00001, # stopping tol gpa
@@ -168,10 +170,11 @@ lav_mat_rotate <- function(a = NULL, # original matrix
     weights <- rep(1.0, p)
   } else if (row_weights == "kaiser") {
     weights <- lav_mat_rotate_kaiser_weights(a)
-  } else if (row_weights == "cureton-mulaik") {
+  } else if (row_weights %in% c("cureton.mulaik", "cureton-mulaik", "cm")) {
     weights <- lav_mat_rotate_cm_weights(a)
   } else {
-    lav_msg_stop(gettext("row_weights can be none, kaiser or cureton-mulaik"))
+    lav_msg_stop(gettextf("row_weights can be %s.",
+      lav_msg_view(c("none", "kaiser", "cureton.mulaik"), "or")))
   }
   a <- a * weights
 
@@ -213,14 +216,17 @@ lav_mat_rotate <- function(a = NULL, # original matrix
             init_rot = init_rot,
             method_fname = method_fname,
             method_args = method_args,
+            accelerate = pairwise_accelerate,
+            gpa_tol = gpa_tol,
             tol = tol,
             max_iter = max_iter
           )
         }
         info <- attr(rot, "info")
         attr(rot, "info") <- NULL
-        c(info$method.value, lav_mat_vec(rot))
-      }, error = function(e) c(Inf, rep(NA_real_, m * m)))
+        c(info$method.value, info$iter, as.numeric(isTRUE(info$converged)),
+          lav_mat_vec(rot))
+      }, error = function(e) c(Inf, NA_real_, 0, rep(NA_real_, m * m)))
 
       if (lav_verbose()) {
         cat(
@@ -245,11 +251,18 @@ lav_mat_rotate <- function(a = NULL, # original matrix
         n_bad, rstarts
       ))
     }
-    rot <- matrix(rep_1[-1, best_idx], nrow = m, ncol = m)
+    rot <- matrix(rep_1[-(1:3), best_idx], nrow = m, ncol = m)
+    # algorithm information of the best start; REP has one column per
+    # start: the criterion value, the number of iterations, the
+    # convergence flag (0/1) and the vectorized rotation matrix
+    info <- list(
+      algorithm = algorithm,
+      iter = as.integer(rep_1[2, best_idx]),
+      converged = isTRUE(rep_1[3, best_idx] == 1),
+      method.value = rep_1[1, best_idx]
+    )
     if (keep_rep) {
-      info <- list(method.value = rep_1[1, best_idx], REP = rep_1)
-    } else {
-      info <- list(method.value = rep_1[1, best_idx])
+      info$REP <- rep_1
     }
   } else if (algorithm != "none") {
     # initial rotation matrix
@@ -276,6 +289,8 @@ lav_mat_rotate <- function(a = NULL, # original matrix
         init_rot = init_rot,
         method_fname = method_fname,
         method_args = method_args,
+        accelerate = pairwise_accelerate,
+        gpa_tol = gpa_tol,
         tol = tol,
         max_iter = max_iter
       )
@@ -356,8 +371,15 @@ lav_mat_rotate <- function(a = NULL, # original matrix
     }
   }
 
-  # 4.b reorder the columns
-  order_idx <- lav_efa_order_idx(mm_lambda, order_lv_by)
+  # 4.b reorder the columns; for a bifactor rotation, the first column is
+  #     the general factor and stays in place: the ordering rule is applied
+  #     to the specific factors only
+  bifactor_flag <- method %in% c(
+    "bi-geomin", "bigeomin", "bi-quartimin", "biquartimin"
+  )
+  order_idx <- lav_efa_order_idx(mm_lambda, order_lv_by,
+    general_first = bifactor_flag
+  )
 
   # do the same in PHI
   mm_lambda <- mm_lambda[, order_idx, drop = FALSE]
@@ -679,185 +701,71 @@ lav_mat_rotate_gpa <- function(a = NULL, # original matrix
 }
 
 
-# pairwise rotation algorithm with direct line search
+# pairwise (plane) rotation algorithm
 #
-# based on Kaiser's (1959) algorithm and Jennrich and Sampson (1966) algorithm
-# but to make it generic, a line search is used; inspired by Browne 2001
+# based on Kaiser's (1959) algorithm and Jennrich and Sampson (1966)
+# algorithm, made generic (any criterion) as in Browne (2001)
 #
-# - orthogonal: rotate one pair of columns (=plane) at a time
-# - oblique: rotate 1 factor in one pair of columns (=plane) at a time
+# - orthogonal: rotate one pair of columns (= plane) at a time
+# - oblique: rotate 1 factor in one pair of columns (= plane) at a time
 #            note: in the oblique case, (1,2) is not the same as (2,1)
-# - BUT use optimize() to find the optimal angle (for each plane)
-#   (see Browne, 2001, page 130)
-# - repeat until the changes in the f() criterion are below tol
+# - new in 0.7-3: the plane minimizations use the gradient of the
+#   criterion (see lav_mat_rotate_pairwise_core()); the derivative-free
+#   line search (optimize()) is only used for a non-smooth criterion
+#   (simplimax) or a criterion without a gradient
 #
-
 lav_mat_rotate_pairwise <- function(a = NULL, # original matrix
-                                       orthogonal = FALSE,
-                                       init_rot = NULL,
-                                       method_fname = NULL, # crit function
-                                       method_args = list(), # method args
-                                       tol = 1e-8,
-                                       max_iter = 1000L) {
+                                    orthogonal = FALSE,
+                                    init_rot = NULL,
+                                    method_fname = NULL, # crit function
+                                    method_args = list(), # method args
+                                    accelerate = TRUE,
+                                    gpa_tol = 1e-5,
+                                    tol = 1e-8,
+                                    max_iter = 1000L) {
   # number of columns
   m <- ncol(a)
 
   # initial mm_lambda + PHI
   if (is.null(init_rot)) {
     mm_lambda <- a
-    if (!orthogonal) {
-      phi <- diag(m)
-    }
+    phi <- diag(m)
+  } else if (orthogonal) {
+    mm_lambda <- a %*% init_rot
+    phi <- diag(m)
   } else {
-    if (orthogonal) {
-      mm_lambda <- a %*% init_rot
-    } else {
-      mm_lambda <- t(solve(init_rot, t(a)))
-      phi <- crossprod(init_rot)
-    }
+    mm_lambda <- t(solve(init_rot, t(a)))
+    phi <- crossprod(init_rot)
   }
 
-  # using the current mm_lambda, evaluate the user-specified
-  # rotation criterion; return Q (the criterion) only
-  q_current <- do.call(method_fname, c(
-    list(mm_lambda = mm_lambda),
-    method_args, list(grad = FALSE)
-  ))
-
-  # if verbose, print
-  if (lav_verbose()) {
-    cat(
-      "  iter = ", sprintf("%4d", 0),
-      " Q = ", sprintf("%13.11f", q_current), "\n"
-    )
-  }
-
-  # plane combinations
-  if (orthogonal) {
-    plane <- utils::combn(m, 2)
-  } else {
-    tmp <- utils::combn(m, 2)
-    plane <- cbind(tmp, tmp[c(2, 1), , drop = FALSE])
-  }
-
-  # define objective function -- orthogonal
-  # note: 'a' is the *current* loading matrix for this plane sweep (passed in by
-  # optimize() below), not the original unrotated matrix of the same name in the
-  # enclosing function.
-  objf_orth <- function(theta = 0, a = NULL, col1 = 0L, col2 = 0L) {
-    # construct ROT
-    rot <- lav_mat_givens_orth(m, col1, col2, theta)
-
-    # rotate
-    mm_lambda <- a %*% rot
-
-    # evaluate criterion
-    q_1 <- do.call(method_fname, c(
-      list(mm_lambda = mm_lambda),
-      method_args, list(grad = FALSE)
+  # objective: the criterion (and its gradient) for a 1-element list
+  objf <- function(lambda_list, grad = FALSE) {
+    q <- do.call(method_fname, c(
+      list(mm_lambda = lambda_list[[1L]]),
+      method_args, list(grad = grad)
     ))
-
-    q_1
+    if (grad) {
+      gq <- attr(q, "grad")
+      attr(q, "grad") <- if (is.null(gq)) NULL else list(gq)
+    }
+    q
   }
 
-  # define objective function -- oblique
-  objf_obliq <- function(delta = 0, a = NULL, col1 = 0L, col2 = 0L,
-                         phi12 = 0) {
-    # construct ROT
-    rot <- lav_mat_givens_obliq(m, col1, col2, delta, phi12)
+  res <- lav_mat_rotate_pairwise_core(
+    lambda_list = list(mm_lambda), phi_list = list(phi),
+    orthogonal = orthogonal, objf = objf,
+    use_grad = lav_mat_rotate_is_smooth(method_fname),
+    plane_quartic = lav_mat_rotate_is_plane_quartic(method_fname),
+    accelerate = accelerate,
+    gpa_tol = gpa_tol, tol = tol, max_iter = max_iter
+  )
+  mm_lambda <- res$lambda_list[[1L]]
 
-    # rotate
-    mm_lambda <- a %*% rot
-
-    # evaluate criterion
-    q_1 <- do.call(method_fname, c(
-      list(mm_lambda = mm_lambda),
-      method_args, list(grad = FALSE)
-    ))
-    q_1
-  }
-
-  # start iterations
-  converged <- FALSE
-  q_old <- q_current
-  for (iter in seq_len(max_iter)) {
-    # rotate - one cycle
-    for (pl in seq_len(ncol(plane))) {
-      # choose plane
-      col1 <- plane[1, pl]
-      col2 <- plane[2, pl]
-
-      # optimize
-      if (orthogonal) {
-        out <- optimize(
-          f = objf_orth, interval = c(-pi / 4, +pi / 4),
-          a = mm_lambda, col1 = col1, col2 = col2,
-          maximum = FALSE, tol = .Machine$double.eps^0.25
-        )
-        # best rotation - for this plane
-        theta <- out$minimum
-
-        # construct ROT
-        rot <- lav_mat_givens_orth(m, col1, col2, theta)
-      } else {
-        phi12 <- phi[col1, col2]
-        out <- optimize(
-          f = objf_obliq, interval = c(-1, +1),
-          a = mm_lambda, col1 = col1, col2 = col2,
-          phi12 = phi12,
-          maximum = FALSE, tol = .Machine$double.eps^0.25
-        )
-
-        # best rotation - for this plane
-        delta <- out$minimum
-
-        # construct ROT (rot[col1, col1] == gamma, the PHI scaling factor)
-        rot <- lav_mat_givens_obliq(m, col1, col2, delta, phi12)
-        gamma <- rot[col1, col1]
-      }
-
-      # rotate
-      mm_lambda <- mm_lambda %*% rot
-
-      if (!orthogonal) {
-        # rotate PHI
-        phi[col1, ] <- (1 / gamma) * phi[col1, ] + (delta / gamma) * phi[col2, ]
-        phi[, col1] <- phi[col1, ]
-        phi[col1, col1] <- 1
-      }
-    } # all planes
-
-    # check for convergence
-    q_current <- do.call(method_fname, c(
-      list(mm_lambda = mm_lambda),
-      method_args, list(grad = FALSE)
-    ))
-
-    # absolute change in Q
-    diff <- abs(q_old - q_current)
-
-    # if verbose, print
-    if (lav_verbose()) {
-      cat(
-        "  iter = ", sprintf("%4d", iter),
-        " Q = ", sprintf("%13.11f", q_current),
-        " change = ", sprintf("%13.11f", diff), "\n"
-      )
-    }
-
-    if (diff < tol) {
-      converged <- TRUE
-      break
-    } else {
-      q_old <- q_current
-    }
-  } # iter
-
-  # warn if no convergence
-  if (!converged) {
+  # warn if no convergence (a degenerate run is reported by the caller)
+  if (!res$converged && !res$degenerate) {
     lav_msg_warn(gettextf(
       "pairwise rotation algorithm did not converge after %s iterations",
-      max_iter
+      res$iter
     ))
   }
 
@@ -865,20 +773,535 @@ lav_mat_rotate_pairwise <- function(a = NULL, # original matrix
   if (orthogonal) {
     rot <- solve(crossprod(a), crossprod(a, mm_lambda))
   } else {
-    # to be compatible with GPa
+    # to be compatible with GPa; a degenerate (collapsed) solution may
+    # have a singular transformation: fall back on the starting rotation
     rott_inv <- solve(crossprod(a), crossprod(a, mm_lambda))
-    rot <- solve(t(rott_inv))
+    rot <- tryCatch(solve(t(rott_inv)), error = function(e) NULL)
+    if (is.null(rot)) {
+      rot <- if (is.null(init_rot)) diag(m) else init_rot
+    }
   }
 
   # algorithm information
   info <- list(
     algorithm = "pairwise",
-    iter = iter,
-    converged = converged,
-    method.value = q_current
+    iter = res$iter,
+    converged = res$converged,
+    degenerate = res$degenerate,
+    method.value = res$q
   )
 
   attr(rot, "info") <- info
 
   rot
+}
+
+
+# plane-sweep engine shared by lav_mat_rotate_pairwise() (single group) and
+# lav_mat_rotate_pairwise_mg() (multiple groups + agreement criterion)
+#
+# lambda_list: the current loading matrices (one per group); phi_list: the
+# corresponding factor correlation matrices (oblique rotation only);
+# objf(lambda_list, grad): the objective, with (if grad = TRUE) the
+# attribute "grad" holding the list of gradients with respect to each
+# loading matrix, or NULL when no gradient is available
+#
+# Gradient-driven version (the default for a smooth criterion):
+# - the directional derivative g0 of the objective along a plane rotation
+#   is an inner product of the current gradient with the plane direction,
+#   so it costs nothing; planes with |g0| below skip_tol are skipped
+# - for an orthogonal rotation with a criterion whose plane objective is
+#   a + b cos(4t) + c sin(4t) (plane_quartic = TRUE; the orthomax,
+#   Crawford-Ferguson and oblimin families, see
+#   lav_mat_rotate_is_plane_quartic()), the exact plane minimizer follows
+#   from the values at t = 0 and t = +/- pi/8 (three evaluations per plane)
+# - otherwise the plane objective is minimized along the plane by a
+#   safeguarded secant (Illinois) iteration on the directional derivative:
+#   a first (Newton) trial step from the curvature remembered for this
+#   plane, bracket expansion until the derivative changes sign, then
+#   secant steps; every evaluation yields the objective AND its gradient,
+#   so a plane typically costs 3 to 6 evaluations instead of the 15 to 25
+#   of a derivative-free line search; the best evaluated point is taken,
+#   and only if it improves the objective
+# - convergence: the largest |g0| over all planes (and groups) below
+#   gpa_tol; the plane directions span the tangent space of the orthogonal
+#   (or normal) matrices, so this is the same projected-gradient criterion
+#   as used by the GPA algorithm
+# - sweep-level acceleration (accelerate = TRUE): plane sweeps converge
+#   linearly, so after each sweep the cumulative transformation matrix
+#   M_k (lambda_k = lambda_0 M_k, per group) is extrapolated along the
+#   last sweep displacement, M_k + s (M_k - M_{k-1}), with the Aitken
+#   factor s = r / (1 - r) estimated from the contraction ratio r of the
+#   last two displacements; the extrapolated point is projected back onto
+#   the manifold (orthogonal: polar projection; oblique: unit-variance
+#   factors) and accepted only if it lowers the objective (one extra
+#   evaluation per sweep)
+#
+# Derivative-free fallback (use_grad = FALSE, or no gradient available):
+# Brent's method (optimize()) per plane, as in the original algorithm;
+# convergence when the change in the objective over a sweep is below tol.
+# This is the path for a non-smooth criterion (simplimax), where the
+# derivative-based iteration can stall at a kink
+#
+# Factor collapse (oblique rotation only): some criteria (eg oblimin with
+# gamma > 0) are unbounded below for oblique rotation, and the sweeps then
+# chase -Inf towards two (nearly) perfectly correlated factors, with
+# exploding loadings. The same guard as in the GPA algorithm applies: a
+# plane step that makes an off-diagonal factor correlation exceed 1 - 1e-6
+# is not taken (degenerate, stop), a sweep that drives the objective far
+# below its starting value is a collapse trajectory (degenerate, stop),
+# and a non-converged run that ends with |phi| > 0.999 is flagged as
+# well. The result then carries degenerate = TRUE and q = Inf, so that
+# such a run never wins a random-start competition
+lav_mat_rotate_pairwise_core <- function(lambda_list = NULL,
+                                         phi_list = NULL,
+                                         orthogonal = FALSE,
+                                         objf = NULL,
+                                         use_grad = TRUE,
+                                         plane_quartic = FALSE,
+                                         accelerate = TRUE,
+                                         gpa_tol = 1e-5,
+                                         tol = 1e-8,
+                                         max_iter = 1000L,
+                                         plane_max_eval = 12L) {
+  ngroups <- length(lambda_list)
+  m <- ncol(lambda_list[[1L]])
+
+  plane_quartic <- plane_quartic && orthogonal
+
+  # starting point + cumulative transformation per group (for the
+  # sweep-level extrapolation): lambda_g = lambda_0_g %*% m_g, and
+  # phi_g = m_g^-1 phi_0_g m_g^-T
+  lambda_0 <- lambda_list
+  phi_0 <- phi_list
+  m_list <- rep(list(diag(m)), ngroups)
+  m_prev <- NULL # m_list at the end of the previous sweep
+  d_prev_norm <- NA_real_ # norm of the previous sweep displacement
+  n_extrap <- 0L
+
+  # planes whose directional derivative is below skip_tol are left alone;
+  # convergence is declared at gpa_tol (so that the final sweep still
+  # polishes the planes between skip_tol and gpa_tol)
+  skip_tol <- gpa_tol / 100
+
+  # plane combinations
+  if (orthogonal) {
+    plane <- utils::combn(m, 2L)
+  } else {
+    tmp <- utils::combn(m, 2L)
+    plane <- cbind(tmp, tmp[c(2L, 1L), , drop = FALSE])
+  }
+  nplanes <- ncol(plane)
+
+  # largest plane step (angle, or shear)
+  t_max <- if (orthogonal) pi / 4 else 1
+
+  # apply a plane rotation to the two affected columns only; returns the
+  # updated matrix and (oblique) the scaling factor gamma of column c1
+  plane_apply <- function(mm_lambda, c1, c2, t, phi12 = 0) {
+    l1 <- mm_lambda[, c1]
+    l2 <- mm_lambda[, c2]
+    if (orthogonal) {
+      cs <- cos(t)
+      sn <- sin(t)
+      mm_lambda[, c1] <- cs * l1 - sn * l2
+      mm_lambda[, c2] <- sn * l1 + cs * l2
+      gam <- 1
+    } else {
+      gam <- sqrt(abs(1 + 2 * t * phi12 + t * t))
+      mm_lambda[, c1] <- gam * l1
+      mm_lambda[, c2] <- l2 - t * l1
+    }
+    list(mm_lambda = mm_lambda, gam = gam)
+  }
+
+  # directional derivative of the objective along the plane at step t,
+  # given the gradient gq at that point and the columns l1/l2 BEFORE the
+  # step
+  plane_deriv <- function(gq, l1, l2, c1, c2, t, phi12 = 0, gam = 1) {
+    if (orthogonal) {
+      cs <- cos(t)
+      sn <- sin(t)
+      sum(gq[, c1] * (-sn * l1 - cs * l2)) + sum(gq[, c2] * (cs * l1 - sn * l2))
+    } else {
+      sum(gq[, c1] * l1) * (phi12 + t) / gam - sum(gq[, c2] * l1)
+    }
+  }
+
+  # oblique: update PHI of group g after a plane step
+  phi_update <- function(phi, c1, c2, t, gam) {
+    phi[c1, ] <- (1 / gam) * phi[c1, ] + (t / gam) * phi[c2, ]
+    phi[, c1] <- phi[c1, ]
+    phi[c1, c1] <- 1
+    phi
+  }
+
+  # initial objective (+ gradients)
+  q_0 <- objf(lambda_list, grad = use_grad)
+  grad_list <- attr(q_0, "grad")
+  use_grad <- use_grad && !is.null(grad_list)
+  q_current <- as.numeric(q_0)
+  neval <- 1L
+
+  if (lav_verbose()) {
+    cat(
+      "  iter = ", sprintf("%4d", 0L),
+      " Q = ", sprintf("%13.11f", q_current), "\n"
+    )
+  }
+
+  # per-plane (and per-group) curvature estimates (NA = unknown)
+  curv_pl <- matrix(as.numeric(NA), nrow = nplanes, ncol = ngroups)
+
+  # factor-collapse guard (oblique only): the largest tolerated
+  # off-diagonal factor correlation, and the divergence floor of the
+  # objective
+  phi_max <- 1 - 1e-6
+  q_floor <- -1000 * (1 + abs(q_current))
+  # oblique: does the updated PHI of group g have collapsed factors?
+  phi_collapsed <- function(phi, c1) {
+    any(abs(phi[c1, -c1]) > phi_max)
+  }
+
+  converged <- FALSE
+  degenerate <- FALSE
+  iter <- 0L
+  for (iter in seq_len(max_iter)) {
+    q_old <- q_current
+    g_max <- 0
+    n_accepted <- 0L
+
+    for (g in seq_len(ngroups)) {
+      for (pl in seq_len(nplanes)) {
+        c1 <- plane[1L, pl]
+        c2 <- plane[2L, pl]
+        mm_lambda <- lambda_list[[g]]
+        l1 <- mm_lambda[, c1]
+        l2 <- mm_lambda[, c2]
+        phi12 <- if (orthogonal) 0 else phi_list[[g]][c1, c2]
+
+        if (!use_grad) {
+          # derivative-free: Brent's method on the plane objective
+          objf_plane <- function(t) {
+            lambda_list[[g]] <- plane_apply(mm_lambda, c1, c2, t,
+              phi12 = phi12)$mm_lambda
+            as.numeric(objf(lambda_list, grad = FALSE))
+          }
+          out <- optimize(
+            f = objf_plane, interval = c(-t_max, t_max),
+            maximum = FALSE, tol = .Machine$double.eps^0.25
+          )
+          t <- out$minimum
+          step <- plane_apply(mm_lambda, c1, c2, t, phi12 = phi12)
+          if (!orthogonal) {
+            phi_new <- phi_update(phi_list[[g]], c1, c2, t, step$gam)
+            if (phi_collapsed(phi_new, c1)) {
+              degenerate <- TRUE
+              break
+            }
+            phi_list[[g]] <- phi_new
+          }
+          lambda_list[[g]] <- step$mm_lambda
+          m_list[[g]] <- plane_apply(m_list[[g]], c1, c2, t,
+            phi12 = phi12)$mm_lambda
+          next
+        }
+
+        # directional derivative at the current point (free)
+        g0 <- plane_deriv(grad_list[[g]], l1, l2, c1, c2, t = 0,
+          phi12 = phi12, gam = 1)
+        g_max <- max(g_max, abs(g0))
+        if (abs(g0) < skip_tol) {
+          next
+        }
+
+        # evaluate the objective (+ gradient) and the directional
+        # derivative at plane step t
+        eval_t <- function(t) {
+          step <- plane_apply(mm_lambda, c1, c2, t, phi12 = phi12)
+          lambda_list[[g]] <- step$mm_lambda
+          q_t <- objf(lambda_list, grad = TRUE)
+          gq <- attr(q_t, "grad")
+          list(
+            t = t, q = as.numeric(q_t), grad = gq, gam = step$gam,
+            mm_lambda = step$mm_lambda,
+            g = if (is.null(gq)) NA_real_ else {
+              plane_deriv(gq[[g]], l1, l2, c1, c2, t = t,
+                phi12 = phi12, gam = step$gam)
+            }
+          )
+        }
+
+        best <- NULL
+        if (plane_quartic) {
+          # the plane objective is a + b cos(4t) + c sin(4t): the value and
+          # the derivative at t = 0 (both known: a + b and 4c) and the value
+          # at t = pi/8 (a + c) give a, b, c; the minimizer is
+          # 4t = atan2(c, b) + pi
+          lambda_list[[g]] <- plane_apply(mm_lambda, c1, c2, pi / 8)$mm_lambda
+          f_plus <- as.numeric(objf(lambda_list, grad = FALSE))
+          neval <- neval + 1L
+          c_q <- g0 / 4
+          a_q <- f_plus - c_q
+          b_q <- q_current - a_q
+          t_q <- (atan2(c_q, b_q) + pi) / 4
+          t_q <- ((t_q + pi / 4) %% (pi / 2)) - pi / 4
+          ps <- eval_t(t_q)
+          neval <- neval + 1L
+          if (is.finite(ps$q) && ps$q < q_current) {
+            best <- ps
+          }
+          # curvature at the minimizer: 16 sqrt(b^2 + c^2)
+          curv_pl[pl, g] <- 16 * sqrt(b_q * b_q + c_q * c_q)
+        } else {
+        # 1. first trial step: Newton step from the remembered curvature,
+        #    or a fixed fraction of the maximal step in the descent direction
+        curv <- curv_pl[pl, g]
+        if (is.finite(curv) && curv > 0) {
+          t1 <- -g0 / curv
+        } else {
+          t1 <- -sign(g0) * 0.1 * t_max
+        }
+        t1 <- max(-t_max, min(t_max, t1))
+        if (abs(t1) < 1e-6) {
+          t1 <- -sign(g0) * 1e-6
+        }
+        pa <- list(t = 0, q = q_current, g = g0)
+        pb <- eval_t(t1)
+        neval <- neval + 1L
+        if (is.finite(pb$q) && pb$q < q_current) {
+          best <- pb
+        }
+        n_ev <- 1L
+
+        # 2. bracket: expand (doubling) until the derivative changes sign
+        while (is.finite(pb$g) && sign(pb$g) == sign(g0) &&
+               abs(pb$t) < t_max && n_ev < plane_max_eval) {
+          pa <- pb
+          t_new <- max(-t_max, min(t_max, 2 * pb$t))
+          pb <- eval_t(t_new)
+          neval <- neval + 1L
+          n_ev <- n_ev + 1L
+          if (is.finite(pb$q) && (is.null(best) || pb$q < best$q)) {
+            best <- pb
+          }
+        }
+
+        # 3. secant (Illinois) iterations on the directional derivative
+        #    within the bracket [pa, pb]
+        if (is.finite(pb$g) && sign(pb$g) != sign(pa$g)) {
+          side <- 0L
+          while (n_ev < plane_max_eval) {
+            if (abs(pb$g) < skip_tol || abs(pa$g) < skip_tol ||
+                abs(pb$t - pa$t) < 1e-10) {
+              break
+            }
+            t_s <- (pa$t * pb$g - pb$t * pa$g) / (pb$g - pa$g)
+            if (!is.finite(t_s)) {
+              break
+            }
+            ps <- eval_t(t_s)
+            neval <- neval + 1L
+            n_ev <- n_ev + 1L
+            if (!is.finite(ps$q) || !is.finite(ps$g)) {
+              break
+            }
+            if (is.null(best) || ps$q < best$q) {
+              best <- ps
+            }
+            if (sign(ps$g) == sign(pb$g)) {
+              pb <- ps
+              if (side == -1L) {
+                pa$g <- pa$g / 2
+              }
+              side <- -1L
+            } else {
+              pa <- ps
+              if (side == 1L) {
+                pb$g <- pb$g / 2
+              }
+              side <- 1L
+            }
+          }
+        }
+
+        # remember the curvature for the next sweep
+        if (is.finite(pb$g) && is.finite(pa$g) && abs(pb$t - pa$t) > 0) {
+          curv_pl[pl, g] <- (pb$g - pa$g) / (pb$t - pa$t)
+        }
+        } # secant plane search
+
+        # 4. accept the best evaluated point (if it improves the objective)
+        if (is.null(best) || !(best$q < q_current)) {
+          lambda_list[[g]] <- mm_lambda
+          next
+        }
+        if (!orthogonal) {
+          # collapsed factors: do not take this step
+          phi_new <- phi_update(phi_list[[g]], c1, c2, best$t, best$gam)
+          if (phi_collapsed(phi_new, c1)) {
+            lambda_list[[g]] <- mm_lambda
+            degenerate <- TRUE
+            break
+          }
+          phi_list[[g]] <- phi_new
+        }
+        lambda_list[[g]] <- best$mm_lambda
+        m_list[[g]] <- plane_apply(m_list[[g]], c1, c2, best$t,
+          phi12 = phi12)$mm_lambda
+        q_current <- best$q
+        grad_list <- best$grad
+        n_accepted <- n_accepted + 1L
+      } # planes
+      if (degenerate) {
+        break
+      }
+    } # groups
+    if (degenerate) {
+      break
+    }
+
+    if (!use_grad) {
+      q_current <- as.numeric(objf(lambda_list, grad = FALSE))
+      neval <- neval + 1L
+    }
+    diff <- abs(q_old - q_current)
+
+    if (lav_verbose()) {
+      cat(
+        "  iter = ", sprintf("%4d", iter),
+        " Q = ", sprintf("%13.11f", q_current),
+        " change = ", sprintf("%13.11f", diff),
+        if (use_grad) paste0(" max|g| = ", sprintf("%10.3e", g_max)) else "",
+        "\n"
+      )
+    }
+
+    if (!is.finite(diff)) {
+      # something went wrong ... bail out
+      break
+    }
+    if (!orthogonal && q_current < q_floor) {
+      # the objective diverges: a factor-collapse trajectory
+      degenerate <- TRUE
+      break
+    }
+    if (use_grad) {
+      if (g_max < gpa_tol) {
+        converged <- TRUE
+        break
+      }
+      if (n_accepted == 0L) {
+        # no plane could improve the objective: stop here
+        break
+      }
+    } else if (diff < tol) {
+      converged <- TRUE
+      break
+    }
+
+    # sweep-level extrapolation (gradient path only)
+    if (use_grad && accelerate) {
+      if (!is.null(m_prev)) {
+        d_list <- lapply(seq_len(ngroups), function(g) {
+          m_list[[g]] - m_prev[[g]]
+        })
+        d_norm <- sqrt(sum(unlist(d_list)^2))
+        ratio <- if (is.finite(d_prev_norm) && d_prev_norm > 0) {
+          d_norm / d_prev_norm
+        } else {
+          NA_real_
+        }
+        if (is.finite(ratio) && ratio > 0.05 && ratio < 0.98) {
+          s_fac <- min(ratio / (1 - ratio), 20)
+          lambda_e <- lambda_list
+          phi_e <- phi_list
+          m_e <- m_list
+          ok <- TRUE
+          for (g in seq_len(ngroups)) {
+            m_g <- m_list[[g]] + s_fac * d_list[[g]]
+            if (orthogonal) {
+              # polar projection onto the orthogonal matrices
+              svd_out <- try(svd(m_g), silent = TRUE)
+              if (inherits(svd_out, "try-error")) {
+                ok <- FALSE
+                break
+              }
+              m_g <- svd_out$u %*% t(svd_out$v)
+              phi_g <- phi_0[[g]]
+            } else {
+              # rescale the factors to unit variance
+              m_inv <- try(solve(m_g), silent = TRUE)
+              if (inherits(m_inv, "try-error")) {
+                ok <- FALSE
+                break
+              }
+              phi_g <- m_inv %*% phi_0[[g]] %*% t(m_inv)
+              d_g <- 1 / sqrt(diag(phi_g))
+              if (any(!is.finite(d_g))) {
+                ok <- FALSE
+                break
+              }
+              m_g <- t(t(m_g) / d_g)
+              phi_g <- t(t(phi_g * d_g) * d_g)
+              if (max(abs(phi_g[lower.tri(phi_g)])) > phi_max) {
+                ok <- FALSE
+                break
+              }
+            }
+            m_e[[g]] <- m_g
+            phi_e[[g]] <- phi_g
+            lambda_e[[g]] <- lambda_0[[g]] %*% m_g
+          }
+          if (ok) {
+            q_e <- objf(lambda_e, grad = TRUE)
+            neval <- neval + 1L
+            if (is.finite(q_e) && as.numeric(q_e) < q_current &&
+                !is.null(attr(q_e, "grad"))) {
+              lambda_list <- lambda_e
+              phi_list <- phi_e
+              m_list <- m_e
+              q_current <- as.numeric(q_e)
+              grad_list <- attr(q_e, "grad")
+              n_extrap <- n_extrap + 1L
+              if (lav_verbose()) {
+                cat(
+                  "  iter = ", sprintf("%4d", iter), " (extrapolated, s = ",
+                  sprintf("%5.2f", s_fac), ") Q = ",
+                  sprintf("%13.11f", q_current), "\n", sep = ""
+                )
+              }
+              # restart the displacement history from the new point
+              m_prev <- NULL
+              d_prev_norm <- NA_real_
+              next
+            }
+          }
+        }
+        d_prev_norm <- d_norm
+      }
+      m_prev <- m_list
+    }
+  } # iter
+
+  # a non-converged oblique run that ends with (nearly) perfectly
+  # correlated factors is a factor-collapse trajectory as well
+  if (!degenerate && !orthogonal && !converged) {
+    phi_off <- max(vapply(phi_list, function(phi) {
+      max(abs(phi[lower.tri(phi)]))
+    }, numeric(1L)))
+    if (phi_off > 0.999) {
+      degenerate <- TRUE
+    }
+  }
+  if (degenerate) {
+    converged <- FALSE
+    q_current <- Inf
+  }
+
+  list(
+    lambda_list = lambda_list, phi_list = phi_list,
+    q = q_current, iter = iter, converged = converged,
+    degenerate = degenerate, neval = neval, n_extrap = n_extrap
+  )
 }

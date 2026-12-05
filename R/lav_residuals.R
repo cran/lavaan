@@ -28,7 +28,8 @@
 # cor.bollen). The moment vector stacks the level-specific blocks, each ordered
 # [mean, vech(cov)]; the within-level means are fixed at zero (degenerate
 # moments) and get a zero SE, and the cor standardization is a block-diagonal
-# jacobian over the levels. Only multigroup + multilevel is not ready yet.
+# jacobian over the levels (also with multiple groups: one joint ACOV per
+# group, stacked over the groups).
 
 # - change 0.6-6: we enforce observed.information = "h1" to ensure 'Q' is a
 #                 projection matrix (see lav_residuals_acov)
@@ -373,7 +374,7 @@ lavResiduals <- function(object, type = "cor_bentler", h1 = NULL,         # noli
       object <- fit_pa
     } else {
       lav_msg_stop(gettext(
-        "lavResiduals() is not available if sam.method = \"global\": the
+        "lavResiduals() is not available if sam_method = \"global\": the
          standard errors of the residuals require an h1 ACOV that a two-step
          (sam) procedure does not provide; use residuals() to inspect the
          raw residuals."))
@@ -801,7 +802,13 @@ lav_residuals_resolve_h1 <- function(object, h1 = NULL) {
   }
 
   # check that the saturated moments are compatible with the fitted object
-  cov_nm <- if (object@Model@conditional.x) "res.cov" else "cov"
+  # (two-level: the saturated moments are always unconditional)
+  cov_nm <- if (object@Model@conditional.x &&
+                !lav_residuals_uncond_2l(object)) {
+    "res.cov"
+  } else {
+    "cov"
+  }
   usr_cov <- lavh1$implied[[cov_nm]]
   if (is.null(usr_cov) || !is.list(usr_cov)) {
     lav_msg_stop(gettextf(
@@ -842,6 +849,7 @@ lav_residuals <- function(object, type = "raw", h1 = TRUE,
                           add_labels = FALSE, add_class = FALSE,
                           drop_list_single_group = FALSE,
                           summary_blocks_combined = FALSE) {
+  lav_object_casewise_check(object, gettext("residuals"))
   # check object
   object <- lav_object_check_version(object)
 
@@ -901,17 +909,6 @@ lav_residuals <- function(object, type = "raw", h1 = TRUE,
   lavdata <- object@Data
   lavmodel <- object@Model
 
-  # change options if multilevel (for now)
-  if (lavdata@nlevels > 1L) {
-    # per-element residual SEs are supported for a single group (all types);
-    # multigroup + multilevel is not ready yet
-    if (lavdata@ngroups > 1L) {
-      zstat <- se <- FALSE
-      summary <- FALSE
-      summary_options_1 <- lav_residuals_summary_options_off()
-    }
-  }
-
   # residual SEs/summaries are supported for the unconditional case (pure
   # categorical, continuous, and mixed continuous + ordinal) as well as the
   # conditional.x case (the moment vector then includes a regression-slopes
@@ -944,15 +941,57 @@ lav_residuals <- function(object, type = "raw", h1 = TRUE,
   # blocks
   nblocks <- length(obs_list)
 
+  # multilevel: for the variables that are shared by both levels, only
+  # the sum of the within-level and the between-level mean is identified;
+  # the observed (h1) statistics store this sum in the between-level mean
+  # (the within-level mean is zero). Use the same convention for the
+  # model-implied means, so that the mean residuals are meaningful (they
+  # would otherwise be nonzero for a model that fits the means perfectly,
+  # eg if a shared variable is regressed on a within-level covariate with
+  # a nonzero mean)
+  # (also if conditional.x = TRUE: the two-level statistics are then
+  # available in the unconditional format only, see below)
+  if (lavdata@nlevels > 1L && lavmodel@meanstructure &&
+      !lavmodel@categorical) {
+    for (g in seq_len(lavdata@ngroups)) {
+      b_w <- (g - 1L) * lavdata@nlevels + 1L
+      ov_w <- object@pta$vnames$ov[[b_w]]
+      if (is.null(est_list[[b_w]][["mean"]])) {
+        next
+      }
+      for (l in seq_len(lavdata@nlevels)[-1L]) {
+        b_l <- (g - 1L) * lavdata@nlevels + l
+        ov_l <- object@pta$vnames$ov[[b_l]]
+        shared <- ov_w[ov_w %in% ov_l]
+        if (length(shared) == 0L ||
+            is.null(est_list[[b_l]][["mean"]])) {
+          next
+        }
+        w_idx <- match(shared, ov_w)
+        l_idx <- match(shared, ov_l)
+        est_list[[b_l]][["mean"]][l_idx] <-
+          est_list[[b_l]][["mean"]][l_idx] +
+          est_list[[b_w]][["mean"]][w_idx]
+        est_list[[b_w]][["mean"]][w_idx] <- 0
+      }
+    }
+  }
+
+  # two-level (continuous) + conditional.x: the observed and the
+  # model-implied statistics are in the unconditional format (mean, cov;
+  # including the exogenous covariates), just like the residuals of the
+  # equivalent conditional.x = FALSE (fixed.x = TRUE) model
+  condx_flag <- lavmodel@conditional.x && !lav_residuals_uncond_2l(object)
+
   # pre-scale?
   if (type %in% c("cor.bentler", "cor.bollen")) {
     for (b in seq_len(nblocks)) {
-      var_obs <- if (lavmodel@conditional.x) {
+      var_obs <- if (condx_flag) {
         diag(obs_list[[b]][["res.cov"]])
       } else {
         diag(obs_list[[b]][["cov"]])
       }
-      var_est <- if (lavmodel@conditional.x) {
+      var_est <- if (condx_flag) {
         diag(est_list[[b]][["res.cov"]])
       } else {
         diag(est_list[[b]][["cov"]])
@@ -977,7 +1016,7 @@ lav_residuals <- function(object, type = "raw", h1 = TRUE,
       # and est (like the intercepts), so the slope residual is in the
       # standardized metric. For categorical endogenous variables s.y = 1
       # (unit-variance latent response), so the factor reduces to s.x.
-      if (lavmodel@conditional.x) {
+      if (condx_flag) {
         s_x <- sqrt(diag(obs_list[[b]][["cov.x"]]))
         scale_sl <- outer(1 / sqrt(var_obs), s_x) # [j, k] = s.x[k] / s.y[j]
         obs_list[[b]][["res.slopes"]] <-
@@ -1159,6 +1198,12 @@ lav_residuals <- function(object, type = "raw", h1 = TRUE,
     } else if (lavdata@nlevels > 1L &&
       length(lavdata@group.label) == 0L) {
       names(out) <- lavdata@level.label
+    } else if (lavdata@nlevels > 1L) {
+      # multigroup + multilevel: one block per group x level (group-major)
+      names(out) <- paste(rep(unlist(lavdata@group.label),
+                              each = lavdata@nlevels),
+                          rep(lavdata@level.label, times = lavdata@ngroups),
+                          sep = ".")
     }
   }
 
@@ -1194,12 +1239,45 @@ lav_residuals_acov_obs <- function(object, h1_acov = "unstructured") {
     })
   } else {
     acov_obs <- lav_model_h1_acov(
-      lavobject = object,
+      lavobject = lav_residuals_uncond_2l_object(object),
       h1_information = h1_acov
     )
   }
 
   acov_obs
+}
+
+# two-level (continuous) + conditional.x: the residuals (and their standard
+# errors) are computed in the unconditional statistic space (per level:
+# mean, vech(cov), including the exogenous covariates), the format of the
+# two-level observed (h1) and model-implied statistics
+lav_residuals_uncond_2l <- function(object) {
+  object@Model@conditional.x && object@Data@nlevels > 1L &&
+    !object@Model@categorical
+}
+
+# the 'unconditional' version of a two-level conditional.x object, to
+# compute the h1 information matrices in the unconditional statistic space
+# (only the model-implied statistics and the conditional.x flag are
+# changed; do not use this object to compute Delta)
+lav_residuals_uncond_2l_object <- function(object) {
+  if (lav_residuals_uncond_2l(object)) {
+    object@implied <- lav_model_implied_cond2uncond(object@implied)
+    object@Model@conditional.x <- FALSE
+  }
+  object
+}
+
+# Delta, in the statistic space of the residuals
+lav_residuals_delta <- function(object) {
+  mm_delta <- lavTech(object, "delta")
+  if (lav_residuals_uncond_2l(object)) {
+    mm_delta <- lav_model_delta_cond2uncond(
+      delta = mm_delta, lavimplied = object@implied,
+      lavmodel = object@Model
+    )
+  }
+  mm_delta
 }
 
 # return ACOV as list per group
@@ -1211,7 +1289,7 @@ lav_residuals_acov <- function(object, type = "raw", z_type = "standardized",
   # check type
   if (z_type %in% c("normalized", "standardized.mplus") && type != "raw") {
     lav_msg_stop(gettextf(
-      "z.type = %1$s can only be used with type = %2$s",
+      "z_type = %1$s can only be used with type = %2$s",
       dQuote(z_type), dQuote("raw")))
   }
 
@@ -1227,16 +1305,31 @@ lav_residuals_acov <- function(object, type = "raw", z_type = "standardized",
     acov_obs <- lav_residuals_acov_obs(object, h1_acov = h1_acov)
   }
 
+  # continuous correlation structure (GLS/WLS/ULS, not the Delta-augmented
+  # ML route): the moment vector has no entries for the fixed unit
+  # variances. Expand ACOV(s), the h1 information weights and Delta to the
+  # full [means, vech(cov)] layout (zero rows/columns for the fixed
+  # diagonal), so that the cov->cor jacobians, the SE mapping and the
+  # residual summaries below can use the standard continuous layout; the
+  # fixed diagonal residuals are then structurally zero with zero variance
+  expand <- lav_residuals_corstruct_expand(object)
+  if (!is.null(expand)) {
+    acov_obs <- lav_residuals_corstruct_apply(acov_obs, expand, "cov")
+  }
+
   # shortcut for normalized
   if (z_type == "normalized") {
     acov_res <- acov_obs
     return(acov_res)
   } else {
     if (z_type == "standardized") {
-      a1 <- lav_model_h1_info(object)
+      a1 <- lav_model_h1_info(lav_residuals_uncond_2l_object(object))
       if (lavmodel@estimator == "DWLS" || lavmodel@estimator == "ULS") {
         # A1 is diagonal matrix
         a1 <- lapply(a1, diag)
+      }
+      if (!is.null(expand)) {
+        a1 <- lav_residuals_corstruct_apply(a1, expand, "cov")
       }
       if (type %in% c("cor.bentler", "cor.bollen")) {
         sampstat <- lavTech(object, "sampstat")
@@ -1244,7 +1337,10 @@ lav_residuals_acov <- function(object, type = "raw", z_type = "standardized",
     } else if (z_type == "standardized.mplus") {
       vcov_1 <- lavTech(object, "vcov")
     }
-    mm_delta <- lavTech(object, "delta")
+    mm_delta <- lav_residuals_delta(object)
+    if (!is.null(expand)) {
+      mm_delta <- lav_residuals_corstruct_apply(mm_delta, expand, "rows")
+    }
   }
 
   if (z_type == "standardized") {
@@ -1285,7 +1381,12 @@ lav_residuals_acov <- function(object, type = "raw", z_type = "standardized",
     # cross-group terms and understates the residual SEs whenever equality
     # constraints couple the groups; without such constraints the two
     # coincide.)
-    gw_all <- unlist(object@SampleStats@nobs) / object@SampleStats@ntotal
+    # (the same group weights as used for the information matrix a0_inv;
+    #  two-level ML: J_g / J, see lav_model_info_group_w())
+    gw_all <- lav_model_info_group_w(
+      lavsamplestats = object@SampleStats, lavdata = lavdata,
+      lavmodel = lavmodel
+    )
                  # if this changes, tag @TDJorgensen in commit message
     delta_all <- do.call(rbind, mm_delta)
     w_all <- lav_mat_bdiag(lapply(
@@ -1347,7 +1448,8 @@ lav_residuals_acov <- function(object, type = "raw", z_type = "standardized",
           }
         } else if (lavdata@nlevels > 1L) {
           # multilevel: block-diagonal jacobian over the level-specific blocks
-          jac <- lav_residuals_cor_jacobian_ml(object, sampstat, "cor.bentler")
+          jac <- lav_residuals_cor_jacobian_ml(object, sampstat, "cor.bentler",
+                                               g = g)
           cor_mat[[g]] <- jac
         } else {
           # Ogasawara (2001), eq (13), or
@@ -1407,7 +1509,8 @@ lav_residuals_acov <- function(object, type = "raw", z_type = "standardized",
           }
         } else if (lavdata@nlevels > 1L) {
           # multilevel: block-diagonal jacobian over the level-specific blocks
-          jac <- lav_residuals_cor_jacobian_ml(object, sampstat, "cor.bollen")
+          jac <- lav_residuals_cor_jacobian_ml(object, sampstat, "cor.bollen",
+                                               g = g)
           cor_mat[[g]] <- jac
         } else {
           # here we use the Maydeu-Olivares (2017) approach, see eq 17
@@ -1463,6 +1566,68 @@ lav_residuals_acov <- function(object, type = "raw", z_type = "standardized",
   }
 
   acov_res
+}
+
+# Continuous correlation structure fitted by GLS/WLS/ULS (not the
+# Delta-augmented ML route, which uses the full covariance moment space):
+# the moment vector of group g is [leading block, variances of the
+# non-standardized variables (num.idx), vech(cov, no diagonal)], where the
+# leading block holds the means (meanstructure) or vecr(cbind(intercepts,
+# slopes)) (conditional.x), possibly preceded by the group weight. Returns,
+# per group, the positions of these entries in the full [leading block,
+# vech(cov)] layout (and the full length), or NULL when no expansion is
+# needed (no correlation structure, Delta-augmented ML, categorical,
+# multilevel).
+lav_residuals_corstruct_expand <- function(object) {
+  lavmodel <- object@Model
+  if (!lavmodel@correlation || lavmodel@categorical ||
+      object@Data@nlevels > 1L || lav_model_delta_free(lavmodel)) {
+    return(NULL)
+  }
+  ngroups <- object@Data@ngroups
+  out <- vector("list", length = ngroups)
+  for (g in seq_len(ngroups)) {
+    if (lavmodel@conditional.x) {
+      nvar <- length(object@pta$vnames$ov.nox[[g]])
+      ncol_b <- lavmodel@nexo[g] + as.integer(lavmodel@meanstructure)
+      n_lead <- nvar * ncol_b
+    } else {
+      nvar <- object@pta$nvar[[g]]
+      n_lead <- if (lavmodel@meanstructure) nvar else 0L
+    }
+    if (lavmodel@group.w.free) {
+      n_lead <- n_lead + 1L
+    }
+    num_idx <- lavmodel@num.idx[[g]]
+    diagh <- lav_mat_diagh_idx(nvar)
+    offdiag <- setdiff(seq_len(nvar * (nvar + 1L) / 2L), diagh)
+    idx <- c(seq_len(n_lead), n_lead + diagh[num_idx], n_lead + offdiag)
+    out[[g]] <- list(idx = idx, full_n = n_lead + nvar * (nvar + 1L) / 2L)
+  }
+  out
+}
+
+# expand a per-group list of reduced-layout objects to the full layout
+# (see lav_residuals_corstruct_expand): what = "cov" for (symmetric)
+# matrices over the moments (zero rows and columns are inserted), "rows"
+# for matrices with one row per moment (e.g., Delta). Objects that already
+# have the full size are left alone.
+lav_residuals_corstruct_apply <- function(x, expand, what = "cov") {
+  for (g in seq_along(x)) {
+    if (is.null(x[[g]]) || is.null(expand[[g]])) next
+    idx <- expand[[g]]$idx
+    full_n <- expand[[g]]$full_n
+    if (nrow(x[[g]]) != length(idx)) next # already full (or unexpected)
+    if (what == "cov") {
+      full <- matrix(0, full_n, full_n)
+      full[idx, idx] <- x[[g]]
+    } else {
+      full <- matrix(0, full_n, ncol(x[[g]]))
+      full[idx, ] <- x[[g]]
+    }
+    x[[g]] <- full
+  }
+  x
 }
 
 # index map of the (categorical) h1 sample-statistics vector, in the order
@@ -1589,11 +1754,14 @@ lav_residuals_condx_intsl_scale <- function(ss, s_x, meanstructure) {
 # [mean, vech(cov)] and independent of the others, so the jacobian is the
 # direct sum of the per-block continuous jacobians (means rescaled by 1/SD;
 # covariances by diagonal scaling for cor.bentler, by lav_deriv_cov2cor_b for
-# cor.bollen). 'sampstat' is the per-block lavTech(object, "sampstat").
-lav_residuals_cor_jacobian_ml <- function(object, sampstat, type) {
-  nblocks <- object@Model@nblocks
-  block_jac <- vector("list", nblocks)
-  for (b in seq_len(nblocks)) {
+# cor.bollen). 'sampstat' is the per-block lavTech(object, "sampstat");
+# only the blocks (levels) of group 'g' enter.
+lav_residuals_cor_jacobian_ml <- function(object, sampstat, type, g = 1L) {
+  nlevels <- object@Data@nlevels
+  blocks <- (g - 1L) * nlevels + seq_len(nlevels)
+  block_jac <- vector("list", nlevels)
+  for (l in seq_len(nlevels)) {
+    b <- blocks[l]
     cov_b <- sampstat[[b]][["cov"]]
     ss <- 1 / sqrt(diag(cov_b))
     cov_jac <- if (type == "cor.bentler") {
@@ -1602,7 +1770,7 @@ lav_residuals_cor_jacobian_ml <- function(object, sampstat, type) {
       lav_deriv_cov2cor_b(cov_b)
     }
     # block order: [mean, vech(cov)]
-    block_jac[[b]] <- lav_mat_bdiag(diag(ss, nrow = length(ss)), cov_jac)
+    block_jac[[l]] <- lav_mat_bdiag(diag(ss, nrow = length(ss)), cov_jac)
   }
   do.call(lav_mat_bdiag, block_jac)
 }
@@ -1806,15 +1974,12 @@ lav_residuals_se <- function(object, type = "raw", z_type = "standardized",
 
       # continuous -- multilevel
     } else if (lavdata@nlevels > 1L) {
-      if (lavdata@ngroups > 1L) {
-        # multigroup + multilevel: not ready yet
-        lav_msg_stop(gettext("not ready yet"))
-      }
-      # the moment vector stacks the level-specific blocks, each ordered
-      # [mean, vech(cov)]; the within-level means are fixed at zero and thus
-      # have a zero standard error
+      # the moment vector of this group stacks its level-specific blocks,
+      # each ordered [mean, vech(cov)]; the within-level means are fixed at
+      # zero and thus have a zero standard error
       offset <- 0L
-      for (b in seq_len(lavmodel@nblocks)) {
+      for (l in seq_len(lavdata@nlevels)) {
+        b <- (g - 1L) * lavdata@nlevels + l
         nvb <- object@pta$nvar[[b]]
         pstar_b <- nvb * (nvb + 1) / 2
         mean_se <- sqrt(diag_acov[offset + seq_len(nvb)])
@@ -2153,32 +2318,37 @@ lav_residuals_summary <- function(object, type = c("rmr", "srmr", "crmr"),
   }
 
   multilevel <- (lavdata@nlevels > 1L)
-  if (multilevel && lavdata@ngroups > 1L) {
-    lav_msg_stop(gettext("not ready yet")) # multigroup + multilevel
-  }
 
   # Gather, per type and per block, the column specs and the block's ACOV.
   # block_specs[[ty]][[b]] is a named list of column specs; block_acov[[ty]][[b]]
-  # is the block's ACOV (or NULL). For multilevel data, all blocks share one
-  # joint ACOV; each block's ACOV is the corresponding diagonal sub-block, and
-  # the spec 'offset' records where the block starts in the joint matrix.
+  # is the block's ACOV (or NULL). For multilevel data, the levels of a group
+  # share one joint ACOV; each block's ACOV is the corresponding diagonal
+  # sub-block, and the spec 'offset' records where the block starts in the
+  # stacked (all groups) matrix.
   block_specs <- vector("list", length(type))
   block_acov <- vector("list", length(type))
   names(block_specs) <- names(block_acov) <- type
 
   if (multilevel) {
-    # multilevel: one block per level; the moment vector of each block is
-    # ordered [mean, vech(cov)]
+    # multilevel: one block per group x level (group-major); the moment
+    # vector of each block is ordered [mean, vech(cov)]. 'offset_g' is the
+    # start of the block in the joint ACOV of its group, 'offset' its start
+    # in the stacked (all groups) matrix
     for (ty in type) {
       block_specs[[ty]] <- vector("list", lavmodel@nblocks)
       block_acov[[ty]] <- vector("list", lavmodel@nblocks)
     }
     offset <- 0L
     for (b in seq_len(lavmodel@nblocks)) {
+      g <- (b - 1L) %/% lavdata@nlevels + 1L
+      l <- (b - 1L) %% lavdata@nlevels + 1L
+      if (l == 1L) {
+        offset_g <- 0L
+      }
       nvb <- object@pta$nvar[[b]]
       pstar_b <- nvb * (nvb + 1) / 2
       blk_size <- nvb + pstar_b
-      blk <- offset + seq_len(blk_size) # [mean, cov] block range
+      blk <- offset_g + seq_len(blk_size) # [mean, cov] block range
       for (ty in type) {
         est_b <- switch(ty,
           rmr = rmr_list[[b]], srmr = srmr_list[[b]], crmr = crmr_list[[b]]
@@ -2191,9 +2361,10 @@ lav_residuals_summary <- function(object, type = c("rmr", "srmr", "crmr"),
         )
         se_list <- get_se_list(ty)
         if (!is.null(se_list)) {
-          block_acov[[ty]][[b]] <- se_list[[1]][blk, blk, drop = FALSE]
+          block_acov[[ty]][[b]] <- se_list[[g]][blk, blk, drop = FALSE]
         }
       }
+      offset_g <- offset_g + blk_size
       offset <- offset + blk_size
     }
   } else {
@@ -2275,14 +2446,14 @@ lav_residuals_summary <- function(object, type = c("rmr", "srmr", "crmr"),
     for (ty in type) {
       full_acov <- NULL
       if (se || unbiased) {
-        if (multilevel) {
-          # one joint ACOV across the levels
+        # the joint (stacked) ACOV attached by lav_residuals_acov(): for
+        # multilevel data one joint matrix across the levels (and groups);
+        # for single-level multigroup data it retains the cross-group
+        # covariance of the residuals under across-group equality
+        # constraints
+        full_acov <- attr(get_se_list(ty), "full")
+        if (is.null(full_acov) && multilevel && lavdata@ngroups == 1L) {
           full_acov <- get_se_list(ty)[[1]]
-        } else {
-          # single-level multigroup: the joint (stacked) ACOV attached by
-          # lav_residuals_acov(), which retains the cross-group covariance
-          # of the residuals under across-group equality constraints
-          full_acov <- attr(get_se_list(ty), "full")
         }
       }
       out[[ty]] <- combine_specs_table(

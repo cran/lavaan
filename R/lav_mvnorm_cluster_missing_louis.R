@@ -67,10 +67,19 @@ lav_mvn_cl_mi_scov_louis <- function(y1 = NULL,
   # dimensions and indices
   nobs <- lp$nclusters[[1]]
   nclusters <- lp$nclusters[[2]]
+  # cluster sampling weights (all 1 without weights): the clusters are
+  # independent, so the (pseudo) score covariance is the weighted sum of
+  # the cluster-wise contributions
+  cw <- lav_cl_mi_wt(lp)
+  wt_j <- cw$wt
+  wt_i <- cw$wt_i
   between_idx <- lp$between.idx[[2]]
   both_idx <- lp$both.idx[[2]]
   nz <- length(between_idx)
   nb <- length(both_idx)
+  # indices in the implied between-level order
+  both_b_idx <- match(both_idx, lp$ov.idx[[2]])
+  between_b_idx <- match(between_idx, lp$ov.idx[[2]])
   zp <- mp$Zp
   if (nz > 0L) {
     y1w <- y1[, -between_idx, drop = FALSE]
@@ -174,6 +183,10 @@ lav_mvn_cl_mi_scov_louis <- function(y1 = NULL,
     ycs <- ycsum_list[[p]]
     o_idx <- which(mp$pat[p, ])
     freq <- mp$freq[p]
+    wjm <- wt_j[jm] # the weights of the clusters with this pattern
+    if (cw$weighted) {
+      freq <- sum(wjm * nvec)
+    }
 
     # pattern totals
     m1b <- do.call(rbind, lapply(m1_list[jm], function(m) m[seq_len(nb)]))
@@ -181,15 +194,23 @@ lav_mvn_cl_mi_scov_louis <- function(y1 = NULL,
       m1b <- matrix(0, length(jm), 0L)
     }
     # chat_tot = G_p sum_j ycsum_pj + F_p sum_j n_pj m1b_j
-    chat_tot <- drop(g_p %*% colSums(ycs)) +
-      drop(f_p %*% colSums(nvec * m1b))
-    # cc_tot = G (sum yc yc') G' + cross terms + n-weighted quadratic
-    yy <- crossprod(y1w_c[mp$case.idx[[p]], o_idx, drop = FALSE])
-    m1s <- crossprod(ycs, m1b) # sum_j ycsum_pj m1b_j'
+    if (cw$weighted) {
+      yc_p <- y1w_c[mp$case.idx[[p]], o_idx, drop = FALSE]
+      chat_tot <- drop(g_p %*% colSums(ycs * wjm)) +
+        drop(f_p %*% colSums(wjm * nvec * m1b))
+      yy <- crossprod(yc_p * wt_i[mp$case.idx[[p]]], yc_p)
+      m1s <- crossprod(ycs * wjm, m1b)
+    } else {
+      chat_tot <- drop(g_p %*% colSums(ycs)) +
+        drop(f_p %*% colSums(nvec * m1b))
+      # cc_tot = G (sum yc yc') G' + cross terms + n-weighted quadratic
+      yy <- crossprod(y1w_c[mp$case.idx[[p]], o_idx, drop = FALSE])
+      m1s <- crossprod(ycs, m1b) # sum_j ycsum_pj m1b_j'
+    }
     w2 <- matrix(0, nb, nb) # sum_j n_pj (m1b m1b' + C1[bb])
     for (k in seq_along(jm)) {
       c1bb <- c1_list[[jm[k]]][seq_len(nb), seq_len(nb), drop = FALSE]
-      w2 <- w2 + nvec[k] * (tcrossprod(m1b[k, ]) + c1bb)
+      w2 <- w2 + wjm[k] * nvec[k] * (tcrossprod(m1b[k, ]) + c1bb)
     }
     cross <- g_p %*% m1s %*% t(f_p)
     cc_tot <- g_p %*% yy %*% t(g_p) + cross + t(cross) +
@@ -212,6 +233,9 @@ lav_mvn_cl_mi_scov_louis <- function(y1 = NULL,
   }
   # empty units: e ~ N(0, Sigma.W)
   n_empty <- length(mp$empty.idx)
+  if (n_empty > 0L && cw$weighted) {
+    n_empty <- sum(wt_i[mp$empty.idx])
+  }
   if (n_empty > 0L) {
     scov[i_muw, i_muw] <- scov[i_muw, i_muw] + 4 * n_empty * ow
     m_q <- sw %x% sw
@@ -232,18 +256,18 @@ lav_mvn_cl_mi_scov_louis <- function(y1 = NULL,
     # K_q: w -> t (p2 x nw)
     k_q <- matrix(0, p2, nw)
     if (nb > 0L) {
-      k_q[seq_len(nb), seq_len(nb)] <- diag(nb)
+      k_q[both_b_idx, seq_len(nb)] <- diag(nb)
     }
     if (nzm > 0L) {
       zm_idx <- zmis_q[[zpat2j[j]]]
-      k_q[nb + zm_idx, nb + seq_len(nzm)] <- diag(nzm)
+      k_q[between_b_idx[zm_idx], nb + seq_len(nzm)] <- diag(nzm)
     }
     # that = k_j + K m1
     that <- numeric(p2)
     if (nz > 0L) {
       zrow <- zc[j, ]
       zrow[is.na(zrow)] <- 0
-      that[nb + seq_len(nz)] <- zrow
+      that[between_b_idx] <- zrow
     }
     that <- that + drop(k_q %*% m1)
 
@@ -291,22 +315,25 @@ lav_mvn_cl_mi_scov_louis <- function(y1 = NULL,
     rstk <- (rstk + rstk[, com_idx, drop = FALSE]) / 2
 
     # Cov contribution: B C1 B' + 2 R (C1 x C1) R'
-    scov <- scov + bmat %*% c1 %*% t(bmat) +
-      2 * (rstk %*% (c1 %x% c1) %*% t(rstk))
+    # (note: we keep the order of the additions of the unweighted case,
+    # where wt_j[j] == 1, so that it is not affected at all)
+    scov <- scov + wt_j[j] * (bmat %*% c1 %*% t(bmat)) +
+      wt_j[j] * (2 * (rstk %*% (c1 %x% c1) %*% t(rstk)))
 
     # bookkeeping for the expected score
-    et_tot <- et_tot + tcrossprod(that) + k_q %*% c1 %*% t(k_q)
-    that_all <- that_all + that
+    et_tot <- et_tot + wt_j[j] * tcrossprod(that) +
+      wt_j[j] * (k_q %*% c1 %*% t(k_q))
+    that_all <- that_all + wt_j[j] * that
   }
   # part 1 has no (mu_w x sigma_w) transpose yet
   scov[i_sw, i_muw] <- t(scov[i_muw, i_sw])
 
   # ---- expected score (Fisher identity: == observed-data score) ----
   escore[i_muw] <- -2 * drop(ow %*% chat_all)
-  escore[i_sw] <- drop(nobs * lav_mat_vech_dd(ow) -
+  escore[i_sw] <- drop(cw$nobs * lav_mat_vech_dd(ow) -
     gow %*% as.vector(se_tot))
   escore[i_mub] <- -2 * drop(ob %*% that_all)
-  escore[i_sb] <- drop(nclusters * lav_mat_vech_dd(ob) -
+  escore[i_sb] <- drop(cw$nclusters * lav_mat_vech_dd(ob) -
     gob %*% as.vector(et_tot))
 
   res <- list(scov = scov, escore = escore)
@@ -338,11 +365,13 @@ lav_mvn_cl_mi_h_louis <- function(lavmodel = NULL,
   y1 <- lavdata@X[[1]]
   y2 <- lavsamplestats@YLp[[1]][[2]]$Y2
   ntotal <- lavsamplestats@ntotal
-  nclusters <- lp$nclusters[[2]]
   # note: the complete-data model has one 'within' term per level-1 unit,
   # *including* units with all level-1 variables missing; nunits may
-  # therefore exceed ntotal (which excludes the empty units)
-  nunits <- lp$nclusters[[1]]
+  # therefore exceed ntotal (which excludes the empty units); with
+  # cluster sampling weights, these are the weighted counts
+  cw <- lav_cl_mi_wt(lp)
+  nclusters <- cw$nclusters
+  nunits <- cw$nobs
 
   # current parameter values and implied moments
   implied <- lav_model_implied(lavmodel)
@@ -377,12 +406,12 @@ lav_mvn_cl_mi_h_louis <- function(lavmodel = NULL,
   #   E[d.impl] = E[d.2l] + s0,   E[u.impl] = E[u.2l] - s0
   # (the central second moments are shift-invariant)
   both_idx <- lp$both.idx[[2]]
-  nb <- length(both_idx)
+  both_b_idx <- match(both_idx, lp$ov.idx[[2]])
   s0 <- drop(mu_w)[both_idx]
   estat_mu_w <- drop(estat$Mu.W)
   estat_mu_w[both_idx] <- estat_mu_w[both_idx] + s0
   estat_mu_b <- drop(estat$Mu.B)
-  estat_mu_b[seq_len(nb)] <- estat_mu_b[seq_len(nb)] - s0
+  estat_mu_b[both_b_idx] <- estat_mu_b[both_b_idx] - s0
 
   # 2. Cov[ S_complete | v.obs ] in moment space (-2 logl scale)
   #    (out2 avoids re-converting the same implied moments)
@@ -408,7 +437,8 @@ lav_mvn_cl_mi_h_louis <- function(lavmodel = NULL,
   cgrad <- function(x) {
     glist2 <- lav_model_x2glist(lavmodel, type = type_glist, x = x)
     implied_x <- lav_model_implied(lavmodel, glist = glist2)
-    delta_x <- lav_model_delta(lavmodel, glist = glist2)[[1]]
+    delta_x <- lav_model_delta(lavmodel, glist = glist2,
+                               fold_means = FALSE)[[1]]
     # complete-data score (-2 logl scale) at the expected moments
     ow_x <- solve.default(implied_x$cov[[1]])
     resw <- estat_mu_w - drop(implied_x$mean[[1]])
@@ -441,7 +471,7 @@ lav_mvn_cl_mi_h_louis <- function(lavmodel = NULL,
   #    H_obj = term_a - Delta' Cov Delta / (4N)
   #    (lav_model_delta() columns are in the unconstrained space when
   #    ceq.simple.only, matching term_a)
-  delta <- lav_model_delta(lavmodel = lavmodel)[[1]]
+  delta <- lav_model_delta(lavmodel = lavmodel, fold_means = FALSE)[[1]]
   term_b <- crossprod(delta, scov %*% delta) / (4 * ntotal)
 
   hessian <- term_a - term_b
@@ -451,4 +481,85 @@ lav_mvn_cl_mi_h_louis <- function(lavmodel = NULL,
     hessian <- crossprod(k_mat, hessian %*% k_mat)
   }
   hessian
+}
+
+# ---------------------------------------------------------------------
+# (total) observed information in the *moment* space: minus the Hessian
+# of the observed-data loglikelihood with respect to
+# (Mu.W, vech(Sigma.W), Mu.B, vech(Sigma.B)), using Louis's method:
+#   I_obs = E[I_complete | v.obs] - Cov[S_complete | v.obs]
+# the first term is the observed information of two independent Gaussian
+# samples (level-1 units and clusters), evaluated at the expected
+# complete-data moments (one E-step); the second term is computed by
+# lav_mvn_cl_mi_scov_louis() (on the -2 logl scale, hence the factor 1/4)
+#
+# this replaces a numerical jacobian of the full-data gradient
+# (lav_mvn_cl_info_obs_engine); to remain compatible with that version,
+# the columns of the within-level means of the 'both' variables are set
+# to zero: these means are not parameters of the saturated model (they
+# are absorbed in Mu.B)
+lav_mvn_cl_mi_info_obs_louis <- function(y1 = NULL,
+                                         y2 = NULL,
+                                         lp = NULL,
+                                         mp = NULL,
+                                         mu_w = NULL,
+                                         sigma_w = NULL,
+                                         mu_b = NULL,
+                                         sigma_b = NULL) {
+  # including the empty units; with cluster sampling weights, these are
+  # the weighted counts
+  cw <- lav_cl_mi_wt(lp)
+  nunits <- cw$nobs
+  nclusters <- cw$nclusters
+  mu_w <- drop(mu_w)
+  mu_b <- drop(mu_b)
+
+  # 1. one E-step: expected complete-data moments
+  engine <- lav_mvn_cl_mi_em_engine(
+    y1 = y1, y2 = y2, lp = lp, mp = mp,
+    min_variance = .Machine$double.eps # no clamping here
+  )
+  out2 <- lav_mvn_cl_implied22l(
+    lp = lp, mu_w = mu_w, mu_b = mu_b,
+    sigma_w = sigma_w, sigma_b = sigma_b
+  )
+  theta <- engine$pack(
+    out2$mu_w, out2$mu_b, out2$sigma_w, out2$sigma_b,
+    out2$mu_z, out2$sigma_zz, out2$sigma_yz
+  )
+  estat <- engine$implied(engine$step(theta))
+
+  # convention shift (see lav_mvn_cl_mi_h_louis)
+  both_idx <- lp$both.idx[[2]]
+  both_w_idx <- match(both_idx, lp$ov.idx[[1]])
+  both_b_idx <- match(both_idx, lp$ov.idx[[2]])
+  s0 <- mu_w[both_w_idx]
+  estat_mu_w <- drop(estat$Mu.W)
+  estat_mu_w[both_w_idx] <- estat_mu_w[both_w_idx] + s0
+  estat_mu_b <- drop(estat$Mu.B)
+  estat_mu_b[both_b_idx] <- estat_mu_b[both_b_idx] - s0
+
+  # 2. E[I_complete | v.obs]
+  info_w <- nunits * lav_mvn_info_observed_samp(
+    sample_mean = estat_mu_w, sample_cov = estat$Sigma.W,
+    mu = mu_w, sigma_1 = sigma_w
+  )
+  info_b <- nclusters * lav_mvn_info_observed_samp(
+    sample_mean = estat_mu_b, sample_cov = estat$Sigma.B,
+    mu = mu_b, sigma_1 = sigma_b
+  )
+
+  # 3. Cov[S_complete | v.obs] (-2 logl scale)
+  scov <- lav_mvn_cl_mi_scov_louis(
+    y1 = y1, y2 = y2, lp = lp, mp = mp,
+    mu_w = mu_w, sigma_w = sigma_w, mu_b = mu_b, sigma_b = sigma_b,
+    out = out2
+  )$scov
+
+  information <- lav_mat_bdiag(info_w, info_b) - scov / 4
+
+  # the within-level means of the 'both' variables are not perturbed
+  information[, both_w_idx] <- 0
+
+  information
 }

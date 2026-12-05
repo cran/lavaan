@@ -119,6 +119,16 @@ lavTest <- function(lavobject, test = "standard",               # nolint
 }
 
 # synonyms for the test statistics: canonical name -> accepted aliases
+# the scaled (robust) test statistics: the ones fitMeasures() reports the
+# ".scaled" fit measures for (the first available one), and the one the
+# sam() measurement-block table shows when requested
+lav_test_scaled_names <- c(
+  "satorra.bentler",
+  "yuan.bentler", "yuan.bentler.mplus", "yuan.chan",
+  "mean.var.adjusted", "scaled.shifted",
+  "mean.var.adjusted.corrected", "scaled.shifted.corrected"
+)
+
 lav_test_synonyms <- list(
   standard = c("chisq", "chi", "chi-square", "chi.square"),
   satorra.bentler = c(
@@ -318,7 +328,7 @@ lav_model_test <- function(lavobject = NULL,
   # core test machinery (eg sem(test = "yuan.chan")), drop it with a note.
   if (any(test == "yuan.chan")) {
     lav_msg_warn(gettext(
-      "test = \"yuan.chan\" is only available for sam(sam.method = \"global\");
+      "test = \"yuan.chan\" is only available for sam(sam_method = \"global\");
        it will be ignored here."))
     test <- test[test != "yuan.chan"]
     if (length(test) == 0L) {
@@ -579,11 +589,24 @@ lav_model_test <- function(lavobject = NULL,
     } else if (lavoptions$estimator == "PML") {
       if (this_test == "mean.var.adjusted") {
         label <- "mean+var adjusted correction (PML)"
+        # saturated model (df == 0): the asymptotic mean and variance of
+        # the PLRT are both zero, and the adjusted df/scaling factor are a
+        # 0/0 ratio; mirror the other scaled tests (lav_test_scaled_na):
+        # unscaled statistic, df = 0, NA p-value and scaling factor
+        if (test_1[[1]]$df == 0L) {
+          pml$stat <- test_1[[1]]$stat
+          pml$df <- 0L
+          pml$p.value <- as.numeric(NA)
+          pml$scaling.factor <- as.numeric(NA)
+          pml_stat_group <- test_1[[1]]$stat.group
+        } else {
+          pml_stat_group <- test_1[[1]]$stat.group * pml$scaling.factor
+        }
         test_1[[this_test]] <-
           list(
             test = this_test,
             stat = pml$stat,
-            stat.group = test_1[[1]]$stat.group * pml$scaling.factor,
+            stat.group = pml_stat_group,
             df = pml$df,
             pvalue = pml$p.value,
             scaling.factor = 1 / pml$scaling.factor,
@@ -708,7 +731,7 @@ lav_model_test <- function(lavobject = NULL,
       boot_test <- attr(vcov_1, "BOOT.TEST")
       if (is.null(boot_test)) {
         if (!is.null(lavoptions$bootstrap)) {
-          r <- as.integer(lavoptions$bootstrap$R)
+          r <- as.integer(lavoptions$bootstrap)
         } else {
           r <- 1000L
         }

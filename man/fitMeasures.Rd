@@ -143,6 +143,25 @@ fit of a latent variable model.}
   as before.
 }
 \details{
+For models with a casewise likelihood (data-defined, \code{":~"},
+parameters estimated by an external backend; random slopes), no test
+statistic and no (comparable) saturated model exist, and only the
+log-likelihood based measures are available: \code{"npar"},
+\code{"ntotal"}, \code{"logl"}, \code{"aic"}, \code{"bic"} and
+\code{"bic2"} (plus \code{"scaling.factor.h0"} for random slopes with
+robust standard errors). Requesting any other measure is an error.
+
+For two-level models, \code{"srmr_within"} and \code{"srmr_between"} are
+based on the residual correlations (the difference between the unrestricted
+and the model-implied correlation matrix) of each level. The alternative
+versions \code{"srmr_within_mplus"} and \code{"srmr_between_mplus"} follow
+the definition used by Mplus (version 8.1 and later): the diagonal elements
+are the relative variance residuals, the mean residuals are included (the
+means of the variables that are split belong to the between level), and
+the elements that only involve fixed exogenous covariates are not counted.
+If \code{mimic = "Mplus"}, these are also the values that are reported as
+\code{"srmr_within"} and \code{"srmr_between"}.
+
 When a scaled (or robust) test statistic is requested (for example, by using
 \code{test = "satorra.bentler"}), the function will also return fit indices
 based on the scaled chi-square statistic, rather than the standard version.
@@ -167,7 +186,14 @@ It is also worth noting that, for models involving ordered categorical data,
 robust fit indices are only computed if the underlying matrix of tetrachoric or
 polychoric correlations is positive definite. If this condition is not
 met---which is not uncommon in small samples---the robust measures are reported 
-as \code{NA}.
+as \code{NA}. In addition, these robust fit indices are based on the fit of
+the model to the tetrachoric or polychoric correlations only, where the
+thresholds are assumed to be free and unrestricted. If the model imposes
+restrictions on the thresholds (for example, thresholds that are constrained
+to be equal across groups in a measurement invariance setting), or if the
+scaling factors or residual variances of the ordered indicators are free
+parameters, the robust measures are reported as \code{NA} (with a warning).
+In these settings, the scaled versions are still available.
 
 Finally, in some situations (especially when the data contains missing values),
 computing these robust fit indices may be computationally intensive. To avoid

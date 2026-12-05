@@ -151,10 +151,15 @@ lav_fit_pgfi <- function(gfi = NULL, nel = NULL, df = NULL) {
 # always using N (if a user needs N-1, just replace N by N-1)
 lav_fit_gfi <- function(x2 = NULL, df = NULL, n = NULL, p = NULL,
                         c_hat = 1.0) {
+  # saturated model (df == 0): c_hat only enters multiplied by df, but is
+  # NA when it comes from a scaled test statistic; use c_hat = 1 so that
+  # the (robust) GFI equals its perfect-fit value
+  if (length(df) == 1L && is.finite(df) && df == 0) {
+    c_hat <- 1
+  }
   if (length(x2) == 0L || !is.finite(x2) || !is.finite(df) ||
     !is.finite(n) || !is.finite(p) ||
     length(c_hat) == 0L || !is.finite(c_hat)) {
-    # (c_hat is NA for a saturated model with a scaled test statistic)
     return(as.numeric(NA))
   }
 
@@ -317,9 +322,19 @@ lav_fit_gfi_lavobject <- function(lavobject = NULL, fit_measures = "gfi",
                                   scaled_test = "none",
                                   ci_level = 0.90,
                                   robust = TRUE,
-                                  cat_nonpd = "na") {
+                                  cat_nonpd = "na",
+                                  h1_model = NULL) {
   # check lavobject
   stopifnot(inherits(lavobject, "lavaan"))
+
+  # user-provided h1 model (only needed here for the FIML-corrected
+  # robust quantities; the @test slot has already been updated)
+  if (!is.null(h1_model)) {
+    stopifnot(inherits(h1_model, "lavaan"))
+  } else if (!is.null(lavobject@external$h1.model)) {
+    stopifnot(inherits(lavobject@external$h1.model, "lavaan"))
+    h1_model <- lavobject@external$h1.model
+  }
 
   # check for categorical
   categorical_flag <- lavobject@Model@categorical
@@ -371,7 +386,8 @@ lav_fit_gfi_lavobject <- function(lavobject = NULL, fit_measures = "gfi",
     fiml <- try(
       lav_fit_fiml_corrected(lavobject,
         baseline_model = NULL,
-        version = version
+        version = version,
+        h1_model = h1_model
       ),
       silent = TRUE
     )
@@ -435,6 +451,20 @@ lav_fit_gfi_lavobject <- function(lavobject = NULL, fit_measures = "gfi",
 
   # ---------- the 'old' (LISREL) GFI and friends ----------
   if (any(fit_gfi_lisrel %in% fit_measures)) {
+    # the LISREL GFI is a weighted residual ratio on the sample statistics,
+    # and needs the weight matrix of the fit function that was minimised;
+    # PML has no such weight matrix (it is a composite likelihood over the
+    # bivariate tables, not a discrepancy function on summary statistics)
+    if (lavobject@Options$estimator == "PML") {
+      lav_msg_stop(gettextf(
+        "the LISREL-style fit measures %s are not available for estimator
+         PML, because they require the weight matrix of a discrepancy
+         function on the sample statistics, which PML does not use. The
+         chi-square based GFI (%s) is available instead.",
+        lav_msg_view(fit_gfi_lisrel, "none"),
+        lav_msg_view(c("gfi", "gfi_lrt", "gfi_rls"), "none")))
+    }
+
     # extract ingredients
     wls_obs <- lav_inspect_wls_obs(lavobject)
     wls_est <- lav_inspect_wls_est(lavobject)
@@ -542,6 +572,12 @@ lav_fit_gfi_lavobject <- function(lavobject = NULL, fit_measures = "gfi",
         # for T_LR and T_RLS (Maydeu-Olivares et al., 2024, Eq. 19), so we only
         # need the unadjusted RLS statistic and reuse the same scaling factor(s)
         xx3_rls <- x2_rls
+        # saturated model (df == 0): the scaling factor (and shift) are
+        # undefined; the scaled statistic equals the unscaled one
+        if (df == 0) {
+          c_hat <- c_hat3 <- 1
+          shift_par <- 0
+        }
         xx3_scaled_rls <- x2_rls / c_hat + shift_par
       }
     }

@@ -174,7 +174,8 @@ lav_object_summary <- function(object, header = TRUE,
       sam.approach = !is.null(object@internal$sam.method),
       optim.method = object@Options$optim.method,
       optim.iterations = object@optim$iterations,
-      optim.converged = object@optim$converged
+      optim.converged = object@optim$converged,
+      backend = object@optim$backend$name # NULL unless imported results
     )
 
     # sam or sem?
@@ -202,6 +203,7 @@ lav_object_summary <- function(object, header = TRUE,
         sam.mm.table = object@internal$sam.mm.table,
         sam.mm.rel = object@internal$sam.mm.rel,
         sam_trunc = lav_sam_trunc_bias_se(object),
+        sam_attenuation = object@internal$sam_attenuation,
         sam.struc.fit = object@internal$sam.struc.fit,
         ngroups = object@Data@ngroups,
         group.label = object@Data@group.label,
@@ -278,10 +280,39 @@ lav_object_summary <- function(object, header = TRUE,
         con_jac_rank <- qr(object@Model@con.jac)$rank
       }
 
+      # correlation structure: FALSE, "TRUE" (all observed variables have
+      # unit variance) or "Partial" (only a subset of the observed
+      # variables, see the .correlation.ov option, is standardized)
+      correlation_flag <- FALSE
+      if (isTRUE(object@Options$correlation)) {
+        correlation_flag <- "TRUE"
+        correlation_ov <- object@Options$.correlation.ov
+        if (length(correlation_ov) > 0L) {
+          ov_all <- unique(unlist(lav_pt_vnames(object@ParTable, "ov")))
+          if (!all(ov_all %in% correlation_ov)) {
+            correlation_flag <- "Partial"
+          }
+        }
+      }
+
       res$optim <- list(
-        estimator = object@Options$estimator,
+        # two-level GLS is fitted as two-level WLS with a normal-theory
+        # weight matrix (see lav_samp_wls_2l())
+        estimator = if (object@Data@nlevels > 1L &&
+          object@Options$estimator == "WLS" &&
+          !is.null(object@Options$estimator.orig) &&
+          object@Options$estimator.orig == "GLS") {
+          "GLS"
+        } else {
+          object@Options$estimator
+        },
         estimator.args = object@Options$estimator.args,
-        optim.method = object@Options$optim.method,
+        correlation = correlation_flag,
+        optim.method = if (!is.null(object@optim$backend)) {
+          object@optim$backend$name # results imported from a backend
+        } else {
+          object@Options$optim.method
+        },
         npar = object@Model@nx.free,
         eq.constraints = object@Model@eq.constraints,
         nrow.ceq.jac = nrow_ceq_jac,
@@ -298,6 +329,40 @@ lav_object_summary <- function(object, header = TRUE,
             rotation = object@Options$rotation,
             rotation.args = object@Options$rotation.args
           )
+      }
+      # 3b. multiple-group agreement rotation and alignment: the reference
+      # group (as a label) comes from the rotation information of step 16
+      rot_blk <- object@internal$rotation
+      rot_blk <- if (length(rot_blk) > 0L) rot_blk[[1L]] else NULL
+      ref_label <- function(ref) {
+        if (is.null(ref) || !is.numeric(ref)) {
+          return(NULL)
+        }
+        glab <- object@Data@group.label
+        if (length(glab) >= ref) glab[ref] else as.character(ref)
+      }
+      if (!is.null(res$rotation) && object@Data@ngroups > 1L &&
+          object@Options$rotation != "none" &&
+          isTRUE(object@Options$rotation.args$mg_agreement) &&
+          !("loadings" %in% object@Options$group.equal)) {
+        res$rotation$mg_agreement <- TRUE
+        blk_names <- names(rot_blk)
+        if (is.null(blk_names)) {
+          blk_names <- rep("", length(rot_blk))
+        }
+        set_idx <- which(blk_names != "alignment")
+        if (length(set_idx) > 0L) {
+          res$rotation$reference_group <-
+            ref_label(rot_blk[[set_idx[1L]]]$mg_agreement_reference_group)
+        }
+      }
+      if (!is.null(object@Options$alignment) &&
+          object@Options$alignment != "none" && object@Data@ngroups > 1L) {
+        res$alignment <- list(
+          alignment = object@Options$alignment,
+          alignment.args = object@Options$alignment.args,
+          reference_group = ref_label(rot_blk$alignment$reference_group)
+        )
       }
 
       # 4. summarize lavdata
@@ -347,11 +412,16 @@ lav_object_summary <- function(object, header = TRUE,
       lav_msg_warn(gettext(
         "fit measures not available: this sam object was created by an
          older version of lavaan; please rerun sam()"))
+    } else if (lav_model_dv_flag(object@Model) &&
+               is.null(object@loglik$loglik)) {
+      lav_msg_warn(gettext(
+        "fit measures not available for models with data-defined (:~)
+         parameters that have not been estimated (no loglikelihood)"))
     } else if (length(object@Options$test) == 1L &&
       object@Options$test == "none" &&
-      length(object@Model@rv.ov) == 0L &&
-      length(object@Model@rv.lv) == 0L) {
-      # (random-slope models do provide the loglikelihood-based
+      !lav_object_casewise_flag(object)) {
+      # (casewise model classes -- random slopes, data-defined parameters
+      #  estimated by a backend -- do provide the loglikelihood-based
       #  measures, despite test = "none")
       lav_msg_warn(gettext(
         "fit measures not available if test = \"none\""))

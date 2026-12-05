@@ -25,7 +25,7 @@ lavParseModelString <- function(model_syntax = "", as_data_frame = FALSE,   # no
      lav_msg_view(parser_choices, "or")))
   }
 
-  switch(parser,
+  flat <- switch(parser,
   old = # original/classic parser
     lav_parse_model_string_orig(model_syntax = model_syntax,
        as_data_frame = as_data_frame),
@@ -36,6 +36,156 @@ lavParseModelString <- function(model_syntax = "", as_data_frame = FALSE,   # no
     lav_parse_model_string_open(model_syntax = model_syntax,
       as_data_frame = as_data_frame)
   )
+
+  flat <- lav_syntax_reorder_levels(flat)
+  lav_syntax_merge_blocks(flat)
+}
+
+# the order of the levels is determined by the order in which the "level:"
+# blocks appear in the model syntax: the first one is the within level.
+# To allow users to write (say) "level: 2" before "level: 1", we reorder
+# the level blocks (within each group) if the level labels have a natural
+# order:
+# - all labels are numbers: increasing order (level: 1 comes first)
+# - a label equals "within": this level comes first
+# - a label equals "between" (two levels only): this level comes last
+# - a label equals the name of the cluster variable (two levels only; only
+#   if 'between' is given, see lavaan()): this level comes last
+# in all other cases, the order of appearance is kept
+lav_syntax_reorder_levels <- function(flat, between = NULL) {
+  if (is.null(flat$op) || length(flat$op) == 0L || is.null(flat$lhs) ||
+      is.null(flat$rhs)) {
+    return(flat)
+  }
+  nrows <- length(flat$op)
+  block_lhs <- tolower(flat$lhs)
+  header_flag <- flat$op == ":"
+  level_flag <- header_flag & block_lhs == "level"
+  group_flag <- header_flag & block_lhs == "group"
+  # only group and level block identifiers are handled here
+  if (!any(level_flag) || any(header_flag & !level_flag & !group_flag)) {
+    return(flat)
+  }
+  level_values <- unique(flat$rhs[level_flag])
+  nlevels <- length(level_values)
+  if (nlevels < 2L) {
+    return(flat)
+  }
+
+  # rank of each level value
+  level_num <- suppressWarnings(as.numeric(level_values))
+  if (!anyNA(level_num)) {
+    level_rank <- rank(level_num, ties.method = "first")
+  } else {
+    level_rank <- as.numeric(seq_len(nlevels))
+    level_low <- tolower(level_values)
+    level_rank[level_low == "within"] <- 0
+    if (nlevels == 2L) {
+      level_rank[level_low == "between"] <- nlevels + 1
+      if (is.character(between) && length(between) == 1L &&
+          sum(level_values == between) == 1L && !any(level_rank == 0)) {
+        level_rank[level_values == between] <- nlevels + 1
+      }
+    }
+  }
+  if (!is.unsorted(level_rank)) {
+    # the levels appear in their natural order: nothing to do
+    return(flat)
+  }
+
+  # sort key per row: group segment, and the rank of the current level
+  # (zero for the rows that precede the first level block of a group)
+  group_seg <- cumsum(group_flag)
+  level_key <- numeric(nrows)
+  current <- 0
+  for (i in seq_len(nrows)) {
+    if (group_flag[i]) {
+      current <- 0
+    } else if (level_flag[i]) {
+      current <- level_rank[match(flat$rhs[i], level_values)]
+    }
+    level_key[i] <- current
+  }
+  row_order <- order(group_seg, level_key, seq_len(nrows))
+
+  # permute the rows (keeping the attributes of flat)
+  flat_attr <- attributes(flat)
+  same_length <- vapply(flat, length, 1L) == nrows
+  if (!all(same_length)) {
+    return(flat)
+  }
+  flat[] <- lapply(flat, function(x) x[row_order])
+  attributes(flat) <- flat_attr
+
+  # renumber the blocks; a block identifier carries the block number of
+  # the block that it opens
+  if (!is.null(flat$block)) {
+    header_flag <- header_flag[row_order]
+    block <- flat$block
+    block[!header_flag] <- match(block[!header_flag],
+                                 unique(block[!header_flag]))
+    next_block <- max(c(block[!header_flag], 0L)) + 1L
+    for (i in rev(seq_len(nrows))) {
+      if (header_flag[i]) {
+        block[i] <- next_block
+      } else {
+        next_block <- block[i]
+      }
+    }
+    flat$block <- as.integer(block)
+  }
+
+  flat
+}
+
+# if the same block (eg "level: 1") appears more than once in the model
+# syntax, the parsers assign a new block number to each occurrence;
+# lavaanify() merges these blocks (since 0.6-12), but the block column of
+# the flat model must reflect this too: otherwise, the role of a variable
+# is determined per occurrence (eg a covariate in the first "level: 1"
+# block, whose variance is only mentioned in the second "level: 1" block,
+# would still be treated as exogenous when the data is processed)
+lav_syntax_merge_blocks <- function(flat) {
+  if (is.null(flat$block) || is.null(flat$op) || length(flat$op) == 0L) {
+    return(flat)
+  }
+  block_op_idx <- which(flat$op == ":")
+  if (length(block_op_idx) < 2L) {
+    return(flat)
+  }
+
+  # the block label of each row: the current values of all the block
+  # identifiers (group, level, ...), exactly as in lavaanify()
+  blocks_lhs <- unique(tolower(flat$lhs[block_op_idx]))
+  current <- rep("0", length(blocks_lhs))
+  label <- character(length(flat$op))
+  for (i in seq_along(flat$op)) {
+    if (flat$op[i] == ":") {
+      current[match(tolower(flat$lhs[i]), blocks_lhs)] <- flat$rhs[i]
+    }
+    label[i] <- paste(current, collapse = ".")
+  }
+  # a block identifier that is immediately followed by another block
+  # identifier (eg "group: 1" followed by "level: 1") belongs to the block
+  # that is opened by the last one
+  for (i in rev(block_op_idx)) {
+    if (i < length(flat$op) && flat$op[i + 1L] == ":") {
+      label[i] <- label[i + 1L]
+    }
+  }
+  # rows before the first block identifier keep their own block
+  first <- block_op_idx[1L]
+  if (first > 1L) {
+    label[seq_len(first - 1L)] <- ""
+  }
+
+  if (!anyDuplicated(unique(cbind(label, flat$block))[, 1L])) {
+    # no repeated blocks: nothing to do
+    return(flat)
+  }
+
+  flat$block <- match(label, unique(label))
+  flat
 }
 
 # the 'original' parser (up to 0.6-17)
@@ -52,6 +202,9 @@ lav_parse_model_string_orig <- function(model_syntax = "",
 
   # replace semicolons with newlines prior to split
   model_syntax <- gsub(";", "\n", model_syntax, fixed = TRUE)
+
+  # CRLF line endings
+  model_syntax <- gsub("\r", "", model_syntax, fixed = TRUE)
 
   # remove all whitespace prior to split
   model_syntax <- gsub("[ \t]+", "", model_syntax, perl = TRUE)

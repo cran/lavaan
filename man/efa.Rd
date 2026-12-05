@@ -1,6 +1,5 @@
 \name{efa}
 \alias{efa}
-\alias{rotation}
 \title{Exploratory Factor Analysis}
 \description{
 Fit one or more Exploratory Factor Analysis (EFA) model(s).}
@@ -27,7 +26,13 @@ efa(data = NULL, nfactors = 1L, sample_cov = NULL, sample_nobs = NULL,
     level and two factors at the between level.}
 \item{sample_cov}{Numeric matrix. A sample variance-covariance matrix.
     The rownames and/or colnames must contain the observed variable names.
-    Unlike sem and CFA, the matrix may be a correlation matrix.}
+    Unlike sem and CFA, the matrix may be a correlation matrix: if all
+    variances are one (and no \code{correlation} argument is given), the
+    matrix is analyzed as a correlation structure
+    (\code{correlation = TRUE}), which gives the standard errors of a
+    correlation matrix; the loadings and the fit measures are the same as
+    for a covariance matrix. Set \code{correlation = FALSE} to analyze it
+    as a covariance matrix anyway.}
 \item{sample_nobs}{Number of observations if the full data frame is missing
     and only the sample variance-covariance matrix is given.}
 \item{rotation}{Character or a list with first element a character variable.
@@ -48,10 +53,16 @@ efa(data = NULL, nfactors = 1L, sample_cov = NULL, sample_nobs = NULL,
     The default options (and their alternatives) are \code{orthogonal = FALSE},
    \code{row_weights = "default"} (or \code{"kaiser"},
    \code{"cureton.mulaik"} or \code{"none"}), \code{std_ov = TRUE},
-   \code{algorithm = "gpa"} (or \code{"pairwise"}), \code{rstarts = 30},
-   \code{gpa_tol = 1e-05}, \code{tol = 1e-08}, \code{max_iter = 10000L},
+   \code{algorithm = "gpa"} (or \code{"pairwise"}),
+   \code{pairwise_accelerate = TRUE}, \code{rstarts = 30},
+   \code{gpa_tol = 1e-05} (tolerance on the projected gradient, for both
+   algorithms), \code{tol = 1e-08} (tolerance on the change of the
+   criterion, derivative-free pairwise search only),
+   \code{max_iter = 10000L},
    \code{warn = FALSE}, \code{verbose = FALSE}, \code{reflect = TRUE},
-   \code{order_lv_by = "index"} (or \code{"sumofsquares"} or \code{"none"}).
+   \code{order_lv_by = "index"} (or \code{"sumofsquares"} or \code{"none"};
+   for bifactor rotation, the general factor always stays in the first
+   position and the ordering rule is applied to the specific factors only).
    Since version 0.7-2 (and similar to version 2026.6 of the GPArotation
    package), the gradient projection algorithm determines the step size
    using the Barzilai-Borwein method, combined with a non-monotone line
@@ -67,7 +78,10 @@ efa(data = NULL, nfactors = 1L, sample_cov = NULL, sample_nobs = NULL,
    Other options are specific for a particular rotation criterion:
    \code{geomin_epsilon = 0.001}, \code{orthomax_gamma = 1},
    \code{promax_kappa = 4},
-   \code{cf_gamma = 0}, and \code{oblimin_gamma = 0}.
+   \code{cf_gamma = 0}, \code{oblimin_gamma = 0}, and \code{simplimax_k = 0}
+   (the number of loadings that simplimax drives to zero; \code{0} means
+   \eqn{p(m-1)}, with \eqn{p} the number of indicators and \eqn{m} the
+   number of factors).
 
    For the target rotation methods (\code{target.strict}, \code{target} and
    \code{pst}), the \code{target} option (and, for \code{pst}, the optional
@@ -87,7 +101,10 @@ efa(data = NULL, nfactors = 1L, sample_cov = NULL, sample_nobs = NULL,
    The options should now be given in the \code{rotation} argument as a list.}
 \item{ov_names}{Character vector. The variables names that are needed for
    the EFA. Should be a subset of the variables names in the data.frame.
-   By default (if NULL), all the variables in the data are used.}
+   By default (if NULL), all the variables in the data are used. For long
+   panel data (with the \code{panel=} argument, see \code{\link{lavaan}}),
+   \code{ov_names} is required, and contains the wide variable names (as
+   in \code{c("x1", "y1", "z1")}).}
 \item{bounds}{Per default, \code{bounds = "pos.var"} forces all variances
    of both observed and latent variables to be strictly nonnegative. See
    the entry in \code{\link{lavOptions}} for more options.}
@@ -110,6 +127,14 @@ efa(data = NULL, nfactors = 1L, sample_cov = NULL, sample_nobs = NULL,
     combined. By default, the same number of factors is extracted in every
     block, but a different number of factors per block can be requested by
     supplying \code{nfactors} as a list (see the \code{nfactors} argument).
+    If the factor loadings are constrained to be equal across groups
+    (\code{group_equal = "loadings"}), a single rotation (based on the
+    first group) is used for all groups. The factor variances and covariances
+    are then fixed (to unity and, for an orthogonal rotation, to zero) in
+    the first group only, and they are freely estimated in the other
+    groups, even if \code{orthogonal = TRUE}. To force the same factor
+    covariance matrix in all groups, add both \code{"lv.variances"} and
+    \code{"lv.covariances"} to \code{group_equal}.
     The promax rotation method (taken from the stats package) is only 
     provided for convenience. Because promax is a two-step algorithm (first 
     varimax, then oblique rotation to get simple structure), it does not 
@@ -127,7 +152,10 @@ efa(data = NULL, nfactors = 1L, sample_cov = NULL, sample_nobs = NULL,
 }
 \seealso{
     \code{\link{lav_efalist_summary}} for a summary method if the output is
-    of class \code{efaList}. 
+    of class \code{efaList}; \code{\link{esem}} for exploratory structural
+    equation modeling, where one or more sets of exploratory factors (defined
+    with the \code{efa()} modifier in the model syntax) are combined with a
+    structural part, confirmatory factors, or other sets.
 }
 \examples{
 ## The famous Holzinger and Swineford (1939) example

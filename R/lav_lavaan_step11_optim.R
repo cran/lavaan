@@ -22,8 +22,6 @@ lav_step11_estoptim <- function(lavdata = NULL,
   #   case else
   #     set 1 in lavoptions$optim.attempts if it wasn't specified
   #     try x <- lav_model_est(...)
-  #     (the two attempts with optim.parscale = "standardized" are skipped
-  #      if the constraints do not allow rescaling the parameters)
   #     if not successful and optim.attempts > 1L
   #       try x <- lav_optim_estimate(...) with
   #         options$optim.parscale = "standardized"
@@ -56,37 +54,20 @@ lav_step11_estoptim <- function(lavdata = NULL,
   if (lavoptions$do.fit && lavoptions$estimator != "none" &&
     lavmodel@nx.free > 0L) {
     # models with data-defined (":~") parameters need a casewise
-    # likelihood; lavaan cannot (yet) estimate them
-    if (any(lavpartable$op == ":~")) {
+    # likelihood; lavaan cannot (yet) estimate them (optim.method = "none"
+    # is the dry run used when results are imported from a backend, see
+    # lav_object_backend_results())
+    if (any(lavpartable$op == ":~") && lavoptions$optim.method != "none") {
       lav_msg_stop(gettext(
         "models with data-defined (:~) parameters require a casewise
         likelihood, and can not (yet) be estimated by lavaan itself;
-        use do_fit = FALSE to obtain the model specification (parameter
-        table, starting values, dv.function) for an external backend."))
+        use the backend= argument to estimate the model with a registered
+        external backend (see lavBackendRegister()), or do_fit = FALSE to
+        obtain the model specification (parameter table, starting values,
+        dv.function) for an external backend."))
     }
     if (lav_verbose()) {
       cat("lavoptim           ... start:\n")
-    }
-
-    # stopgap: rescaling the parameters (optim.parscale) imposes the
-    # constraints on the SCALED parameters, which distorts all but the
-    # simplest constraints (see lav_con_parscale_safe()); if so, never
-    # rescale: ignore an explicit request (with a warning), and skip the
-    # rescaling attempts (2 and 4) of the retry cascade below; without
-    # this, a 'converged' solution could be returned that violates the
-    # constraints the user asked for
-    parscale_ok <- lav_con_parscale_safe(
-      lavmodel = lavmodel,
-      lavpartable = lavpartable
-    )
-    if (!parscale_ok && !is.null(lavoptions$optim.parscale) &&
-        lavoptions$optim.parscale != "none") {
-      lav_msg_warn(gettext(
-        "optim_parscale is ignored: parameter scaling is not (yet)
-        available when the model contains inequality constraints,
-        nonlinear equality constraints, or linear equality constraints
-        that are not of the form a == b."))
-      lavoptions$optim.parscale <- "none"
     }
 
     # the EM optimizer only supports two-level models with a single
@@ -111,7 +92,7 @@ lav_step11_estoptim <- function(lavdata = NULL,
     }
 
     # random slopes? check if the EM version can handle this model
-    rv_flag <- length(lavmodel@rv.ov) > 0L || length(lavmodel@rv.lv) > 0L
+    rv_flag <- lav_model_rs_flag(lavmodel)
     if (lavoptions$optim.method == "em" && rv_flag) {
       em_reason <- lav_mvn_cl_rs_em_ok(lavcache[[1]]$rs)
       if (length(em_reason) > 0L) {
@@ -122,6 +103,34 @@ lav_step11_estoptim <- function(lavdata = NULL,
             paste(em_reason, collapse = "; ")))
         }
         lavoptions$optim.method <- "nlminb"
+      }
+    }
+
+    # pd_lv = TRUE (new in 0.7-3): keep the variance-covariance matrix of
+    # the latent variables positive definite, by reparameterizing (the
+    # blocks of) PSI during optimization; see lav_model_pd.R
+    pd <- NULL
+    if (lav_model_pd_on(lavoptions) && lavoptions$optim.method != "none") {
+      # only for the quasi-Newton optimizers (lav_model_est()), and for
+      # the EM algorithm (where the M-step is done with pd_lv = TRUE)
+      pd_on <- TRUE
+      if (lavoptions$optim.method %in% c("gn", "noniter")) {
+        if (identical(lavoptions$pd.lv, "auto")) {
+          # pd_lv = "auto": silently do nothing
+          pd_on <- FALSE
+        } else {
+          lav_msg_stop(gettextf(
+            "pd_lv = TRUE is not available if optim_method = %s; use
+            optim_method = \"nlminb\" instead.",
+            dQuote(lavoptions$optim.method)))
+        }
+      }
+      # check if we can handle this model (if not: error, unless
+      # pd_lv = "auto": the offending blocks are then left alone)
+      if (pd_on) {
+        pd <- lav_model_pd_setup(lavmodel = lavmodel,
+                                 lavpartable = lavpartable,
+                                 lavoptions = lavoptions)
       }
     }
 
@@ -254,12 +263,16 @@ lav_step11_estoptim <- function(lavdata = NULL,
         }
       }
 
-      # EM-stall -> nlminb hand-off (new in 0.7-1): the EM iterations
-      # typically stop because the loglikelihood stalls (fx_tol) before
-      # the gradient becomes small (dx_tol); in that case, refine the
-      # solution with nlminb, warm-started at the EM values; if nlminb
-      # gets lost in parameter space (non-finite values, a worse
-      # solution) or does not converge, we keep the EM solution;
+      # EM -> nlminb hand-off (new in 0.7-1): the EM iterations stop
+      # because the loglikelihood stalls (fx_tol), or because the gradient
+      # becomes small (dx_tol); the latter is an absolute criterion that
+      # depends on the scale of the parameters, and the solution may
+      # still be (slightly) off. Therefore, we always refine the solution
+      # with nlminb (0.7-3; before, only if max|grad| >= dx_tol),
+      # warm-started at the EM values, so that the final solution meets
+      # the same convergence criteria as a solution found by nlminb
+      # alone; if nlminb gets lost in parameter space (non-finite values,
+      # a worse solution) or does not converge, we keep the EM solution;
       # returns list(x = , accepted = )
       run_handoff <- function(x) {
         accept <- FALSE
@@ -271,14 +284,14 @@ lav_step11_estoptim <- function(lavdata = NULL,
           lavdata = lavdata,
           lavcache = lavcache
         ), silent = TRUE)
-        # random slopes: if the M-step model used the variance floor,
-        # the EM fixed point is not the optimum of the exact model:
-        # always run the hand-off
-        force_handoff <- isTRUE(attr(x, "rs.floored"))
-        if (!inherits(dx_em, "try-error") && all(is.finite(dx_em)) &&
-            (force_handoff || max(abs(dx_em)) >= em_dx_tol)) {
+        # pd_lv = TRUE: an EM solution that is not admissible (this should
+        # not happen: the M-step is constrained) is never kept
+        pd_bad <- !is.null(pd) &&
+          !lav_model_pd_admissible(as.numeric(x), pd = pd)
+        # (the gradient is only used to check if nlminb can start here)
+        if (!inherits(dx_em, "try-error") && all(is.finite(dx_em))) {
           if (lav_verbose()) {
-            cat("EM stalled (max|grad| = ", max(abs(dx_em)),
+            cat("EM ended (max|grad| = ", max(abs(dx_em)),
                 "); handing off to nlminb\n")
           }
           # objective at the EM solution (for the accept/reject check)
@@ -311,7 +324,8 @@ lav_step11_estoptim <- function(lavdata = NULL,
             isTRUE(attr(x2, "converged")) &&
             all(is.finite(x2)) &&
             is.finite(attr(x2, "fx")[1]) &&
-            (inherits(fx_em, "try-error") || !is.finite(fx_em[1]) ||
+            (pd_bad || inherits(fx_em, "try-error") ||
+             !is.finite(fx_em[1]) ||
              attr(x2, "fx")[1] <= fx_em[1] + 1e-10))
           if (accept) {
             x <- x2
@@ -338,6 +352,34 @@ lav_step11_estoptim <- function(lavdata = NULL,
         !isFALSE(lavoptions$em.args$early_handoff) &&
         em_fx_tol < 1e-03
       x <- run_em(lavmodel, if (early_flag) 1e-03 else em_fx_tol)
+
+      # pd_lv = TRUE: if the (constrained) EM failed, or if its solution is
+      # not admissible while the nlminb hand-off is switched off, use
+      # nlminb (with pd_lv = TRUE) instead
+      if (!is.null(pd) &&
+          (inherits(x, "try-error") ||
+           (!handoff_flag &&
+            !lav_model_pd_admissible(as.numeric(x), pd = pd)))) {
+        lavoptions2 <- lavoptions
+        lavoptions2$optim.method <- "nlminb"
+        x <- try(
+          lav_model_est(
+            lavmodel = if (inherits(x, "try-error")) {
+              lavmodel
+            } else {
+              lav_model_set_parameters(lavmodel, x = as.numeric(x))
+            },
+            lavpartable = lavpartable,
+            lavh1 = lavh1,
+            lavsamplestats = lavsamplestats,
+            lavdata = lavdata,
+            lavoptions = lavoptions2,
+            lavcache = lavcache
+          ),
+          silent = TRUE
+        )
+        handoff_flag <- FALSE
+      }
 
       if (handoff_flag && !inherits(x, "try-error")) {
         out_h <- run_handoff(x)
@@ -406,9 +448,35 @@ lav_step11_estoptim <- function(lavdata = NULL,
           isTRUE(attr(x, "runaway"))
       }
       x_runaway <- NULL
+      # the non-converged attempt with the smallest finite objective value:
+      # returned (with its warning) when no attempt is usable, rather than
+      # whichever attempt happened to run last (e.g., a fallback start at
+      # which the objective is not even finite)
+      x_best_fail <- NULL
+      fx_of <- function(x) {
+        if (inherits(x, "try-error")) {
+          return(as.numeric(NA))
+        }
+        # a capped objective (the stand-in for a non-finite value, 1e20,
+        # or 1e10 for L-BFGS-B) is not a usable value
+        if (isTRUE(attr(x, "fx_capped"))) {
+          return(as.numeric(NA))
+        }
+        fx <- attr(x, "fx")[1]
+        if (is.null(fx) || !is.finite(fx) || fx >= 1e20) {
+          return(as.numeric(NA))
+        }
+        fx
+      }
+      keep_best_fail <- function(x) {
+        fx <- fx_of(x)
+        if (!is.na(fx) && !isTRUE(attr(x, "converged")) &&
+            (is.null(x_best_fail) || fx < fx_of(x_best_fail))) {
+          x_best_fail <<- x
+        }
+        invisible(NULL)
+      }
 
-      # note: the attempts that rescale the parameters (2 and 4) are
-      # skipped if parscale_ok is FALSE (see above)
 
       # try 1
       if (lav_verbose()) {
@@ -429,9 +497,10 @@ lav_step11_estoptim <- function(lavdata = NULL,
       if (!inherits(x, "try-error") && isTRUE(attr(x, "runaway"))) {
         x_runaway <- x
       }
+      keep_best_fail(x)
 
       # try 2: optim.parscale = "standardize" (new in 0.6-7)
-      if (lavoptions$optim.attempts > 1L && parscale_ok &&
+      if (lavoptions$optim.attempts > 1L &&
         lavoptions$rstarts == 0L && unusable(x)) {
         lavoptions2 <- lavoptions
         lavoptions2$optim.parscale <- "standardized"
@@ -455,6 +524,7 @@ lav_step11_estoptim <- function(lavdata = NULL,
             isTRUE(attr(x, "runaway"))) {
           x_runaway <- x
         }
+        keep_best_fail(x)
       }
 
       # try 3: start = "simple"
@@ -481,10 +551,11 @@ lav_step11_estoptim <- function(lavdata = NULL,
             isTRUE(attr(x, "runaway"))) {
           x_runaway <- x
         }
+        keep_best_fail(x)
       }
 
       # try 4: start = "simple" + optim.parscale = "standardize"
-      if (lavoptions$optim.attempts > 3L && parscale_ok &&
+      if (lavoptions$optim.attempts > 3L &&
         lavoptions$rstarts == 0L && unusable(x)) {
         lavoptions2 <- lavoptions
         lavoptions2$optim.parscale <- "standardized"
@@ -512,6 +583,7 @@ lav_step11_estoptim <- function(lavdata = NULL,
             isTRUE(attr(x, "runaway"))) {
           x_runaway <- x
         }
+        keep_best_fail(x)
       }
 
 
@@ -583,6 +655,13 @@ lav_step11_estoptim <- function(lavdata = NULL,
           (inherits(x, "try-error") || !attr(x, "converged"))) {
         x <- x_runaway
       }
+      # still nothing usable: return the non-converged attempt with the
+      # smallest finite objective value (with its warning)
+      if (!is.null(x_best_fail) &&
+          (inherits(x, "try-error") || !attr(x, "converged")) &&
+          (is.na(fx_of(x)) || fx_of(x) > fx_of(x_best_fail))) {
+        x <- x_best_fail
+      }
     }
 
     # optimization failed with error
@@ -615,6 +694,96 @@ lav_step11_estoptim <- function(lavdata = NULL,
     }
     if (!is.null(attr(x, "con.lambda"))) {
       lavmodel@con.lambda <- attr(x, "con.lambda")
+    }
+
+    # pd_lv = TRUE: (almost) on the boundary?
+    if (!is.null(pd) && isTRUE(attr(x, "converged"))) {
+      # reference: the largest model-implied variance (per block)
+      var_ref <- try(sapply(
+        lav_model_sigma(lav_model_set_parameters(lavmodel,
+          x = as.numeric(x))),
+        function(sigma) max(diag(sigma))
+      ), silent = TRUE)
+      if (inherits(var_ref, "try-error") || !is.numeric(var_ref)) {
+        var_ref <- NULL
+      }
+      # the gradient in the original metric (not zero on the boundary):
+      # needed for the second-order term of the observed information
+      pd_dx <- try(lav_model_grad(
+        lavmodel = lav_model_set_parameters(lavmodel, x = as.numeric(x)),
+        lavsamplestats = lavsamplestats,
+        lavdata = lavdata,
+        lavcache = lavcache,
+        type = "free",
+        group_weight = TRUE, # as in lav_model_info_observed()
+        ceq_simple = lavmodel@ceq.simple.only
+      ), silent = TRUE)
+      if (inherits(pd_dx, "try-error")) {
+        pd_dx <- NULL
+      }
+      pd_boundary <- lav_model_pd_boundary(as.numeric(x), pd = pd,
+                                           var_ref = var_ref, dx = pd_dx)
+      if (length(pd_boundary$names) > 0L) {
+        # treat the boundary as a set of active (inequality) constraints:
+        # add their jacobian to con.jac, so that the standard errors are
+        # computed on the tangent space of the boundary (just like a
+        # parameter that sits on a simple bound); as for all inequality
+        # constraints, the degrees of freedom are not affected
+        pd_jac <- pd_boundary$jac
+        pd_hess <- pd_boundary$hess
+        if (lavmodel@ceq.simple.only) {
+          # con.jac lives in the unconstrained (unco) parameter space
+          unco_id <- lavpartable$free[lavpartable$free > 0L]
+          pd_jac_unco <- matrix(0, nrow(pd_jac), length(unco_id))
+          unco_pos <- match(pd$x_idx, unco_id)
+          pd_jac_unco[, unco_pos] <- pd_jac[, pd$x_idx]
+          pd_jac <- pd_jac_unco
+          if (!is.null(pd_hess)) {
+            pd_hess_unco <- matrix(0, length(unco_id), length(unco_id))
+            pd_hess_unco[unco_pos, unco_pos] <- pd_hess[pd$x_idx, pd$x_idx]
+            pd_hess <- pd_hess_unco
+          }
+        }
+        con_jac <- lavmodel@con.jac
+        if (nrow(pd_jac) > 0L &&
+            (nrow(con_jac) == 0L || ncol(con_jac) == ncol(pd_jac))) {
+          n_old <- nrow(con_jac)
+          new_idx <- n_old + seq_len(nrow(pd_jac))
+          if (n_old == 0L) {
+            new_jac <- pd_jac
+            ceq_idx <- inactive_idx <- cin_idx <- integer(0L)
+          } else {
+            new_jac <- rbind(con_jac[, , drop = FALSE], pd_jac)
+            ceq_idx <- attr(con_jac, "ceq.idx")
+            cin_idx <- attr(con_jac, "cin.idx")
+            inactive_idx <- attr(con_jac, "inactive.idx")
+          }
+          attr(new_jac, "inactive.idx") <- as.integer(inactive_idx)
+          attr(new_jac, "cin.idx") <- as.integer(c(cin_idx, new_idx))
+          attr(new_jac, "ceq.idx") <- as.integer(ceq_idx)
+          attr(new_jac, "pd.idx") <- as.integer(new_idx)
+          # second-order term for the observed information (hessian)
+          attr(new_jac, "pd.hessian") <- pd_hess
+          lavmodel@con.jac <- new_jac
+          lavmodel@con.lambda <- c(
+            if (length(lavmodel@con.lambda) == n_old) {
+              lavmodel@con.lambda
+            } else {
+              numeric(n_old)
+            },
+            numeric(nrow(pd_jac))
+          )
+        }
+        lav_msg_warn(gettextf(
+          "pd_lv = TRUE: the solution is on the boundary of the admissible
+          region: the variance-covariance matrix of the following latent
+          variables is singular: %s. The standard errors are computed as
+          if the model was restricted to this boundary (some standard
+          errors may be zero); the degrees of freedom are not adjusted,
+          and the test statistic(s) may not follow a chi-square
+          distribution.",
+          lav_msg_view(pd_boundary$names, "none", FALSE)))
+      }
     }
 
     # store parameters in lavmodel
@@ -696,6 +865,7 @@ lav_step11_estoptim <- function(lavdata = NULL,
   lavoptim$converged <- attr(x, "converged")
   lavoptim$warn.txt <- attr(x, "warn.txt")
   lavoptim$parscale <- attr(x, "parscale")
+  lavoptim$parscale_packed <- attr(x, "parscale_packed")
   lavoptim$partrace <- attr(x, "partrace")
   fx_copy <- fx <- attr(x, "fx")
   attributes(fx) <- NULL

@@ -51,8 +51,12 @@ lav_efa_bootstrap_lambda_list <- function(lavmodel = NULL, glist = NULL) {
 # the rotated factors (loadings, factor (co)variances, structural coefficients,
 # factor means) is transformed consistently. This makes the approach valid for
 # ESEM (factors embedded in a larger structural model), not just plain EFA.
+#
+# general_first = TRUE (bifactor rotation): the first factor of each set is
+# the general factor and is never permuted (see lav_efa_align_signed_perm())
 lav_efa_bootstrap_align_coef <- function(lavmodel = NULL, lavpartable = NULL,
-                                         ref_lambda = NULL) {
+                                         ref_lambda = NULL,
+                                         general_first = FALSE) {
   glist <- lavmodel@GLIST
   for (g in seq_len(lavmodel@nblocks)) {
     mm_in_group <- seq_len(lavmodel@nmat[g]) + cumsum(c(0, lavmodel@nmat))[g]
@@ -70,7 +74,9 @@ lav_efa_bootstrap_align_coef <- function(lavmodel = NULL, lavpartable = NULL,
       ov_idx <- lavmodel@ov.efa.idx[[g]][[set]]
       lv_idx <- lavmodel@lv.efa.idx[[g]][[set]]
       lambda_b <- mlist$lambda[ov_idx, lv_idx, drop = FALSE]
-      tt <- lav_efa_align_signed_perm(lambda = lambda_b, lambda_ref = ref)
+      tt <- lav_efa_align_signed_perm(
+        lambda = lambda_b, lambda_ref = ref, general_first = general_first
+      )
       hg[lv_idx, lv_idx] <- tt
       changed <- TRUE
     }
@@ -105,13 +111,19 @@ lav_efa_bootstrap_run <- function(lavmodel = NULL, lavpartable = NULL,
                                   lavdata = NULL, efa_ref = NULL) {
   # number of bootstrap draws
   r <- lavoptions$bootstrap
-  if (is.list(r)) {
-    r <- r$R
-  }
   if (is.null(r)) {
     r <- 1000L
   }
   r <- as.integer(r)
+
+  # the rotated/aligned solutions need a refit for every bootstrap sample
+  boot_method <- lav_bootstrap_method(lavoptions)
+  if (boot_method != "refit") {
+    lav_msg_stop(gettextf(
+      "The bootstrap method %s is not available (yet) for rotated or aligned
+       solutions; please use bootstrap = list(method = \"refit\") instead.",
+      dQuote(boot_method)))
+  }
 
   coef_boot <- lav_bootstrap_internal(
     object = NULL,

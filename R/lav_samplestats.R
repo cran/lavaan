@@ -1205,7 +1205,14 @@ lav_samp_from_data <- function(lavdata = NULL,        # nolint start
         uls_gamma_skip <- (estimator == "ULS" && !categorical &&
           !nacov_compute &&
           !("browne.residual.adf" %in% lavoptions$test))
-        if (uls_gamma_skip) {
+        # IV with two-stage missing data: the standard errors use the
+        # two-stage covariance matrix of the EM moments (see
+        # lav_sem_miiv_vcov()); the complete-data ADF Gamma is not needed
+        # (and not available with sampling weights if the data contain
+        # missing values)
+        iv_two_stage_skip <- (estimator == "IV" && !categorical &&
+          any(missing == c("two.stage", "robust.two.stage")))
+        if (uls_gamma_skip || iv_two_stage_skip) {
           # no Gamma needed
         } else if (!categorical) {
           # sample size large enough?
@@ -1641,7 +1648,7 @@ lav_samp_align_by_names <- function(stat = NULL, row_names = NULL,
     stat <- drop(stat)
     if (length(stat) != length(row_names)) {
       lav_msg_stop(gettextf(
-        "%1$s attribute of sample.cov in group %2$s should contain %3$s
+        "%1$s attribute of sample_cov in group %2$s should contain %3$s
         elements.", what, g, length(row_names)))
     }
     if (!is.null(names(stat))) {
@@ -1818,7 +1825,7 @@ lav_samp_from_moments <- function(sample_cov = NULL,
     th_idx <- attr(sample_th, "th.idx")
     attr(sample_th, "th.idx") <- NULL
     if (is.null(th_idx)) {
-      lav_msg_stop(gettext("sample.th should have a th.idx attribute"))
+      lav_msg_stop(gettext("sample_th should have a th.idx attribute"))
     } else {
       if (is.list(th_idx)) {
         th_names <- lapply(th_idx, names)
@@ -2162,12 +2169,19 @@ lav_samp_from_moments <- function(sample_cov = NULL,
         cov[[g]] <- tmp_cov
         mean[[g]] <- tmp_mean
 
+        # rescale cov by (N-1)/N?
+        if (rescale) {
+          cov[[g]] <- ((nobs[[g]] - 1) / nobs[[g]]) * cov[[g]]
+        }
+
         # Delta-augmented ML mode: standardize (and center) only the x
         # block of the joint matrix -- the moment-level analogue of the
-        # data-level scale() of the exogenous x (BEFORE the (n-1)/n
-        # rescale, so raw-data and moment input match exactly); y stays
-        # in its original metric (the free ~*~ scales absorb the sds).
-        # For a partial structure only the LISTED x are standardized.
+        # data-level standardization of the exogenous x (AFTER the
+        # (n-1)/n rescale: the x then have an exact unit variance in the
+        # metric of the sample statistics, as with raw data, so raw-data
+        # and moment input match exactly); y stays in its original
+        # metric (the free ~*~ scales absorb the sds). For a partial
+        # structure only the LISTED x are standardized.
         if (isTRUE(lavoptions$.correlation.ml)) {
           x_std_idx <- x_idx[[g]]
           if (length(correlation_ov) > 0L) {
@@ -2181,11 +2195,6 @@ lav_samp_from_moments <- function(sample_cov = NULL,
               t(t(cov[[g]][, x_std_idx, drop = FALSE]) / s_x)
             mean[[g]][x_std_idx] <- 0
           }
-        }
-
-        # rescale cov by (N-1)/N?
-        if (rescale) {
-          cov[[g]] <- ((nobs[[g]] - 1) / nobs[[g]]) * cov[[g]]
         }
         if (ridge) {
           diag(cov[[g]]) <- diag(cov[[g]]) + ridge_eps
@@ -2628,14 +2637,61 @@ lav_samp_cl_patterns <- function(y = NULL, lp = NULL,
     cluster_idx <- lp$cluster.idx[[l]]
     # cluster_size_ns <- lp$cluster.size.ns[[l]]
 
+    # two-level sampling weights? (complete data only)
+    # - wt_j  : one weight per cluster (the cluster weights, or 1)
+    # - unit_wt: the (scaled) level-1 weights of the units within their
+    #            cluster (or NULL); their sum per cluster is the effective
+    #            cluster size, which replaces the cluster size
+    # - wt_i  : the weight of each level-1 unit (cluster weight x level-1
+    #           weight)
+    # for the statistics that are only used for starting values, we use
+    # the relative cluster weights (wr_j, with mean 1)
+    unit_wt <- lp$unit_weights
+    weighted <- !is.null(lp$cluster_weights) || !is.null(unit_wt)
+    if (weighted) {
+      cnt <- lav_cl_wt_counts(lp)
+      cluster_size <- cnt$cluster_size
+      cluster_sizes <- cnt$cluster_sizes
+      ncluster_sizes <- cnt$ncluster_sizes
+      wt_j <- if (is.null(cnt$wt)) rep(1, nclusters) else cnt$wt
+      wt_i <- wt_j[cluster_idx]
+      if (!is.null(unit_wt)) {
+        wt_i <- wt_i * unit_wt
+      }
+      wr_j <- wt_j / mean(wt_j)
+    }
+    # cluster weights + missing values (missing = "ml"): the statistics
+    # below are only used for starting values (the saturated model is
+    # estimated by EM, see lav_mvn_cl_mi_em_sat()); we use the unweighted
+    # versions, as the weighted versions cannot handle missing values;
+    # only loglik.x (the x variables are complete) needs the weights
+    weighted_x <- weighted
+    if (weighted && anyNA(y1)) {
+      weighted <- FALSE
+      # (the plain cluster sizes, not the effective ones)
+      ncluster_sizes <- lp$ncluster.sizes[[l]]
+      cluster_size <- lp$cluster.size[[l]]
+      cluster_sizes <- lp$cluster.sizes[[l]]
+    }
+
     # s <- (N^2 - sum(cluster.size^2)) / (N*(nclusters - 1L))
     # same as
-    s <- (n - sum(cluster_size^2) / n) / (nclusters - 1)
+    if (weighted) {
+      n_eff <- sum(cluster_size)
+      s <- (n_eff - sum(cluster_size^2) / n_eff) / (nclusters - 1)
+    } else {
+      s <- (n - sum(cluster_size^2) / n) / (nclusters - 1)
+    }
     # NOTE: must be (nclusters - 1), otherwise, s is not average cluster
     # size even in the balanced case
 
-    y1_means <- colMeans(y1, na.rm = TRUE)
-    y1y1 <- lav_mat_crossprod(y1)
+    if (weighted) {
+      y1_means <- colSums(y1 * wt_i) / sum(wt_i)
+      y1y1 <- lav_mat_crossprod(y1 * wt_i, y1)
+    } else {
+      y1_means <- colMeans(y1, na.rm = TRUE)
+      y1y1 <- lav_mat_crossprod(y1)
+    }
     both_idx <- all_idx <- seq_len(p)
 
     if (length(within_idx) > 0L ||
@@ -2645,11 +2701,18 @@ lav_samp_cl_patterns <- function(y = NULL, lp = NULL,
       # same at both levels...
     }
 
-    # cluster-means
+    # cluster-means (weighted, if level-1 sampling weights)
+    if (weighted && !is.null(unit_wt)) {
+      y2 <- rowsum.default(y1 * unit_wt,
+        group = cluster_idx, reorder = FALSE,
+        na.rm = FALSE
+      ) / cluster_size
+    } else {
     y2 <- rowsum.default(y1,
       group = cluster_idx, reorder = FALSE,
       na.rm = FALSE, # must be FALSE!
     ) / cluster_size
+    }
     y2c <- t(t(y2) - y1_means)
 
     # compute S.w
@@ -2663,13 +2726,30 @@ lav_samp_cl_patterns <- function(y = NULL, lp = NULL,
     #    }
     # }
     y1a <- y1 - y2a[cluster_idx, , drop = FALSE]
-    s_w <- lav_mat_crossprod(y1a) / (n - nclusters)
+    if (weighted) {
+      # weighted pooled within: sum_j w_j SSW_j / sum_j w_j (n_j - 1)
+      # (n_j is the effective cluster size, if level-1 weights)
+      if (sum(wt_j * (cluster_size - 1)) <= 0) {
+        lav_msg_stop(gettext(
+          "the (effective) cluster sizes implied by the sampling weights are
+           too small; consider sampling_weights_scaling = \"cluster\"."))
+      }
+      s_w <- (lav_mat_crossprod(y1a * wt_i, y1a) /
+        sum(wt_j * (cluster_size - 1)))
+    } else {
+      s_w <- lav_mat_crossprod(y1a) / (n - nclusters)
+    }
 
     # S.b
     # three parts: within/within, between/between, between/within
     # standard definition of the between variance matrix
     # divides by (nclusters - 1)
-    s_b <- lav_mat_crossprod(y2c * cluster_size, y2c) / (nclusters - 1)
+    if (weighted) {
+      s_b <- (lav_mat_crossprod(y2c * cluster_size * wr_j, y2c) /
+        (nclusters - 1))
+    } else {
+      s_b <- lav_mat_crossprod(y2c * cluster_size, y2c) / (nclusters - 1)
+    }
 
     # check for zero variances
     if (length(both_idx) > 0L) {
@@ -2682,7 +2762,11 @@ lav_samp_cl_patterns <- function(y = NULL, lp = NULL,
       }
     }
 
-    s_1 <- cov(y1, use = "pairwise.complete.obs") * (n - 1L) / n
+    if (weighted) {
+      s_1 <- stats::cov.wt(y1, wt = wt_i, method = "ML")$cov
+    } else {
+      s_1 <- cov(y1, use = "pairwise.complete.obs") * (n - 1L) / n
+    }
   # missing by design?
   s_1[is.na(s_1)] <- as.numeric(NA)
 
@@ -2690,9 +2774,14 @@ lav_samp_cl_patterns <- function(y = NULL, lp = NULL,
     # extract 'fixed' level-1 loglik from here
     wx_idx <- lp$ov.x.idx[[1]]
     if (length(wx_idx) > 0L) {
+      s_1x <- s_1[wx_idx, wx_idx, drop = FALSE]
+      if (weighted_x && !weighted) {
+        s_1x <- stats::cov.wt(y1[, wx_idx, drop = FALSE], wt = wt_i,
+                              method = "ML")$cov
+      }
       loglik_x_w <- lav_mvn_h1_loglik_samp(
-        sample_nobs = lp$nclusters[[1]],
-        sample_cov  = s_1[wx_idx, wx_idx, drop = FALSE]
+        sample_nobs = if (weighted_x) sum(wt_i) else lp$nclusters[[1]],
+        sample_cov  = s_1x
       )
     } else {
       loglik_x_w <- 0
@@ -2700,9 +2789,14 @@ lav_samp_cl_patterns <- function(y = NULL, lp = NULL,
     # extract 'fixed' level-2 loglik
     bx_idx <- lp$ov.x.idx[[2]]
     if (length(bx_idx) > 0L) {
-      covb <- cov(y2[, bx_idx, drop = FALSE]) * (nclusters - 1) / nclusters
+      if (weighted_x) {
+        covb <- stats::cov.wt(y2[, bx_idx, drop = FALSE], wt = wt_j,
+                              method = "ML")$cov
+      } else {
+        covb <- cov(y2[, bx_idx, drop = FALSE]) * (nclusters - 1) / nclusters
+      }
       loglik_x_b <- lav_mvn_h1_loglik_samp(
-        sample_nobs = lp$nclusters[[2]],
+        sample_nobs = if (weighted_x) sum(wt_j) else lp$nclusters[[2]],
         sample_cov  = covb
       )
     } else {
@@ -2732,7 +2826,11 @@ lav_samp_cl_patterns <- function(y = NULL, lp = NULL,
         (s * nclusters / n) * s_b[between_idx, , drop = FALSE]
       s_b[between_idx, between_idx] <-
         (s * lav_mat_crossprod(
-          y2c[, between_idx, drop = FALSE],
+          if (weighted) {
+            y2c[, between_idx, drop = FALSE] * wr_j
+          } else {
+            y2c[, between_idx, drop = FALSE]
+          },
           y2c[, between_idx, drop = FALSE]
         ) / nclusters)
     }
@@ -2757,12 +2855,18 @@ lav_samp_cl_patterns <- function(y = NULL, lp = NULL,
     mu_b[within_idx] <- 0
     if (length(between_idx) > 0L) {
       # replace between.idx by cov(Y2)[,] elements...
-      mu_b[between_idx] <- colMeans(y2[, between_idx, drop = FALSE],
-        na.rm = TRUE
-      )
+      if (weighted) {
+        mu_b[between_idx] <-
+          colSums(y2[, between_idx, drop = FALSE] * wt_j) / sum(wt_j)
+        s2 <- stats::cov.wt(y2, wt = wt_j, method = "ML")$cov
+      } else {
+        mu_b[between_idx] <- colMeans(y2[, between_idx, drop = FALSE],
+          na.rm = TRUE
+        )
 
-      s2 <- (cov(y2, use = "pairwise.complete.obs") *
-        (nclusters - 1L) / nclusters)
+        s2 <- (cov(y2, use = "pairwise.complete.obs") *
+          (nclusters - 1L) / nclusters)
+      }
 
       sigma_b[between_idx, between_idx] <-
         s2[between_idx, between_idx, drop = FALSE]
@@ -2791,6 +2895,18 @@ lav_samp_cl_patterns <- function(y = NULL, lp = NULL,
         c(between_idx, sort.int(c(both_idx, within_idx))),
         drop = FALSE
       ]
+      if (weighted) {
+        # weighted mean/covariance of the cluster means (per cluster size)
+        wt_d <- wt_j[d_idx]
+        mean_d[[clz]] <- colSums(tmp2 * wt_d) / sum(wt_d)
+        if (ns > 1L) {
+          tmp2c <- t(t(tmp2) - mean_d[[clz]])
+          cov_d[[clz]] <- crossprod(tmp2c * wt_d, tmp2c) / sum(wt_d)
+        } else {
+          cov_d[[clz]] <- 0
+        }
+        next
+      }
       mean_d[[clz]] <- colMeans(tmp2, na.rm = TRUE)
       bad_idx <- which(!is.finite(mean_d[[clz]])) # if nrow = 1 + NA
       if (length(bad_idx) > 0L) {

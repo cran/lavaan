@@ -88,8 +88,8 @@ lav_pt_subset_mm <- function(pt_1 = NULL,
 
   # remove not-needed measurement models
   for (g in 1:nblocks) {
-    # indicators for latent variables we keep
-    ind_idx <- which(pt_1$op == "=~" &
+    # indicators for latent variables (and composites) we keep
+    ind_idx <- which(pt_1$op %in% c("=~", "<~") &
       pt_1$lhs %in% lv_names[[g]] &
       pt_1$block == block_values[g])
     ind <- pt_1$rhs[ind_idx]
@@ -463,6 +463,7 @@ lav_pt_subset_sm <- function(pt_1 = NULL,
                                                  fixed_x = FALSE,
                                                  conditional_x = FALSE,
                                                  free_fixed_var = FALSE,
+                                                 fix_exo_unit_var = FALSE,
                                                  meanstructure = FALSE) {
   # PT
   pt_1 <- as.data.frame(pt_1, stringsAsFactors = FALSE)
@@ -491,7 +492,10 @@ lav_pt_subset_sm <- function(pt_1 = NULL,
   # eqs.names
   # eqs_x_names <- lavpta$vnames$eqs.x
   # eqs_y_names <- lavpta$vnames$eqs.y
-  lv_names <- lavpta$vnames$lv.regular
+  # (composites are part of the structural model too)
+  lv_names <- lapply(seq_len(lavpta$nblocks), function(b) {
+    c(lavpta$vnames$lv.regular[[b]], lavpta$vnames$lv.composite[[b]])
+  })
 
   # keep rows idx
   keep_idx <- integer(0L)
@@ -499,21 +503,32 @@ lav_pt_subset_sm <- function(pt_1 = NULL,
   # remove not-needed measurement models
   for (g in 1:nblocks) {
 
-    # eqs.names
+    # the variables of the structural model: the variables involved in the
+    # regressions, plus ALL (regular) latent variables -- a latent variable
+    # that appears in no regression is still part of the structural model
+    # (its variance and its covariances with the other latent variables are
+    # structural parameters; before 0.7-4 such a variable was silently left
+    # out, and its covariances were never estimated). In the higher-order
+    # setting, the lower-order factors (lv.ind) belong to the measurement
+    # part, unless they appear in a regression themselves.
     eqs_names <- unique(c(
       lavpta$vnames$eqs.x[[g]],
       lavpta$vnames$eqs.y[[g]]
     ))
-    if (length(eqs_names) == 0L) { # no structural model
-      # only the latent variances/covariances are 'structural'; in the
-      # higher-order setting, the lower-order factors (lv.ind) belong to
-      # the measurement part
-      eqs_names <- lv_names[[g]]
-      lv_ind <- lavpta$vnames$lv.ind[[g]]
-      if (length(lv_ind) > 0L) {
-        eqs_names <- eqs_names[!eqs_names %in% lv_ind]
-      }
+    # the indicators of the composites (<~) belong to the measurement
+    # part, unless they appear in a regression themselves
+    ov_cind <- lavpta$vnames$ov.cind[[g]]
+    if (length(ov_cind) > 0L) {
+      reg_g <- which(pt_1$op == "~" & pt_1$block == block_values[g])
+      ov_cind <- ov_cind[!ov_cind %in% c(pt_1$lhs[reg_g], pt_1$rhs[reg_g])]
+      eqs_names <- eqs_names[!eqs_names %in% ov_cind]
     }
+    lv_struc <- lv_names[[g]]
+    lv_ind <- lavpta$vnames$lv.ind[[g]]
+    if (length(lv_ind) > 0L) {
+      lv_struc <- lv_struc[!lv_struc %in% lv_ind]
+    }
+    eqs_names <- unique(c(eqs_names, lv_struc))
     # all.names <- unique(c(
     #   eqs.names,
     #   lavpta$vnames$lv.regular[[g]]
@@ -769,9 +784,55 @@ lav_pt_subset_sm <- function(pt_1 = NULL,
   } # conditional.x
 
   # if free.fixed.var, free up all 'fixed (to unity)' variances
+  # composites (<~): in the structural part, a composite is an observed
+  # variable, and its (residual) variance is a free parameter; in the full
+  # model, this variance is a function of the weights (user = 3: it is not
+  # a parameter of the full model)
+  comp_var_idx <- which(pt_1$op == "~~" & pt_1$lhs == pt_1$rhs &
+                        pt_1$free == 0L & pt_1$user == 0L &
+                        pt_1$lhs %in% unlist(lavpta$vnames$lv.composite))
+  if (length(comp_var_idx) > 0L) {
+    pt_1$free[comp_var_idx] <- max(pt_1$free) + seq_along(comp_var_idx)
+    pt_1$ustart[comp_var_idx] <- as.numeric(NA)
+    pt_1$user[comp_var_idx] <- 3L
+    if (!is.null(pt_1$lower)) {
+      pt_1$lower[comp_var_idx] <- -Inf
+    }
+    if (!is.null(pt_1$upper)) {
+      pt_1$upper[comp_var_idx] <- +Inf
+    }
+  }
+
+  # free_fixed_var: the variances that are fixed to unity (std.lv = TRUE).
+  # In the SAM approach, the TOTAL variance of a standardized latent
+  # variable is one. For an endogenous variable, this implies that its
+  # residual variance is a free parameter of the structural part. For an
+  # exogenous variable, the variance itself is one: if fix_exo_unit_var =
+  # TRUE, it stays fixed, and it is marked in the 'unit_var' column: the
+  # corresponding sample statistic (the variance of a standardized
+  # variable) is one by construction, and does not count as a sample
+  # statistic (see lav_pt_ndat()). If fix_exo_unit_var = FALSE, these
+  # variances are freed too (always the case before 0.7-4): if the
+  # structural part restricts the covariances between the latent variables,
+  # they are then no longer equal to one.
   if (free_fixed_var) {
     fixed_var_idx <- which(pt_1$op == "~~" & pt_1$lhs == pt_1$rhs &
                        pt_1$free == 0 & pt_1$user == 0L & pt_1$ustart == 1)
+    if (length(fixed_var_idx) > 0L) {
+      # endogenous (in the same block)?
+      reg_key <- paste(pt_1$block, pt_1$lhs)[pt_1$op == "~"]
+      endo_flag <- paste(pt_1$block[fixed_var_idx],
+                         pt_1$lhs[fixed_var_idx]) %in% reg_key
+      if (!fix_exo_unit_var) {
+        endo_flag[] <- TRUE
+      }
+      unit_var_idx <- fixed_var_idx[!endo_flag]
+      fixed_var_idx <- fixed_var_idx[endo_flag]
+      if (length(unit_var_idx) > 0L) {
+        pt_1$unit_var <- integer(nrow(pt_1))
+        pt_1$unit_var[unit_var_idx] <- 1L
+      }
+    }
     if (length(fixed_var_idx) > 0L) {
       pt_1$free[fixed_var_idx] <- max(pt_1$free) + seq_along(fixed_var_idx)
       pt_1$ustart[fixed_var_idx] <- as.numeric(NA)

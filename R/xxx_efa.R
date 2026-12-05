@@ -46,6 +46,27 @@ efa <- function(data = NULL,
     data <- as.data.frame(data)
   }
 
+  # long panel data: reshape to wide data here (the variables are the wide
+  # names in ov_names), and do not pass panel= on to sem()
+  if (!is.null(dotdotdot$panel)) {
+    if (length(ov_names) == 0L) {
+      lav_msg_stop(gettext(
+        "with panel=, efa() needs the (wide) variable names in ov_names=,
+        as in ov_names = c(\"x1\", \"y1\", \"z1\")."))
+    }
+    temp <- lav_data_panel(
+      data = data, panel = dotdotdot$panel,
+      flat_model = list(lhs = ov_names, op = rep("~~", length(ov_names)),
+                        rhs = ov_names),
+      ordered = dotdotdot$ordered, group = dotdotdot$group,
+      cluster = dotdotdot$cluster,
+      sampling_weights = dotdotdot$sampling.weights
+    )
+    data <- temp$data
+    if (!is.null(dotdotdot$ordered)) dotdotdot$ordered <- temp$ordered
+    dotdotdot$panel <- NULL
+  }
+
   # handle ov_names
   if (!is.null(data) && inherits(data, "lavMoments")) {
     data <- lav_moments_canonical(data)
@@ -93,7 +114,7 @@ efa <- function(data = NULL,
       if (sampling_weights_flag) {
         if (!all(dotdotdot$sampling.weights %in% ov_names)) {
           lav_msg_stop(gettextf(
-            "sampling.weights variable(s) %s not found in data.",
+            "sampling_weights variable(s) %s not found in data.",
             lav_msg_view(dotdotdot$sampling.weights[
               !dotdotdot$sampling.weights %in% ov_names])))
         }
@@ -101,9 +122,11 @@ efa <- function(data = NULL,
       }
     }
   } else if (!is.null(sample_cov)) {
-    ov_names <- rownames(sample_cov)
+    # a list of matrices (multiple groups): take the names of the first
+    cov_1 <- if (is.list(sample_cov)) sample_cov[[1L]] else sample_cov
+    ov_names <- rownames(cov_1)
     if (is.null(ov_names)) {
-      ov_names <- colnames(sample_cov)
+      ov_names <- colnames(cov_1)
     }
   }
   # ov_names?
@@ -191,6 +214,26 @@ efa <- function(data = NULL,
 
   # fit models
   nfits <- length(nfactors_list)
+  # a correlation matrix as input (all variances one): analyze it as a
+  # correlation structure, so that the standard errors are those of a
+  # correlation matrix (the loadings and the fit are the same either way);
+  # an explicit correlation = argument is left alone
+  if (is.null(dotdotdot$correlation) && is.null(dotdotdot$ordered) &&
+    is.null(dotdotdot$sample.th) && is.null(dotdotdot$sample_th) &&
+    !identical(tolower(dotdotdot$estimator), "catml")) {
+    cov_in <- NULL
+    if (!is.null(data) && inherits(data, "lavMoments")) {
+      if (is.null(data$sample_th)) {
+        cov_in <- data$sample_cov
+      }
+    } else if (is.null(data)) {
+      cov_in <- sample_cov
+    }
+    if (lav_sample_cov_is_cor(cov_in)) {
+      dotdotdot$correlation <- TRUE
+    }
+  }
+
   out <- vector("list", length = nfits)
   for (f in seq_len(nfits)) {
     # generate model syntax

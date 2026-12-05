@@ -8,8 +8,10 @@ lav_step03_data <- function(slot_data = NULL,
                                    ov_names_x = NULL,
                                    ov_names_l = NULL,
                                    ov_names_aux = NULL,
+                                   ov_names_dv = NULL,
                                    ordered = NULL,
                                    sampling_weights = NULL,
+                                   sampling_weights_cluster = NULL,
                                    sample_cov = NULL,
                                    sample_mean = NULL,
                                    sample_th = NULL,
@@ -66,8 +68,10 @@ lav_step03_data <- function(slot_data = NULL,
       ov_names_x = ov_names_x,
       ov_names_l = ov_names_l,
       ov_names_aux = ov_names_aux,
+      ov_names_dv = ov_names_dv,
       ordered = ordered,
       sampling_weights = sampling_weights,
+      sampling_weights_cluster = sampling_weights_cluster,
       sample_cov = sample_cov,
       sample_mean = sample_mean,
       sample_th = sample_th,
@@ -129,6 +133,38 @@ lav_step03_data <- function(slot_data = NULL,
     }
     # more needed?
   }
+  # raw data that was standardized beforehand (all continuous variables in
+  # the model, including the exogenous x, have unit variance; product terms
+  # do not count), but the user did not say whether a correlation structure
+  # is intended: note, as for a correlation matrix given as sample_cov (an
+  # explicit correlation = FALSE silences this); the variances in the
+  # variable table are pooled over groups/levels and use the n - 1
+  # denominator (as scale() does); a 1/n denominator is also accepted
+  # (issue #655)
+  if (is.null(slot_data) && lavdata@data.type == "full" &&
+      is.null(dotdotdot$correlation) && !isTRUE(lavoptions$correlation) &&
+      !isTRUE(lavoptions$std.ov) && !lavoptions$.categorical &&
+      tolower(lavoptions$estimator) != "catml") {
+    ov <- lavdata@ov
+    num_idx <- which(ov$type == "numeric" &
+                     !grepl(":", ov$name, fixed = TRUE))
+    if (length(num_idx) > 1L) {
+      ov_var <- ov$var[num_idx]
+      ov_n <- ov$nobs[num_idx]
+      unit_var <- is.finite(ov_var) & ov_n > 1L &
+        (abs(ov_var - 1) < 1e-04 |
+         abs(ov_var * (ov_n - 1) / ov_n - 1) < 1e-04)
+      if (all(unit_var)) {
+        lav_msg_note(gettext(
+          "The observed variables appear to be standardized (all variances
+           are 1), but the correlation= argument was not specified. If the
+           intention is to analyze a correlation structure, use
+           correlation = TRUE. To analyze the standardized variables as
+           ordinary (covariance) data (and to remove this note), set
+           correlation = FALSE explicitly."))
+      }
+    }
+  }
   # sanity check
   if (!is.null(slot_par_table) || inherits(model, "lavaan")) {
     if (ngroups != lavdata@ngroups) {
@@ -188,6 +224,26 @@ lav_step03_data <- function(slot_data = NULL,
   # if(lavdata@nlevels > 1L) {
   #   lavoptions$start <- "simple"
   # }
+
+  # alignment of a confirmatory model needs more than one group
+  if (!is.null(lavoptions$alignment) && lavoptions$alignment != "none" &&
+      lavdata@ngroups < 2L) {
+    lav_msg_stop(gettext("alignment requires a multiple-group model."))
+  }
+
+  # multiple-group agreement rotation (rotation.args$mg_agreement): the
+  # "bordered" rotation standard errors border the information matrix with
+  # the per-group rotation constraints, which the joint (agreement) rotation
+  # does not satisfy; use the delta method (the numerical jacobian of the
+  # full rotation map) instead. Decided here, as soon as the number of
+  # groups is known, because step 13 must then compute the unrotated vcov
+  if (lavdata@ngroups > 1L &&
+      lavoptions$rotation != "none" &&
+      isTRUE(lavoptions$rotation.args$mg_agreement) &&
+      !("loadings" %in% lavoptions$group.equal) &&
+      lavoptions$rotation.se == "bordered") {
+    lavoptions$rotation.se <- "delta"
+  }
 
   list(
     lavdata    = lavdata,

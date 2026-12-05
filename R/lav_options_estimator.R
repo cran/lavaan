@@ -20,13 +20,14 @@ lav_options_estimator_args_names <- function() {
     "mgm_varcov", "mgm_gamma", "mgm_jacobian",
     # JS/JSA
     "js_small_sample", "js_theta", "js_theta_bounds", "js_theta_values",
+    "js_lambda_floor",
     "js_varcov_method", "js_gamma", "js_jacobian", "js_mean_structure",
     "js_vcov_gamma_modelbased",
     # IV
     "iv_method", "iv_fuller_c", "iv_samplestats", "iv_varcov_method",
     "iv_sargan", "iv_sargan_adjust", "iv_weak", "iv_weak_threshold",
     "iv_mean_structure", "iv_mimic_ml", "iv_vcov_stage1", "iv_vcov_stage2",
-    "iv_vcov_gamma_modelbased", "iv_vcov_jaca_numerical",
+    "iv_vcov_gamma_modelbased", "iv_gamma", "iv_vcov_jaca_numerical",
     "iv_vcov_jacb_numerical", "iv_vcov_jack_numerical",
     # RBM
     "rbm_method"
@@ -37,7 +38,7 @@ lav_options_estimator_args_names <- function() {
 lav_options_optim_bounds_names <- function() {
   c("lower", "upper", "lower_factor", "upper_factor",
     "min_reliability_marker", "min_var_ov", "min_var_lv_exo",
-    "min_var_lv_endo", "max_r2_lv_endo")
+    "min_var_lv_endo", "max_r2_lv_endo", "upper_factor_between")
 }
 
 lav_options_est_ml <- function(opt) {
@@ -84,17 +85,34 @@ lav_options_est_ml <- function(opt) {
         # default test statistic (its type I error rates are much closer
         # to the nominal level than those of the standard LRT), but only
         # in settings where it is available:
-        # - not for multilevel data (not supported)
         # - not when missing = "pairwise" (no suitable Gamma)
         # - with sampling weights, all NT statistics (including the
         #   standard test) are inflated; use the ADF-based version
         #   instead (as does estimator = "GLS"), which needs complete
         #   data and joint (non-conditional.x) moments
-        if (!isTRUE(opt$.multilevel) && opt$missing != "pairwise") {
+        # - two-level data (since 0.7-4): the NT model-based version
+        #   (also with conditional.x = TRUE); with incomplete data, the
+        #   sample-based version (as for single-level data, see below)
+        if (isTRUE(opt$.multilevel)) {
+          if (!isTRUE(opt$.sampling.weights)) {
+            if (opt$missing %in% c("ml", "ml.x")) {
+              opt$test <- c("standard", "browne.residual.nt")
+            } else {
+              opt$test <- c("standard", "browne.residual.nt.model")
+            }
+          }
+        } else if (opt$missing != "pairwise") {
           if (isTRUE(opt$.sampling.weights)) {
             if (opt$missing == "listwise" && !isTRUE(opt$conditional.x)) {
               opt$test <- c("standard", "browne.residual.adf")
             }
+          } else if (opt$missing %in% c("ml", "ml.x", "two.stage",
+                                        "robust.two.stage")) {
+            # incomplete data: the sample-based version (the observed
+            # information of the saturated model, at the saturated
+            # estimates); the model-based version is conservative and
+            # has less power with incomplete data
+            opt$test <- c("standard", "browne.residual.nt")
           } else {
             opt$test <- c("standard", "browne.residual.nt.model")
           }
@@ -132,12 +150,9 @@ lav_options_est_gls <- function(opt) {
     lav_msg_stop(gettext(
       "ordered categorical data is not supported when estimator is GLS."))
   }
-  if (opt$.multilevel) {
-    # no two-level normal-theory weight matrix (yet); before 0.7-1 this
-    # failed silently during estimation
-    lav_msg_stop(gettext(
-      "multilevel data is not supported when estimator is GLS."))
-  }
+  # note: two-level GLS never arrives here: it is handled as two-level
+  # WLS with a normal-theory weight matrix (see the multilevel section of
+  # lav_options_set(), and lav_samp_wls_2l())
   # two-stage missing data: estimation uses the (EM) saturated moments, while
   # the SEs use the robust.sem sandwich (with the two-stage NACOV) and the
   # scaled (satorra.bentler) test; se/test/missing are set in lav_options()
@@ -269,8 +284,11 @@ lav_options_est_wls <- function(opt) {
     "browne.residual.adf.model"
   ))
   if (length(bad_idx) > 0L) {
+    # (two-level GLS is handled as two-level WLS: show the estimator that
+    # was requested)
     lav_msg_stop(gettextf(
-      "invalid value(s) in test= argument when estimator is WLS: %s.",
+      "invalid value(s) in test= argument when estimator is %1$s: %2$s.",
+      if (identical(opt$estimator.orig, "GLS")) "GLS" else "WLS",
       paste(opt$test[bad_idx], collapse = " ")))
   }
   # missing
@@ -429,11 +447,12 @@ lav_options_est_dwls <- function(opt) {
   if (!opt$test[1] == "none") {
     if (opt$estimator == "dwls") {
       if (opt$test[1] == "default" && !opt$.categorical) {
-        if (opt$correlation) {
+        if (opt$correlation || isTRUE(opt$.multilevel)) {
           # the browne.residual.* tests are not available for correlation
           # structures on this route (the residual vector and the
           # correlation-structure Gamma do not match); use the standard
-          # test instead
+          # test instead; the same holds for two-level data (where Browne's
+          # residual tests are only available for estimator ML)
           opt$test <- "standard"
         } else if (opt$se == "robust.sem") { # user-specified?
           opt$test <- "browne.residual.adf" # new in 0.7-1
@@ -508,11 +527,12 @@ lav_options_est_uls <- function(opt) {
   if (!opt$test[1] == "none") {
     if (opt$estimator == "uls") {
       if (opt$test[1] == "default" && !opt$.categorical) {
-        if (opt$correlation) {
+        if (opt$correlation || isTRUE(opt$.multilevel)) {
           # the browne.residual.* tests are not available for correlation
           # structures on this route (the residual vector and the
           # correlation-structure Gamma do not match); use the standard
-          # test instead
+          # test instead; the same holds for two-level data (where Browne's
+          # residual tests are only available for estimator ML)
           opt$test <- "standard"
         } else if (opt$se == "robust.sem") { # user-specified?
           opt$test <- "browne.residual.adf" # new in 0.7-1
@@ -663,6 +683,20 @@ lav_options_est_mml <- function(opt) {
   opt
 }
 
+# the default (Browne residual-based) test statistic of the noniterative
+# estimators (IV, JS/JSA, MGM) with two-stage missing data: the sample-based
+# versions, where Gamma is the covariance matrix of the saturated (EM)
+# estimates that is also used for the standard errors: the inverted
+# observed information of the saturated model (two.stage: nt), or the
+# sandwich (robust.two.stage -- also if sampling weights are used --: adf)
+lav_options_browne_two_stage <- function(opt) {
+  if (identical(opt$missing, "robust.two.stage")) {
+    "browne.residual.adf"
+  } else {
+    "browne.residual.nt"
+  }
+}
+
 lav_options_est_fabin <- function(opt) {
   # FABIN, MULTIPLE-GROUP-METHOD (MGM), BENTLER1982, ...           ####
   # experimental, for cfa or sam only
@@ -718,8 +752,7 @@ lav_options_est_fabin <- function(opt) {
   }
   # test: for MGM only the Browne residual tests are meaningful; the
   # default is the normal-theory version (as for the IV/JS estimators).
-  # With missing data the sample-based version is not available, so use
-  # the model-based variant.
+  # With two-stage missing data: see lav_options_browne_two_stage()
   if (mgm_flag) {
     # test = "standard" (eg inherited from a parent sam() call, where the
     # measurement blocks receive the resolved options of the joint model)
@@ -728,7 +761,12 @@ lav_options_est_fabin <- function(opt) {
     if ((length(opt$test) == 1L &&
          any(opt$test == c("default", "standard"))) || two_stage) {
       opt$test <- if (two_stage) {
-        "browne.residual.nt.model"
+        lav_options_browne_two_stage(opt)
+      } else if (isTRUE(opt$.sampling.weights) &&
+                 !identical(tolower(opt$estimator.args[["mgm_gamma"]]),
+                            "nt")) {
+        # sampling weights: the normal-theory version ignores the weights
+        "browne.residual.adf"
       } else {
         "browne.residual.nt" # sample-based (also for the baseline)
       }
@@ -846,9 +884,13 @@ lav_options_est_fabin <- function(opt) {
     # moment covariance (Gamma) flavor for the delta-method standard
     # errors: "nt" (normal-theory, default) or "adf" (distribution-free;
     # equals the infinitesimal-jackknife covariance of the estimator)
+    # with sampling weights, "adf" (the weighted version) is the default:
+    # the normal-theory version ignores the sampling weights (the standard
+    # errors are too small)
     mgm_gamma_user <- !is.null(opt$estimator.args[["mgm_gamma"]])
     if (!mgm_gamma_user) {
-      opt$estimator.args$mgm_gamma <- "nt"
+      opt$estimator.args$mgm_gamma <-
+        if (isTRUE(opt$.sampling.weights) && !two_stage) "adf" else "nt"
     }
     opt$estimator.args$mgm_gamma <-
       tolower(opt$estimator.args[["mgm_gamma"]])
@@ -868,6 +910,13 @@ lav_options_est_fabin <- function(opt) {
            using the ADF moment covariance."))
       }
       opt$estimator.args$mgm_gamma <- "adf"
+    }
+    if (isTRUE(opt$.sampling.weights) && !two_stage &&
+        opt$estimator.args[["mgm_gamma"]] == "nt") {
+      lav_msg_warn(gettext(
+        "[MGM] estimator_args$mgm_gamma = \"nt\" in combination with
+         sampling weights: the standard errors (and the test statistic)
+         ignore the sampling weights."))
     }
     # Jacobian of the estimation map for the delta-method standard
     # errors: "analytic" (default; classic branch, with an automatic
@@ -905,6 +954,10 @@ lav_options_est_js <- function(opt) {
   if (isTRUE(opt$.multilevel)) {
     lav_msg_stop(gettextf(
       "estimator %s does not support multilevel data (yet).", label))
+  }
+  if (isTRUE(opt$.sampling.weights)) {
+    lav_msg_stop(gettextf(
+      "estimator %s does not support sampling weights (yet).", label))
   }
 
   # the JS estimator.args use snake_case names (dot.case spellings were
@@ -964,11 +1017,15 @@ lav_options_est_js <- function(opt) {
   }
   # test: only the Browne residual tests are meaningful for this estimator;
   # the default is the normal-theory version (as for the IV estimator).
-  # With missing data the sample-based version is not available, so use the
-  # model-based variant.
-  if ((length(opt$test) == 1L && opt$test == "default") || two_stage) {
+  # With two-stage missing data: see lav_options_browne_two_stage()
+  # test = "standard" (eg inherited from a parent sam() call, where the
+  # measurement blocks receive the resolved options of the joint model) is
+  # treated as the default: the browne test IS the standard test for this
+  # estimator (as for MGM)
+  if ((length(opt$test) == 1L &&
+       any(opt$test == c("default", "standard"))) || two_stage) {
     opt$test <- if (two_stage) {
-      "browne.residual.nt.model"
+      lav_options_browne_two_stage(opt)
     } else {
       "browne.residual.nt" # sample-based (also for the baseline)
     }
@@ -1026,6 +1083,26 @@ lav_options_est_js <- function(opt) {
         "js_theta_bounds value in estimator_args must be either %s.",
         lav_msg_view(c("wide", "standard", "none"), log_sep = "or")))
     }
+  }
+  if (is.null(ea[["js_lambda_floor"]])) {
+    ea$js_lambda_floor <- "se"
+  } else if (is.character(ea[["js_lambda_floor"]]) &&
+             length(ea[["js_lambda_floor"]]) == 1L) {
+    ea$js_lambda_floor <- tolower(ea[["js_lambda_floor"]])
+    if (!ea[["js_lambda_floor"]] %in% c("se", "none")) {
+      lav_msg_stop(gettextf(
+        "js_lambda_floor value in estimator_args must be either %s, or a
+         single nonnegative number.",
+        lav_msg_view(c("se", "none"), log_sep = "or")))
+    }
+  } else if (!(is.numeric(ea[["js_lambda_floor"]]) &&
+               length(ea[["js_lambda_floor"]]) == 1L &&
+               is.finite(ea[["js_lambda_floor"]]) &&
+               ea[["js_lambda_floor"]] >= 0)) {
+    lav_msg_stop(gettextf(
+      "js_lambda_floor value in estimator_args must be either %s, or a
+       single nonnegative number.",
+      lav_msg_view(c("se", "none"), log_sep = "or")))
   }
   js_gamma_user <- !is.null(ea[["js_gamma"]])
   if (is.null(ea[["js_gamma"]])) {
@@ -1131,24 +1208,62 @@ lav_options_est_iv <- function(opt) {
   # "standard" here
   if (any(opt$se == c("default", "two.stage", "robust.two.stage"))) {
     opt$se <- "standard" # for now
-  } else if (opt$se == "robust") {
-    # the IV standard errors pick their moment ACOV internally (ADF for
-    # categorical data, two-stage under two-stage missing data,
-    # normal-theory otherwise); a distribution-free flavor for complete
-    # continuous data is not available (yet)
-    lav_msg_stop(gettext(
-      "se = \"robust\" is not available (yet) for estimator IV; note that
-       with categorical data the IV standard errors already use the ADF
-       moment covariance."))
+  } else if (opt$se == "robust" && two_stage) {
+    # under two-stage missing data the moment ACOV is governed by the
+    # missing= argument (two.stage vs robust.two.stage)
+    lav_msg_warn(gettext(
+      "se = \"robust\" is not available with two-stage missing data;
+       use missing = \"robust.two.stage\" for the robust two-stage moment
+       covariance. Se is set to \"standard\"."))
+    opt$se <- "standard"
   }
+
+  # the covariance matrix of the sample statistics (Gamma) that is used for
+  # the standard errors (complete continuous data only; categorical data
+  # always use the ADF version, two-stage missing data the two-stage
+  # version):
+  # - "nt": normal-theory (the default)
+  # - "adf": distribution-free; this is the default if sampling weights
+  #   are used (the normal-theory version ignores the sampling design:
+  #   the standard errors are too small), or if se = "robust"
+  iv_gamma <- opt$estimator.args[["iv_gamma"]]
+  iv_gamma_user <- !is.null(iv_gamma)
+  if (iv_gamma_user) {
+    iv_gamma <- tolower(iv_gamma)
+    if (length(iv_gamma) != 1L || !iv_gamma %in% c("nt", "adf")) {
+      lav_msg_stop(gettextf(
+        "iv_gamma value in estimator_args must be either %s.",
+        lav_msg_view(c("nt", "adf"), log_sep = "or")))
+    }
+  } else if (isTRUE(opt$.sampling.weights) || isTRUE(opt$.categorical)) {
+    iv_gamma <- "adf"
+  } else {
+    iv_gamma <- "nt"
+  }
+  if (opt$se == "robust") {
+    if (iv_gamma_user && iv_gamma == "nt") {
+      lav_msg_warn(gettext(
+        "se = \"robust\" overrides estimator_args$iv_gamma = \"nt\";
+         using the ADF moment covariance."))
+    }
+    iv_gamma <- "adf"
+  }
+  if (isTRUE(opt$.sampling.weights) && !isTRUE(opt$.categorical) &&
+      !two_stage && iv_gamma == "nt") {
+    lav_msg_warn(gettext(
+      "[IV] estimator_args$iv_gamma = \"nt\" in combination with sampling
+       weights: the standard errors (and the test statistic) ignore the
+       sampling design."))
+  }
+  iv_adf <- iv_gamma == "adf" && !isTRUE(opt$.categorical) && !two_stage
   # bounds
   if (!is.null(opt$bounds) && opt$bounds == "default" &&
       length(opt$optim.bounds) == 0L) {
     opt$bounds <- "standard"
   }
   # test (the general two.stage handling forces satorra.bentler; reset to the
-  # IV default Browne residual test). With missing data the sample-based
-  # version is not available, so use the model-based variant.
+  # IV default Browne residual test). With two-stage missing data: see
+  # lav_options_browne_two_stage()
   if ((length(opt$test) == 1L && opt$test == "default") || two_stage) {
     if (opt$.categorical) {
       opt$test <- if (two_stage) {
@@ -1158,7 +1273,9 @@ lav_options_est_iv <- function(opt) {
       }
     } else {
       opt$test <- if (two_stage) {
-        "browne.residual.nt.model"
+        lav_options_browne_two_stage(opt)
+      } else if (iv_adf) {
+        "browne.residual.adf" # ADF Gamma (sampling weights, se = "robust")
       } else {
         "browne.residual.nt" # sample-based (especially for baseline)
       }                       # model-based Sigma is here diagonal!
@@ -1319,6 +1436,30 @@ lav_options_est_iv <- function(opt) {
   # the default unbiased divisors
   if (isTRUE(opt$estimator.args$iv_mimic_ml)) {
     opt$sample.cov.rescale <- TRUE
+  }
+
+  # sampling weights: not (yet) supported by the raw-data engine
+  if (isTRUE(opt$.sampling.weights) &&
+      !isTRUE(opt$estimator.args$iv_samplestats)) {
+    lav_msg_stop(gettext(
+      "[IV] sampling weights are not supported (yet) in combination with
+       iv_samplestats = FALSE."))
+  }
+
+  # ADF Gamma (complete continuous data): the standard errors of all the
+  # parameters are based on the Jacobian of the estimator over the sample
+  # statistics (the per-equation lm.vcov flavours are normal-theory based)
+  opt$estimator.args$iv_gamma <- iv_gamma
+  if (iv_adf && tolower(opt$se) != "none") {
+    if (!isTRUE(opt$estimator.args$iv_samplestats)) {
+      lav_msg_stop(gettext(
+        "[IV] the ADF moment covariance (iv_gamma = \"adf\", sampling
+         weights, or se = \"robust\") requires iv_samplestats = TRUE."))
+    }
+    if (tolower(opt$estimator.args$iv_vcov_stage1) %in%
+          c("lm.vcov", "lm.vcov.dfres")) {
+      opt$estimator.args$iv_vcov_stage1 <- "gamma"
+    }
   }
 
   if (two_stage) {

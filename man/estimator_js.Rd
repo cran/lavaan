@@ -39,16 +39,32 @@ for the measurement-error variance of the proxies, so the estimates are a
 closed-form function of the sample moments (no raw data are needed: the
 model can also be fitted from \code{sample.cov} and \code{sample.nobs}).
 The measurement-error variances of the indicators are estimated by a
-Spearman-type communality estimator, applied per factor. Factors with
-three or more indicators use the within-factor tetrads; for 2-indicator
-factors the tetrads are formed with external variables (observed model
-variables outside the factor), which requires the factor to be
-correlated with other variables in the model. For a single-indicator
-factor the reliability must come from a residual variance that is fixed
-in the model (as the default lavaan rules do: the residual variance of a
-single indicator is fixed to zero, so the latent variable coincides with
-its indicator), or the residual variances can be supplied directly (see
-\code{js_theta} below).
+Spearman-type communality estimator, applied per factor: the communality
+of an indicator is the average of the tetrads \code{S[i,a] S[i,b] / S[a,b]}
+over pairs of other variables \code{a, b}. Only the tetrads that the
+model structure declares admissible are averaged: a tetrad identifies the
+communality of \code{i} when \code{i} is a \emph{pure} indicator of the
+factor (a single loading, no regressors) and the model implies no
+association between any two of \code{i}, \code{a} and \code{b} other
+than through the factor (the pairs are d-separated by the factor in the
+path diagram). This excludes pairs with a residual covariance, and pairs
+of indicators with cross-loadings or regressors whose extra variables
+are connected without passing through the factor; it keeps, for
+example, a pair of cross-loading indicators when the factor mediates
+between their extra factors. Factors with three or more indicators use
+the admissible within-factor tetrads; when an indicator has none (for
+instance 2-indicator factors), the tetrads are formed with external
+variables (observed model variables outside the factor), which requires
+the factor to be correlated with other variables in the model. This
+also covers a single-indicator factor whose reliability is identified
+through the structural model; by the default lavaan rules, however, the
+residual variance of a single indicator is fixed to zero, and a
+model-fixed residual variance always takes precedence. The residual
+variances can also be supplied directly (see \code{js_theta} below).
+The communality of an indicator with a cross-loading or a regressor is
+not identified by any tetrad; such indicators are never used as
+conditioning proxies (see \code{Details}), so their reliability is not
+needed.
 
 The estimator is selected by setting \code{estimator = "JS"} (scaling) or
 \code{estimator = "JSA"} (aggregated), for example
@@ -97,10 +113,13 @@ converted.
   \item{\code{js_theta}:}{Character. How the measurement-error (residual)
     variances of the indicators are estimated. \code{"spearman"} (the
     default) uses the Spearman-type communality estimator per factor
-    (within-factor tetrads for 3+ indicators; external tetrads for
-    2-indicator factors; model-fixed residual variances for factors with
-    fewer than 3 indicators); \code{"user"} takes the values from
-    \code{js_theta_values}.}
+    (admissible within-factor tetrads; external tetrads when an
+    indicator has none, for instance in 2-indicator factors; model-fixed
+    residual variances take precedence for factors with fewer than 3
+    indicators); \code{"user"} takes the values from
+    \code{js_theta_values}. The same estimator (and the same three
+    \code{js_theta*} options) provides the initial residual variances
+    of the \code{estimator = "MGM"} procedure.}
   \item{\code{js_theta_values}:}{Named numeric vector. The residual
     variances of the indicators (on the same scale as the analyzed
     sample moments), used when \code{js_theta = "user"}. This makes it
@@ -109,6 +128,14 @@ converted.
     Spearman communality estimates: \code{"wide"} (the default),
     \code{"standard"} or \code{"none"}. In addition, the resulting
     residual variances are always kept within \code{[0, var(y)]}.}
+  \item{\code{js_lambda_floor}:}{Character or numeric. The barrier that
+    keeps the disattenuated proxy matrix of each equation away from
+    singularity (see \code{Details}). \code{"se"} (the default) truncates
+    the measurement-error correction of an equation when the smallest
+    root \code{lambda} of its proxy pencil is not more than two standard
+    errors (on the log scale) above 1, with \code{1/(n-1)} as minimal
+    margin; a nonnegative number is used as a fixed margin on
+    \code{lambda - 1}; \code{"none"} disables the barrier.}
   \item{\code{js_varcov_method}:}{Character. The second-stage method used
     to estimate the residual variances and covariances. One of
     \code{"ULS"}, \code{"GLS"}, \code{"2RLS"}, \code{"RLS"} or
@@ -198,10 +225,44 @@ their estimated loadings -- the James-Stein analog of dropping
 contaminated instruments in MIIV estimation. Contaminated correlations
 are likewise excluded from the Spearman reliability estimates. The
 residual covariances themselves are estimated in the second stage. This
-requires enough clean indicators: every needed reliability must have at
-least one uncontaminated tetrad, and every equation needs at least one
-clean proxy per latent regressor; an informative error is raised
-otherwise.
+requires enough clean pure indicators: every needed reliability must
+have at least one admissible tetrad, and every equation needs at least
+one clean pure proxy per latent regressor; an informative error is
+raised otherwise. In particular, a scaling indicator with a cross-loading
+or a regressor cannot serve as a proxy for its factor, so the factor
+needs another pure indicator with an estimable reliability.
+}
+
+\subsection{Small samples: the barrier on the disattenuation}{
+
+In every equation, the kernel subtracts the measurement-error variances
+of the proxies from their covariance matrix before solving the normal
+equations (a Fuller-type attenuation correction). With two or more latent
+regressors and small samples, the corrected matrix can be near-singular
+or indefinite even when its population counterpart is comfortably
+positive definite; the slopes of that equation then explode (estimates
+and standard errors of order 10 to 100). The same device as in the local
+SAM approach (the \code{lambda_correction} of \code{\link{sam}}) guards
+against this, per equation: let \code{lambda} be the smallest root of
+\code{|S_zz - lambda * c * Theta_z| = 0}, the largest multiple of the
+error variances that can be subtracted before the matrix becomes
+singular. When \code{lambda - 1} is smaller than a margin, the
+correction is truncated: the error variances are multiplied by
+\code{lambda - margin} (at least 0) instead of 1, which shrinks the
+equation toward ordinary least squares. By default
+(\code{js_lambda_floor = "se"}) the margin is a noise guard of two
+standard errors of \code{log(lambda)} (delta method over the sample
+moments), with \code{1/(n-1)} as minimum: the barrier is an exact no-op
+whenever \code{lambda} is comfortably above 1 (in practice at moderate
+sample sizes), and only engages in the samples where the data do not
+support the full disattenuation. A note reports the equations where the
+multiplier dropped below 0.95; the per-equation values (\code{lambda},
+its standard error, the margin and the multiplier) are stored in the
+fitted object (\code{fit@internal$eqs}, element \code{js_lambda}). The standard
+errors condition on the truncation (the multiplier is held fixed in the
+Jacobian). For an equation with a single latent regressor the pencil
+root is the inverse of the proxy's unreliability, so the barrier engages
+only when the proxy's reliability is not significantly above zero.
 }
 
 \subsection{Restrictions}{

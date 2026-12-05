@@ -77,6 +77,28 @@ lav_model_info <- function(lavmodel = NULL,
   m_e
 }
 
+# group weights used to combine the per-group (unit) information matrices
+#
+# - single-level (and two-level least-squares): the unit is the observation,
+#   and the weight of a group is N_g / N
+# - two-level ML: the unit information of a group is expressed per CLUSTER
+#   (total information of the group divided by its number of clusters J_g),
+#   and the combined information is later scaled by the total number of
+#   clusters J; the weight of a group is therefore J_g / J (and not
+#   N_g / N: the two only coincide if all the groups have the same average
+#   cluster size)
+lav_model_info_group_w <- function(lavsamplestats = NULL, lavdata = NULL,
+                                   lavmodel = NULL) {
+  if (!is.null(lavdata) && !is.null(lavmodel) && lavdata@nlevels > 1L &&
+      !lavmodel@estimator %in% c("WLS", "DWLS", "ULS")) {
+    nclusters <- vapply(lavdata@Lp, function(lp) {
+      as.numeric(lp$nclusters[[2]])
+    }, numeric(1L))
+    return(nclusters / sum(nclusters))
+  }
+  unlist(lavsamplestats@nobs) / lavsamplestats@ntotal
+}
+
 # sum a list of per-group information blocks
 lav_model_info_group_sum <- function(info_group) {
   information <- info_group[[1]]
@@ -98,15 +120,19 @@ lav_model_info_group_sum <- function(info_group) {
 # always a full matrix, whatever the estimator
 lav_model_info_assemble <- function(lavmodel = NULL,
                                     lavsamplestats = NULL,
+                                    lavdata = NULL,
                                     delta = NULL,
                                     a1 = NULL,
                                     diagonal =
                                       lavmodel@estimator %in%
                                         c("DWLS", "ULS")) {
   info_group <- vector("list", length = lavsamplestats@ngroups)
+  group_w <- lav_model_info_group_w(
+    lavsamplestats = lavsamplestats, lavdata = lavdata, lavmodel = lavmodel
+  )
   for (g in 1:lavsamplestats@ngroups) {
     # note LISREL documentation suggests (Ng - 1) instead of Ng...
-    fg <- lavsamplestats@nobs[[g]] / lavsamplestats@ntotal
+    fg <- group_w[g]
     # compute information for this group
     if (diagonal) {
       # diagonal weight matrix
@@ -190,8 +216,19 @@ lav_model_info_expected <- function(lavmodel = NULL,
       lavcache = lavcache
     )
   } else {
-    # force conditional.x = FALSE
-    lavimplied <- lav_model_implied_cond2uncond(lavimplied)
+    # two-level ML: the parameter-space kernel below works with the
+    # unconditional moments; if conditional.x = TRUE, convert both the
+    # model-implied statistics and Delta (chain rule) to the
+    # unconditional statistic space
+    if (lavmodel@conditional.x) {
+      if (length(lavimplied) == 0L) {
+        lavimplied <- lav_model_implied(lavmodel = lavmodel)
+      }
+      delta <- lav_model_delta_cond2uncond(
+        delta = delta, lavimplied = lavimplied, lavmodel = lavmodel
+      )
+      lavimplied <- lav_model_implied_cond2uncond(lavimplied)
+    }
   }
 
   # 3. compute Information per group + assemble over groups
@@ -245,8 +282,12 @@ lav_model_info_expected <- function(lavmodel = NULL,
     # multilevel (ML): the information is computed directly in parameter
     # space (no pstar-space A1)
     info_group <- vector("list", length = lavsamplestats@ngroups)
+    # group weights: J_g / J (see lav_model_info_group_w())
+    group_w <- lav_model_info_group_w(
+      lavsamplestats = lavsamplestats, lavdata = lavdata, lavmodel = lavmodel
+    )
     for (g in 1:lavsamplestats@ngroups) {
-      fg <- lavsamplestats@nobs[[g]] / lavsamplestats@ntotal
+      fg <- group_w[g]
 
       # here, we assume only 2 levels, at [[1]] and [[2]]
       if (lavoptions$h1.information[1] == "structured") {
@@ -275,6 +316,7 @@ lav_model_info_expected <- function(lavmodel = NULL,
   } else {
     information <- lav_model_info_assemble(
       lavmodel = lavmodel, lavsamplestats = lavsamplestats,
+      lavdata = lavdata,
       delta = delta, a1 = a1
     )
   }
@@ -404,6 +446,14 @@ lav_model_info_observed <- function(lavmodel = NULL,
       ceq_simple = FALSE
     )
 
+    # pd_lv = TRUE, solution on the boundary: add the second-order term of
+    # the (curved) boundary (see lav_model_pd_boundary())
+    pd_hessian <- attr(lavmodel@con.jac, "pd.hessian")
+    if (!is.null(pd_hessian) && is.matrix(pd_hessian) &&
+        all(dim(pd_hessian) == dim(hessian))) {
+      hessian <- hessian + pd_hessian
+    }
+
     # NOTE! What is the relationship between the Hessian of the objective
     # function, and the `information' matrix (unit or total)
 
@@ -456,6 +506,7 @@ lav_model_info_observed <- function(lavmodel = NULL,
     # compute Information per group + assemble over groups
     information <- lav_model_info_assemble(
       lavmodel = lavmodel, lavsamplestats = lavsamplestats,
+      lavdata = lavdata,
       delta = delta, a1 = a1
     )
   }
@@ -510,7 +561,7 @@ lav_model_info_firstorder <- function(lavmodel = NULL,
   # convention for two-level models is per *cluster*: B0 =
   # crossprod(scores) / nclusters (matching the hessian-based observed
   # information, which is also expressed per cluster)
-  if (length(lavmodel@rv.ov) > 0L || length(lavmodel@rv.lv) > 0L) {
+  if (lav_model_rs_flag(lavmodel)) {
     g <- 1L # single group only (enforced elsewhere)
     rs <- lavcache[[g]]$rs
     if (is.null(rs)) {
@@ -568,7 +619,11 @@ lav_model_info_firstorder <- function(lavmodel = NULL,
 
     wt <- lavdata@weights[[g]]
     if (is.null(wt)) {
-      fg <- lavsamplestats@nobs[[g]] / lavsamplestats@ntotal
+      # (two-level ML: J_g / J, see lav_model_info_group_w())
+      fg <- lav_model_info_group_w(
+        lavsamplestats = lavsamplestats, lavdata = lavdata,
+        lavmodel = lavmodel
+      )[g]
     } else {
       totalwt <- sum(unlist(lavdata@weights))
       fg <- sum(wt) / totalwt
